@@ -1,0 +1,303 @@
+use std::cell::RefCell;
+use std::mem::size_of;
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::thread;
+
+use windows::core::w;
+use windows::Win32::Foundation::{GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
+    KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, VIRTUAL_KEY, VK_LCONTROL, VK_LWIN,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AllowSetForegroundWindow, CallNextHookEx, CreateWindowExW, DefWindowProcW, DispatchMessageW,
+    GetMessageW, PeekMessageW, PostMessageW, RegisterClassW, SetWindowsHookExW, TranslateMessage,
+    ASFW_ANY, HWND_MESSAGE, KBDLLHOOKSTRUCT, LLKHF_INJECTED, LLKHF_LOWER_IL_INJECTED, MSG,
+    PM_NOREMOVE, WH_KEYBOARD_LL, WINDOW_EX_STYLE, WINDOW_STYLE, WM_KEYDOWN, WM_KEYUP,
+    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_USER, WNDCLASSW,
+};
+
+use crate::win_key_state::{HostCmd, WinKeyMachine};
+
+/// Marks SendInput events so the hook never treats them as physical Win.
+const INJECT_MAGIC: usize = 0x4C495445;
+/// Unassigned VK used by AutoHotkey A_MenuMaskKey / Open-Shell-style Start cancel (never VK_LWIN).
+const VK_START_CANCEL: VIRTUAL_KEY = VIRTUAL_KEY(0xE8);
+
+const WM_DUMMY: u32 = WM_USER + 1;
+const WM_CHORD: u32 = WM_USER + 2;
+const WM_CHORD_WIN_UP: u32 = WM_USER + 3;
+const WM_ALLOW_FG: u32 = WM_USER + 4;
+const WM_LOG: u32 = WM_USER + 5;
+
+const LOG_WIN_DOWN_SWALLOW: usize = 1;
+const LOG_WIN_UP_SOLO: usize = 2;
+const LOG_WIN_UP_CHORD: usize = 3;
+const LOG_CHORD_KEY: usize = 4;
+const LOG_DUMMY: usize = 5;
+const LOG_CHORD_INJECT: usize = 6;
+
+static TOGGLE: AtomicBool = AtomicBool::new(false);
+static HOST_HWND: AtomicIsize = AtomicIsize::new(0);
+static WAKE_UI: OnceLock<Arc<dyn Fn() + Send + Sync>> = OnceLock::new();
+
+thread_local! {
+    static MACHINE: RefCell<WinKeyMachine> = RefCell::new(WinKeyMachine::new());
+}
+
+/// Left Win alone toggles LiteShell. Hook callback never calls SendInput.
+/// `wake` is an EventLoopProxy send (winit UserEvent) — not PostMessage to a hidden GPU window.
+pub fn start(wake: Arc<dyn Fn() + Send + Sync>) {
+    if WAKE_UI.set(wake).is_err() {
+        crate::logutil::error("hotkey wake callback already set");
+    }
+    if let Err(err) = thread::Builder::new()
+        .name("liteshell-hotkey".into())
+        .spawn(hook_thread)
+    {
+        crate::logutil::error(&format!("hotkey thread spawn failed: {err}"));
+    }
+}
+
+fn hook_thread() {
+    unsafe {
+        let mut probe = MSG::default();
+        let _ = PeekMessageW(&mut probe, None, 0, 0, PM_NOREMOVE);
+
+        let host = match create_message_host() {
+            Some(hwnd) => hwnd,
+            None => {
+                crate::logutil::error("hook host window failed");
+                return;
+            }
+        };
+        HOST_HWND.store(host.0 as isize, Ordering::SeqCst);
+
+        let _hook = match SetWindowsHookExW(WH_KEYBOARD_LL, Some(low_level_keyboard_proc), None, 0) {
+            Ok(hook) => hook,
+            Err(_) => {
+                crate::logutil::error("SetWindowsHookEx WH_KEYBOARD_LL failed");
+                return;
+            }
+        };
+        crate::logutil::info("WH_KEYBOARD_LL installed; host message loop running");
+
+        let mut msg = MSG::default();
+        loop {
+            let status = GetMessageW(&mut msg, None, 0, 0);
+            if status.0 == 0 {
+                crate::logutil::error("hook GetMessage WM_QUIT ignored; loop continues");
+                continue;
+            }
+            if status.0 == -1 {
+                crate::logutil::error(&format!(
+                    "hook GetMessage failed err={:?}",
+                    GetLastError()
+                ));
+                continue;
+            }
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+fn create_message_host() -> Option<HWND> {
+    unsafe {
+        let module = GetModuleHandleW(None).ok()?;
+        let instance = HINSTANCE(module.0);
+        let class_name = w!("LiteShellHookHost");
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(host_wndproc),
+            hInstance: instance,
+            lpszClassName: class_name,
+            ..std::mem::zeroed()
+        };
+        let atom = RegisterClassW(&class);
+        if atom == 0 {
+            crate::logutil::error("RegisterClassW LiteShellHookHost failed");
+            return None;
+        }
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            class_name,
+            w!("LiteShellHookHost"),
+            WINDOW_STYLE(0),
+            0,
+            0,
+            0,
+            0,
+            Some(HWND_MESSAGE),
+            None,
+            Some(instance),
+            None,
+        )
+        .ok()
+    }
+}
+
+unsafe extern "system" fn host_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    unsafe {
+        match msg {
+            WM_DUMMY => {
+                inject_vk(VK_START_CANCEL, false);
+                inject_vk(VK_START_CANCEL, true);
+                inject_vk(VK_LCONTROL, true);
+                crate::logutil::info("inject dummy vkE8+CtrlUp (no VK_LWIN)");
+            }
+            WM_CHORD => {
+                let vk = VIRTUAL_KEY(wparam.0 as u16);
+                inject_vk(VK_LWIN, false);
+                inject_vk(vk, false);
+                MACHINE.with(|m| m.borrow_mut().mark_chord_replayed());
+                crate::logutil::info(&format!("inject chord LWin+ vk={}", vk.0));
+            }
+            WM_CHORD_WIN_UP => {
+                inject_vk(VK_LWIN, true);
+                crate::logutil::info("inject chord LWin up");
+            }
+            WM_ALLOW_FG => {
+                let _ = AllowSetForegroundWindow(ASFW_ANY);
+            }
+            WM_LOG => write_hook_log(wparam.0, lparam.0 as u32),
+            _ => return DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+        LRESULT(0)
+    }
+}
+
+fn write_hook_log(code: usize, detail: u32) {
+    let text = match code {
+        LOG_WIN_DOWN_SWALLOW => format!("swallow LWin down (repeat={detail})"),
+        LOG_WIN_UP_SOLO => "swallow LWin up solo -> toggle".to_string(),
+        LOG_WIN_UP_CHORD => "swallow LWin up chord (no menu toggle)".to_string(),
+        LOG_CHORD_KEY => format!("chord key vk={detail} swallowed pending inject"),
+        LOG_DUMMY => "queued Start-cancel dummy".to_string(),
+        LOG_CHORD_INJECT => format!("queued chord vk={detail}"),
+        _ => format!("hook log {code} {detail}"),
+    };
+    crate::logutil::info(&text);
+}
+
+unsafe extern "system" fn low_level_keyboard_proc(
+    code: i32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    unsafe {
+        if code >= 0 && lparam.0 != 0 {
+            let info = *(lparam.0 as *const KBDLLHOOKSTRUCT);
+            if is_injected(&info) {
+                return CallNextHookEx(None, code, wparam, lparam);
+            }
+            if handle_physical_key(&info, wparam.0 as u32) {
+                return LRESULT(1);
+            }
+        }
+        CallNextHookEx(None, code, wparam, lparam)
+    }
+}
+
+fn is_injected(info: &KBDLLHOOKSTRUCT) -> bool {
+    info.flags.contains(LLKHF_INJECTED)
+        || info.flags.contains(LLKHF_LOWER_IL_INJECTED)
+        || info.dwExtraInfo == INJECT_MAGIC
+}
+
+fn handle_physical_key(info: &KBDLLHOOKSTRUCT, msg: u32) -> bool {
+    let vk = info.vkCode as u16;
+    let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+    let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
+    let outcome = MACHINE.with(|m| m.borrow_mut().on_key(vk, is_down, is_up, false));
+    for cmd in &outcome.cmds {
+        apply_host_cmd(cmd);
+    }
+    if vk == VK_LWIN.0 {
+        if is_down {
+            post_host(WM_LOG, LOG_WIN_DOWN_SWALLOW, 0);
+        } else if is_up {
+            let solo = outcome.cmds.iter().any(|c| matches!(c, HostCmd::ToggleMenu));
+            post_host(
+                WM_LOG,
+                if solo {
+                    LOG_WIN_UP_SOLO
+                } else {
+                    LOG_WIN_UP_CHORD
+                },
+                0,
+            );
+        }
+    }
+    outcome.swallow
+}
+
+fn apply_host_cmd(cmd: &HostCmd) {
+    match cmd {
+        HostCmd::DummyCancelStart => {
+            post_host(WM_DUMMY, 0, 0);
+            post_host(WM_LOG, LOG_DUMMY, 0);
+        }
+        HostCmd::ReplayChord { vk } => {
+            post_host(WM_CHORD, usize::from(*vk), 0);
+            post_host(WM_LOG, LOG_CHORD_KEY, u32::from(*vk));
+            post_host(WM_LOG, LOG_CHORD_INJECT, u32::from(*vk));
+        }
+        HostCmd::ReplayChordWinUp => post_host(WM_CHORD_WIN_UP, 0, 0),
+        HostCmd::AllowForeground => post_host(WM_ALLOW_FG, 0, 0),
+        HostCmd::ToggleMenu => {
+            TOGGLE.store(true, Ordering::SeqCst);
+            wake_ui();
+        }
+    }
+}
+
+fn post_host(msg: u32, wparam: usize, lparam: u32) {
+    let raw = HOST_HWND.load(Ordering::SeqCst);
+    if raw == 0 {
+        return;
+    }
+    unsafe {
+        let _ = PostMessageW(
+            Some(HWND(raw as *mut std::ffi::c_void)),
+            msg,
+            WPARAM(wparam),
+            LPARAM(lparam as isize),
+        );
+    }
+}
+
+fn wake_ui() {
+    if let Some(wake) = WAKE_UI.get() {
+        wake();
+    }
+}
+
+fn inject_vk(vk: VIRTUAL_KEY, key_up: bool) {
+    let scan = unsafe { MapVirtualKeyW(u32::from(vk.0), MAPVK_VK_TO_VSC) } as u16;
+    let input = INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: vk,
+                wScan: scan,
+                dwFlags: if key_up {
+                    KEYEVENTF_KEYUP
+                } else {
+                    KEYBD_EVENT_FLAGS(0)
+                },
+                time: 0,
+                dwExtraInfo: INJECT_MAGIC,
+            },
+        },
+    };
+    unsafe {
+        SendInput(&[input], size_of::<INPUT>() as i32);
+    }
+}
