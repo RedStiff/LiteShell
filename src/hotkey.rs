@@ -9,7 +9,7 @@ use windows::Win32::Foundation::{GetLastError, HINSTANCE, HWND, LPARAM, LRESULT,
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
-    KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, VIRTUAL_KEY, VK_LCONTROL, VK_LWIN,
+    KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, VIRTUAL_KEY, VK_F24, VK_LCONTROL, VK_LWIN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, CallNextHookEx, CreateWindowExW, DefWindowProcW, DispatchMessageW,
@@ -19,12 +19,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_SYSKEYDOWN, WM_SYSKEYUP, WM_USER, WNDCLASSW,
 };
 
-use crate::win_key_state::{HostCmd, WinKeyMachine};
+use crate::win_key_state::{HostCmd, TaskMods, TaskNav, WinKeyMachine};
 
 /// Marks SendInput events so the hook never treats them as physical Win.
 const INJECT_MAGIC: usize = 0x4C495445;
-/// Unassigned VK used by AutoHotkey A_MenuMaskKey / Open-Shell-style Start cancel (never VK_LWIN).
+/// Unassigned VK used by AutoHotkey A_MenuMaskKey (never VK_LWIN).
 const VK_START_CANCEL: VIRTUAL_KEY = VIRTUAL_KEY(0xE8);
+/// Fallback scan if MapVirtualKeyW(0xE8) returns 0 — zero scan is ignored by win32k.
+const SCAN_MENU_MASK: u16 = 0xFF;
+const SCAN_LCONTROL: u16 = 0x1D;
 
 const WM_DUMMY: u32 = WM_USER + 1;
 const WM_CHORD: u32 = WM_USER + 2;
@@ -41,7 +44,14 @@ const LOG_CHORD_INJECT: usize = 6;
 
 static TOGGLE: AtomicBool = AtomicBool::new(false);
 static HOST_HWND: AtomicIsize = AtomicIsize::new(0);
-static WAKE_UI: OnceLock<Arc<dyn Fn() + Send + Sync>> = OnceLock::new();
+static WAKE_UI: OnceLock<Arc<dyn Fn(HotkeyWake) + Send + Sync>> = OnceLock::new();
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HotkeyWake {
+    ToggleMenu,
+    ActivateTask { index: u8, mods: TaskMods },
+    TaskNavigate(TaskNav),
+}
 
 thread_local! {
     static MACHINE: RefCell<WinKeyMachine> = RefCell::new(WinKeyMachine::new());
@@ -49,7 +59,7 @@ thread_local! {
 
 /// Left Win alone toggles LiteShell. Hook callback never calls SendInput.
 /// `wake` is an EventLoopProxy send (winit UserEvent) — not PostMessage to a hidden GPU window.
-pub fn start(wake: Arc<dyn Fn() + Send + Sync>) {
+pub fn start(wake: Arc<dyn Fn(HotkeyWake) + Send + Sync>) {
     if WAKE_UI.set(wake).is_err() {
         crate::logutil::error("hotkey wake callback already set");
     }
@@ -147,10 +157,8 @@ unsafe extern "system" fn host_wndproc(
     unsafe {
         match msg {
             WM_DUMMY => {
-                inject_vk(VK_START_CANCEL, false);
-                inject_vk(VK_START_CANCEL, true);
-                inject_vk(VK_LCONTROL, true);
-                crate::logutil::info("inject dummy vkE8+CtrlUp (no VK_LWIN)");
+                inject_start_cancel_mask();
+                crate::logutil::info("inject dummy vkE8+F24+CtrlUp (no VK_LWIN)");
             }
             WM_CHORD => {
                 let vk = VIRTUAL_KEY(wparam.0 as u16);
@@ -253,8 +261,15 @@ fn apply_host_cmd(cmd: &HostCmd) {
         HostCmd::AllowForeground => post_host(WM_ALLOW_FG, 0, 0),
         HostCmd::ToggleMenu => {
             TOGGLE.store(true, Ordering::SeqCst);
-            wake_ui();
+            wake_ui(HotkeyWake::ToggleMenu);
         }
+        HostCmd::ActivateTask { index, mods } => {
+            wake_ui(HotkeyWake::ActivateTask {
+                index: *index,
+                mods: *mods,
+            });
+        }
+        HostCmd::TaskNavigate(nav) => wake_ui(HotkeyWake::TaskNavigate(*nav)),
     }
 }
 
@@ -273,15 +288,39 @@ fn post_host(msg: u32, wparam: usize, lparam: u32) {
     }
 }
 
-fn wake_ui() {
+fn wake_ui(event: HotkeyWake) {
     if let Some(wake) = WAKE_UI.get() {
-        wake();
+        wake(event);
     }
 }
 
-fn inject_vk(vk: VIRTUAL_KEY, key_up: bool) {
-    let scan = unsafe { MapVirtualKeyW(u32::from(vk.0), MAPVK_VK_TO_VSC) } as u16;
-    let input = INPUT {
+fn inject_start_cancel_mask() {
+    let e8_scan = scan_or(VK_START_CANCEL, SCAN_MENU_MASK);
+    let f24_scan = scan_or(VK_F24, 0x76);
+    let ctrl_scan = scan_or(VK_LCONTROL, SCAN_LCONTROL);
+    let events = [
+        key_input(VK_START_CANCEL, e8_scan, false),
+        key_input(VK_START_CANCEL, e8_scan, true),
+        key_input(VK_F24, f24_scan, false),
+        key_input(VK_F24, f24_scan, true),
+        key_input(VK_LCONTROL, ctrl_scan, true),
+    ];
+    unsafe {
+        SendInput(&events, size_of::<INPUT>() as i32);
+    }
+}
+
+fn scan_or(vk: VIRTUAL_KEY, fallback: u16) -> u16 {
+    let mapped = unsafe { MapVirtualKeyW(u32::from(vk.0), MAPVK_VK_TO_VSC) } as u16;
+    if mapped == 0 {
+        fallback
+    } else {
+        mapped
+    }
+}
+
+fn key_input(vk: VIRTUAL_KEY, scan: u16, key_up: bool) -> INPUT {
+    INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
             ki: KEYBDINPUT {
@@ -296,7 +335,12 @@ fn inject_vk(vk: VIRTUAL_KEY, key_up: bool) {
                 dwExtraInfo: INJECT_MAGIC,
             },
         },
-    };
+    }
+}
+
+fn inject_vk(vk: VIRTUAL_KEY, key_up: bool) {
+    let scan = scan_or(vk, 0);
+    let input = key_input(vk, scan, key_up);
     unsafe {
         SendInput(&[input], size_of::<INPUT>() as i32);
     }

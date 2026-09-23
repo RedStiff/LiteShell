@@ -70,7 +70,11 @@ src/catalog.rs
 src/ui.rs
 src/hotkey.rs
 src/logutil.rs
-src/taskbar.rs   # stub only
+src/taskbar.rs
+src/tray.rs      # Explorer ToolbarWindow32, 64-bit TBBUTTON
+src/pins.rs
+src/status.rs
+src/icons.rs
 ```
 
 - `hotkey`: callback wait-free; I/O і `SendInput` тільки в `host_wndproc`.

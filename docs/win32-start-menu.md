@@ -37,7 +37,7 @@ COM-інтерфейси не передавати на інші потоки. `
 
 До будь-якого вікна: `SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)`. Manifest PerMonitorV2 ще не підключено.
 
-Позиція меню: `GetCursorPos` → `MonitorFromPoint(..., MONITOR_DEFAULTTONEAREST)` → `GetMonitorInfoW` (`cbSize` обов’язковий) → `rcWork`. Розмір: `GetDpiForMonitor(..., MDT_EFFECTIVE_DPI)` , scale = dpi/96. Фізичні координати: `x = rcWork.left`, `y = rcWork.bottom - height` (над таскбаром). Virtual desktop може мати від’ємні origin. Усі координати — physical `SetWindowPos`.
+Позиція меню: `GetCursorPos` → `MonitorFromPoint(..., MONITOR_DEFAULTTONEAREST)` → `GetMonitorInfoW` (`cbSize` обов’язковий) → **`rcMonitor`**. Бар: `y = rcMonitor.bottom - height` (overlay, не SPI). Flyout: `y = bar.top - flyout_h`. Розмір: `GetDpiForMonitor(..., MDT_EFFECTIVE_DPI)` , scale = dpi/96. Virtual desktop може мати від’ємні origin. Усі координати — physical `SetWindowPos`. Наступний крок для work area: `SystemParametersInfoW(SPI_SETWORKAREA)` — **ще не викликається**.
 
 ## HWND, 32 vs 64, WOW64
 
@@ -78,23 +78,26 @@ Injected події **не** обробляти своєю логікою:
 
 | Подія | Дія |
 |---|---|
-| KEYDOWN / SYSKEYDOWN | swallow; перший down → `DummyCancelStart` (`vkE8`) |
+| KEYDOWN / SYSKEYDOWN | swallow завжди; **кожен** down → `DummyCancelStart` (`vkE8`+F24+CtrlUp) |
 | KEYUP без іншої клавіші | swallow; знову dummy (маска на release, як AutoHotkey / PowerToys) + `AllowForeground` + `ToggleMenu` |
 | KEYUP після chord | swallow; `ReplayChordWinUp` якщо вже інжектили Win; **без** toggle |
 | інший KEYDOWN поки LWin held | chord; один раз `ReplayChord { vk }` |
 
 Host `WndProc` (після виходу з хука):
 
-- `WM_DUMMY`: `SendInput` `VIRTUAL_KEY(0xE8)` down+up, потім `VK_LCONTROL` **keyup**. **Жодного `VK_LWIN`.** AutoHotkey: `A_MenuMaskKey := "vkE8"`; `~LWin::Send "{Blind}{vkE8}"`. PowerToys Run (#4874) шле dummy, коли Win відпускають раніше за другу клавішу акорду.
+- `WM_DUMMY`: один `SendInput` пакет: `vkE8` down+up (**ненульовий scan**, fallback `0xFF` — `MapVirtualKeyW(0xE8)` часто дає 0 і win32k ігнорує маску), `VK_F24` down+up (реальний VK, щоб Start побачив акорд), `VK_LCONTROL` **keyup** (AHK leftover Ctrl). **Жодного `VK_LWIN`.** Solo down і solo up **обидва** ставлять `DummyCancelStart`, незалежно від того, видимий flyout чи ні. AutoHotkey: `A_MenuMaskKey := "vkE8"`; `~LWin::Send "{Blind}{vkE8}"`. PowerToys Run (#4874) шле dummy, коли Win відпускають раніше за другу клавішу акорду. Open-Shell: Ctrl keyup як маска меню.
 - `WM_CHORD`: `VK_LWIN` down + клавіша **лише для акорду**.
 - `WM_CHORD_WIN_UP`: `VK_LWIN` up.
 - `dwExtraInfo = INJECT_MAGIC`.
 
-UI toggle: `EventLoopProxy::send_event(UserEvent::ToggleMenu)` з потоку хука. Приховане winit-вікно **не** зупиняє pump (`ControlFlow::Wait` усе одно забирає UserEvent). Не `ViewportCommand::Visible(false)` (egui #5229). Hide: `Window::set_visible(false)`. Win32 LISTBOX попап був обхід і **deadlock** (`Mutex` + `SendMessage`); не повертати.
+UI toggle: `EventLoopProxy::send_event(UserEvent::ToggleMenu)` з потоку хука. Після toggle UI-потік викликає `start_dismiss::dismiss_native_start(&[bar_hwnd, flyout_hwnd])` (і retry ~80 мс). `IAppVisibility::IsLauncherVisible` — лише детекція (лог коли **true**). Цілі: `Windows.UI.Core.CoreWindow` **лише** процесу `StartMenuExperienceHost.exe` / `SearchHost.exe` / `SearchUI.exe`, плюс `ImmersiveLauncher`. **Не** Enum усіх CoreWindow (це може влучити чужі HWND). **Ніколи** не `SC_CLOSE` / `ShowWindow` / Esc на LiteShell winit HWND. Закриття рідного Пуск: `PostMessage(WM_SYSCOMMAND, SC_CLOSE)`, `WM_CLOSE`, `ShowWindow(SW_HIDE)`. **Немає глобального Esc** (`WM_KEYDOWN VK_ESCAPE`) — він закривав би наш flyout. **Не** `SendInput(VK_LWIN)` з хука і не з dismiss. **Не** `SC_TASKLIST` (0xF130 відкриває Пуск). **Не** TerminateProcess StartMenuExperienceHost. Dummy `vkE8` лишається як маска, але Win11 Start ним не глушиться на кожному другому натисканні. Solo-toggle лише на **keyup** (`win_key_state`), не на keydown+keyup.
 
-## Не входить у MVP
+Приховане flyout **не** зупиняє pump. Бар завжди видимий. Не `ViewportCommand::Visible(false)` (egui #5229). Hide: `Window::set_visible(false)` лише на flyout. Win32 LISTBOX попап був обхід і **deadlock** (`Mutex` + `SendMessage`); не повертати.
 
-- таскбар, desktop, tray, `HKCU\...\Winlogon\Shell`;
+## Не входить у цей інкремент
+
+- `HKCU\...\Winlogon\Shell`;
+- `SPI_SETWORKAREA` (задокументовано як наступний крок у `taskbar.rs`);
 - `shell:AppsFolder` / AppX;
 - перехоплення правої Win і захищених комбінацій;
 - elevated service / keyboard filter driver.

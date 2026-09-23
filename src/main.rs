@@ -1,11 +1,28 @@
 #![windows_subsystem = "windows"]
 
+mod audio;
+mod bar_logic;
 mod catalog;
+mod category_moves;
+mod chrome;
+mod cpl;
+mod hidden_apps;
 mod hotkey;
+mod icons;
+mod jumplist;
+mod launcher_folders;
+mod loc;
 mod logutil;
+mod pins;
+mod settings;
+mod start_dismiss;
+mod status;
 mod taskbar;
+mod tray;
 mod ui;
 mod win_key_state;
+mod winx;
+mod work_area;
 
 use std::sync::OnceLock;
 
@@ -35,8 +52,8 @@ fn main() {
         }
     }
 
-    let items = catalog::load();
-    ui::run(items);
+    let groups = catalog::load();
+    ui::run(groups);
 }
 
 fn acquire_single_instance() -> bool {

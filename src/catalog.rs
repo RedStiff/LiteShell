@@ -1,4 +1,5 @@
 use std::collections::hash_map::DefaultHasher;
+use std::collections::BTreeMap;
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::os::windows::ffi::OsStrExt;
@@ -6,22 +7,19 @@ use std::path::{Path, PathBuf};
 
 use image::RgbaImage;
 use windows::core::{Interface, PCWSTR};
-use windows::Win32::Foundation::{HWND, MAX_PATH};
-use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC, SelectObject,
-    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HGDIOBJ,
-};
-use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL;
+use windows::Win32::Foundation::MAX_PATH;
 use windows::Win32::System::Com::{CoCreateInstance, IPersistFile, CLSCTX_INPROC_SERVER, STGM_READ};
-use windows::Win32::UI::Shell::{
-    IShellLinkW, SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SLGP_RAWPATH, ShellLink,
-};
-use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, DrawIconEx, DI_NORMAL, HICON};
+use windows::Win32::UI::Shell::{IShellLinkW, SLGP_RAWPATH, ShellLink};
 
+use crate::bar_logic;
+use crate::icons;
 use crate::logutil;
 
-const ICON_PX: i32 = 32;
+const ICON_PX: i32 = bar_logic::LAUNCHER_ICON_DIP as i32;
 const LNK_EXTENSION: &str = "lnk";
+
+/// First-level folder under Start Menu\\Programs, or [`ROOT_GROUP`] for loose .lnk files.
+pub const ROOT_GROUP: &str = "Programs";
 
 #[derive(Clone)]
 pub struct StartItem {
@@ -33,16 +31,71 @@ pub struct StartItem {
     pub _working_dir: String,
 }
 
-pub fn load() -> Vec<StartItem> {
-    let mut items = Vec::new();
+#[derive(Clone)]
+pub struct StartGroup {
+    pub name: String,
+    pub items: Vec<StartItem>,
+}
+
+pub fn load() -> Vec<StartGroup> {
+    let mut pairs = Vec::new();
     for root in start_menu_roots() {
         if root.is_dir() {
-            collect_lnk_files(&root, &mut items);
+            collect_lnk_files(&root, &root, &mut pairs);
         }
     }
-    items.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-    logutil::info(&format!("catalog loaded: {} shortcuts", items.len()));
-    items
+    let groups = assemble_groups(pairs);
+    let total: usize = groups.iter().map(|g| g.items.len()).sum();
+    logutil::info(&format!(
+        "catalog loaded: {} groups, {} shortcuts",
+        groups.len(),
+        total
+    ));
+    groups
+}
+
+/// Group name from the first folder under `programs_root`. Root-level .lnk → [`ROOT_GROUP`].
+pub fn group_name_for(programs_root: &Path, lnk: &Path) -> String {
+    let Ok(relative) = lnk.strip_prefix(programs_root) else {
+        return ROOT_GROUP.to_string();
+    };
+    let mut parts = relative.iter();
+    let first = parts.next();
+    let has_nested = parts.next().is_some();
+    match (first, has_nested) {
+        (Some(folder), true) => folder.to_string_lossy().into_owned(),
+        _ => ROOT_GROUP.to_string(),
+    }
+}
+
+pub fn assemble_groups(pairs: Vec<(String, StartItem)>) -> Vec<StartGroup> {
+    let mut map: BTreeMap<String, Vec<StartItem>> = BTreeMap::new();
+    for (group, item) in pairs {
+        let list = map.entry(group).or_default();
+        if list.iter().any(|existing| existing.lnk_path == item.lnk_path) {
+            continue;
+        }
+        list.push(item);
+    }
+
+    let mut root = None;
+    let mut others = Vec::new();
+    for (name, mut items) in map {
+        items.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        let group = StartGroup { name, items };
+        if group.name == ROOT_GROUP {
+            root = Some(group);
+        } else {
+            others.push(group);
+        }
+    }
+    others.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    let mut groups = Vec::new();
+    if let Some(root) = root {
+        groups.push(root);
+    }
+    groups.extend(others);
+    groups
 }
 
 pub fn name_matches_query(name: &str, query: &str) -> bool {
@@ -73,7 +126,7 @@ fn start_menu_roots() -> Vec<PathBuf> {
     roots
 }
 
-fn collect_lnk_files(dir: &Path, items: &mut Vec<StartItem>) {
+fn collect_lnk_files(programs_root: &Path, dir: &Path, pairs: &mut Vec<(String, StartItem)>) {
     let entries = match fs::read_dir(dir) {
         Ok(e) => e,
         Err(err) => {
@@ -85,7 +138,7 @@ fn collect_lnk_files(dir: &Path, items: &mut Vec<StartItem>) {
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
-            collect_lnk_files(&path, items);
+            collect_lnk_files(programs_root, &path, pairs);
             continue;
         }
         let is_lnk = path
@@ -96,7 +149,10 @@ fn collect_lnk_files(dir: &Path, items: &mut Vec<StartItem>) {
             continue;
         }
         match resolve_lnk(&path) {
-            Ok(item) => items.push(item),
+            Ok(item) => {
+                let group = group_name_for(programs_root, &path);
+                pairs.push((group, item));
+            }
             Err(err) => logutil::error(&format!("lnk {}: {err}", path.display())),
         }
     }
@@ -147,9 +203,10 @@ fn resolve_lnk(lnk: &Path) -> windows::core::Result<StartItem> {
 
 fn extract_and_cache_icon(source: &Path, lnk: &Path) -> PathBuf {
     let cache_path = cache_file_for(source, lnk);
-    if cache_path.is_file() {
+    if cache_path.is_file() && png_has_visible_pixels(&cache_path) {
         return cache_path;
     }
+    let _ = fs::remove_file(&cache_path);
 
     match extract_icon_png(source, lnk, &cache_path) {
         Ok(()) => cache_path,
@@ -160,10 +217,21 @@ fn extract_and_cache_icon(source: &Path, lnk: &Path) -> PathBuf {
     }
 }
 
+fn png_has_visible_pixels(path: &Path) -> bool {
+    let Ok(bytes) = fs::read(path) else {
+        return false;
+    };
+    let Ok(image) = image::load_from_memory(&bytes) else {
+        return false;
+    };
+    icons::pixels_visible(image.to_rgba8().as_raw())
+}
+
 fn cache_file_for(source: &Path, lnk: &Path) -> PathBuf {
     let mut hasher = DefaultHasher::new();
     source.hash(&mut hasher);
     lnk.hash(&mut hasher);
+    2u32.hash(&mut hasher);
     if let Ok(meta) = fs::metadata(lnk) {
         if let Ok(modified) = meta.modified() {
             modified.hash(&mut hasher);
@@ -173,78 +241,15 @@ fn cache_file_for(source: &Path, lnk: &Path) -> PathBuf {
 }
 
 fn extract_icon_png(source: &Path, lnk: &Path, dest: &Path) -> windows::core::Result<()> {
-    unsafe {
-        let mut info = SHFILEINFOW::default();
-        let probe = if source.exists() { source } else { lnk };
-        let wide = wide_null(probe);
-        let handle = SHGetFileInfoW(
-            PCWSTR(wide.as_ptr()),
-            FILE_ATTRIBUTE_NORMAL,
-            Some(&mut info),
-            std::mem::size_of::<SHFILEINFOW>() as u32,
-            SHGFI_ICON | SHGFI_LARGEICON,
-        );
-        if handle == 0 {
-            return Err(windows::core::Error::from_win32());
-        }
-        let hicon = info.hIcon;
-        let pixels = hicon_to_rgba(hicon, ICON_PX);
-        let _ = DestroyIcon(hicon);
-        let pixels = pixels.ok_or_else(windows::core::Error::from_win32)?;
-        let image = RgbaImage::from_raw(ICON_PX as u32, ICON_PX as u32, pixels)
-            .ok_or_else(windows::core::Error::from_win32)?;
-        image
-            .save(dest)
-            .map_err(|_| windows::core::Error::from_win32())?;
-        Ok(())
-    }
-}
-
-fn hicon_to_rgba(icon: HICON, size: i32) -> Option<Vec<u8>> {
-    unsafe {
-        let hdc_screen = GetDC(Some(HWND::default()));
-        if hdc_screen.is_invalid() {
-            return None;
-        }
-        let hdc = CreateCompatibleDC(Some(hdc_screen));
-        if hdc.is_invalid() {
-            let _ = ReleaseDC(Some(HWND::default()), hdc_screen);
-            return None;
-        }
-
-        let bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: size,
-                biHeight: -size,
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-
-        let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
-        let hbmp = CreateDIBSection(Some(hdc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
-        let old = SelectObject(hdc, HGDIOBJ(hbmp.0));
-        let _ = DrawIconEx(hdc, 0, 0, icon, size, size, 0, None, DI_NORMAL);
-
-        let byte_count = (size * size * 4) as usize;
-        let mut rgba = vec![0u8; byte_count];
-        if !bits.is_null() {
-            std::ptr::copy_nonoverlapping(bits as *const u8, rgba.as_mut_ptr(), byte_count);
-        }
-        for px in rgba.chunks_exact_mut(4) {
-            px.swap(0, 2);
-        }
-
-        let _ = SelectObject(hdc, old);
-        let _ = DeleteObject(HGDIOBJ(hbmp.0));
-        let _ = DeleteDC(hdc);
-        let _ = ReleaseDC(Some(HWND::default()), hdc_screen);
-        Some(rgba)
-    }
+    let pixels = icons::rgba_from_path(lnk, ICON_PX)
+        .or_else(|| icons::rgba_from_path(source, ICON_PX))
+        .ok_or_else(windows::core::Error::from_win32)?;
+    let image = RgbaImage::from_raw(ICON_PX as u32, ICON_PX as u32, pixels)
+        .ok_or_else(windows::core::Error::from_win32)?;
+    image
+        .save(dest)
+        .map_err(|_| windows::core::Error::from_win32())?;
+    Ok(())
 }
 
 fn wide_null(path: &Path) -> Vec<u16> {
@@ -261,7 +266,8 @@ fn utf16_to_string(buf: &[u16]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::name_matches_query;
+    use super::*;
+    use std::path::PathBuf;
 
     #[test]
     fn empty_query_matches_all() {
@@ -280,5 +286,79 @@ mod tests {
     fn unicode_names() {
         assert!(name_matches_query("Калькулятор", "кальк"));
         assert!(!name_matches_query("Калькулятор", "notepad"));
+    }
+
+    #[test]
+    fn first_level_folder_is_group() {
+        let root = Path::new(r"C:\Start\Programs");
+        assert_eq!(
+            group_name_for(root, Path::new(r"C:\Start\Programs\Notepad.lnk")),
+            ROOT_GROUP
+        );
+        assert_eq!(
+            group_name_for(root, Path::new(r"C:\Start\Programs\Accessories\Paint.lnk")),
+            "Accessories"
+        );
+        assert_eq!(
+            group_name_for(
+                root,
+                Path::new(r"C:\Start\Programs\Accessories\System\cmd.lnk")
+            ),
+            "Accessories"
+        );
+    }
+
+    #[test]
+    fn assemble_groups_root_first_then_az() {
+        let pairs = vec![
+            dummy_pair("Z Tools", "Zed"),
+            dummy_pair(ROOT_GROUP, "Notepad"),
+            dummy_pair("Accessories", "Paint"),
+            dummy_pair("Accessories", "WordPad"),
+        ];
+        let groups = assemble_groups(pairs);
+        let names: Vec<&str> = groups.iter().map(|g| g.name.as_str()).collect();
+        assert_eq!(names, vec![ROOT_GROUP, "Accessories", "Z Tools"]);
+        assert_eq!(
+            groups[1]
+                .items
+                .iter()
+                .map(|i| i.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Paint", "WordPad"]
+        );
+    }
+
+    #[test]
+    fn assemble_groups_dedupes_same_lnk_path() {
+        let path = PathBuf::from(r"C:\Start\Programs\Notepad.lnk");
+        let pairs = vec![
+            (
+                ROOT_GROUP.to_string(),
+                dummy_item("Notepad", path.clone()),
+            ),
+            (ROOT_GROUP.to_string(), dummy_item("Notepad", path)),
+        ];
+        let groups = assemble_groups(pairs);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].items.len(), 1);
+    }
+
+    fn dummy_pair(group: &str, name: &str) -> (String, StartItem) {
+        (
+            group.to_string(),
+            dummy_item(name, PathBuf::from(format!(r"C:\Start\Programs\{name}.lnk"))),
+        )
+    }
+
+    fn dummy_item(name: &str, lnk_path: PathBuf) -> StartItem {
+        StartItem {
+            name: name.to_string(),
+            lnk_path,
+            icon_path: PathBuf::new(),
+            _target_path: String::new(),
+            _arguments: String::new(),
+            _working_dir: String::new(),
+        }
     }
 }

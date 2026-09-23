@@ -1,28 +1,36 @@
-//! Start flyout on the DE compositor stack: winit EventLoop + egui_glow.
-//! The loop never stops pumping. Hide uses `Window::set_visible(false)` with
-//! `ControlFlow::Wait` so `EventLoopProxy` UserEvents still wake the UI.
-//! Do not use eframe or `ViewportCommand::Visible(false)` (egui #5229).
+//! Several winit windows on one EventLoop: locked taskbar + distinct popouts
+//! (Start, Wi-Fi, volume, Bluetooth, overflow, task menu). They never replace
+//! each other. Hide of a popout must not freeze the bar (egui #5229).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::num::NonZeroU32;
 use std::os::windows::ffi::OsStrExt;
+use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
+use egui::text::{LayoutJob, TextFormat};
 use egui::{
-    Color32, ColorImage, CornerRadius, Frame, Key, Margin, Sense, TextureHandle, TextureOptions, Vec2,
+    Align, Button, Color32, ColorImage, FontId, Frame, Id, Image, Key, Layout, Margin, Pos2,
+    Rect,
+    RichText, Sense, Slider, Stroke, TextureHandle, TextureOptions, UiBuilder, Vec2,
 };
 use glow::HasContext as _;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HWND, POINT};
+use windows::core::{GUID, PCWSTR};
+use windows::Win32::Foundation::{HWND, POINT, RECT};
+use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_TRANSITIONS_FORCEDISABLED};
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
+    CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, GetMonitorInfoW, MonitorFromPoint,
+    SetWindowRgn, MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, RGN_OR,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, SetForegroundWindow, SetWindowPos, HWND_TOPMOST, SWP_SHOWWINDOW, SW_SHOWNORMAL,
+    GetClientRect, GetCursorPos, GetForegroundWindow, SetForegroundWindow, SetWindowPos,
+    HWND_TOPMOST,
+    SWP_NOACTIVATE, SWP_NOREDRAW, SWP_SHOWWINDOW, SW_SHOWNORMAL,
 };
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
@@ -31,35 +39,227 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy}
 use winit::platform::windows::{CornerPreference, WindowAttributesExtWindows};
 use winit::window::{Window, WindowAttributes, WindowId, WindowLevel};
 
-use crate::catalog::StartItem;
+use crate::audio::{self, VolumeState};
+use crate::bar_logic;
+use crate::catalog::{StartGroup, StartItem};
+use crate::category_moves;
+use crate::chrome;
+use crate::cpl;
+use crate::hidden_apps;
 use crate::hotkey;
+use crate::icons;
+use crate::jumplist;
+use crate::launcher_folders::{self, FolderItem, LauncherFolder};
+use crate::loc;
 use crate::logutil;
+use crate::pins::{self, Pin};
+use crate::settings::{self, BarEdge, Settings, ThemeId};
+use crate::start_dismiss;
+use crate::status::{self, BtDevice, StatusChips, WifiNetwork};
+use crate::taskbar::{self, TaskEntry};
+use crate::tray::{self, TrayIcon};
+use crate::win_key_state::{TaskMods, TaskNav};
+use crate::winx;
+use crate::work_area;
 
-const MENU_WIDTH_DIP: f32 = 480.0;
 const MENU_HEIGHT_DIP: f32 = 640.0;
-const ICON_UI_SIZE: f32 = 28.0;
+const WIFI_WIDTH_DIP: f32 = 340.0;
+const WIFI_HEIGHT_DIP: f32 = 620.0;
+const WIFI_HEADER_DIP: f32 = 180.0;
+const WIFI_ROW_DIP: f32 = 32.0;
+const WIFI_ROW_GAP_DIP: f32 = 8.0;
+const WIFI_MAX_VISIBLE: usize = 10;
+const VOLUME_WIDTH_DIP: f32 = 300.0;
+const VOLUME_HEIGHT_DIP: f32 = 120.0;
+const CALENDAR_WIDTH_DIP: f32 = 320.0;
+const CALENDAR_HEIGHT_DIP: f32 = 480.0;
+const LANGUAGE_WIDTH_DIP: f32 = 260.0;
+const LANGUAGE_HEIGHT_DIP: f32 = 280.0;
+const BATTERY_WIDTH_DIP: f32 = 260.0;
+const BATTERY_HEIGHT_DIP: f32 = 220.0;
+const BATTERY_LOW_PERCENT: u8 = 15;
+const BT_WIDTH_DIP: f32 = 340.0;
+const BT_HEIGHT_DIP: f32 = 440.0;
+const OVERFLOW_WIDTH_DIP: f32 = 360.0;
+const OVERFLOW_POPOUT_HEIGHT_DIP: f32 = 560.0;
+const TASK_MENU_WIDTH_DIP: f32 = 280.0;
+const TASK_MENU_HEIGHT_DIP: f32 = 140.0;
+const TASK_MENU_LIST_MAX_DIP: f32 = 400.0;
+const SETTINGS_WIDTH_DIP: f32 = 440.0;
+const SETTINGS_HEIGHT_DIP: f32 = 620.0;
+const CPL_WIDTH_DIP: f32 = 480.0;
+const CPL_HEIGHT_DIP: f32 = 560.0;
+const WINX_WIDTH_DIP: f32 = 300.0;
+const WINX_HEIGHT_DIP: f32 = 560.0;
 const DEFAULT_DPI: u32 = 96;
-
-const COLOR_BG: Color32 = Color32::from_rgb(32, 32, 36);
-const COLOR_SEARCH: Color32 = Color32::from_rgb(45, 45, 50);
-const COLOR_ROW_HOVER: Color32 = Color32::from_rgb(55, 55, 62);
-const COLOR_ROW_SELECTED: Color32 = Color32::from_rgb(0, 103, 192);
-const COLOR_TEXT: Color32 = Color32::from_rgb(242, 242, 242);
-const COLOR_MUTED: Color32 = Color32::from_rgb(160, 160, 168);
+const DISMISS_RETRIES: u8 = 10;
+const DISMISS_RETRY_MS: u64 = 80;
+const CLOCK_TICK_MS: u64 = 1000;
+const WIFI_REFRESH_MS: u64 = 3000;
+const FOCUS_GRACE: Duration = Duration::from_millis(400);
+const VOLUME_OSD_HOLD: Duration = Duration::from_millis(1400);
 
 #[derive(Clone, Debug)]
 pub enum UserEvent {
     ToggleMenu,
     RequestRedraw,
+    ActivateTask {
+        index: u8,
+        mods: TaskMods,
+    },
+    TaskNavigate(TaskNav),
 }
 
 enum FlyoutCmd {
     None,
     Hide,
     Launch(StartItem),
+    TogglePin { path: String, title: String },
+    MergeFolder {
+        a: FolderItem,
+        b: FolderItem,
+        into_folder: Option<String>,
+    },
+    CombineFolders { source_id: String, target_id: String },
+    UnpackFolder(String),
+    OpenFolder(String),
+    RenameFolder { id: String, title: String },
+    HideApp(String),
+    UnhideApp(String),
+    ToggleShowHidden,
+    MoveToFolder {
+        path: String,
+        title: String,
+        from_id: Option<String>,
+        to_id: String,
+    },
+    HideCategory(String),
+    UnhideCategory(String),
+    MergeCategories { source_id: String, target_id: String },
 }
 
-pub fn run(items: Vec<StartItem>) {
+enum FlyoutShellCmd {
+    None,
+    Hide,
+    Launch(StartItem),
+    TogglePin { path: String, title: String },
+    MergeFolder {
+        a: FolderItem,
+        b: FolderItem,
+        into_folder: Option<String>,
+    },
+    CombineFolders { source_id: String, target_id: String },
+    UnpackFolder(String),
+    OpenFolder(String),
+    RenameFolder { id: String, title: String },
+    HideApp(String),
+    UnhideApp(String),
+    ToggleShowHidden,
+    MoveToFolder {
+        path: String,
+        title: String,
+        from_id: Option<String>,
+        to_id: String,
+    },
+    HideCategory(String),
+    UnhideCategory(String),
+    MergeCategories { source_id: String, target_id: String },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PopoutId {
+    Start,
+    Wifi,
+    Volume,
+    Bluetooth,
+    Overflow,
+    TaskMenu,
+    Settings,
+    ControlPanel,
+    WinX,
+    Calendar,
+    Language,
+    Battery,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PopoutAnchor {
+    StartLeft,
+    StatusRight,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OverflowPanel {
+    Tray,
+    Windows,
+}
+
+#[derive(Clone, Debug)]
+struct TaskMenuTarget {
+    hwnd: isize,
+    path: String,
+    title: String,
+    pinned: bool,
+    recent: Vec<jumplist::RecentItem>,
+}
+
+enum BarCmd {
+    None,
+    ToggleMenu,
+    Activate(isize),
+    LaunchExe(String),
+    RunAs(String),
+    TogglePin { path: String, title: String },
+    ReorderPins { from: usize, to: usize },
+    CloseWindow(isize),
+    CloseWindows(Vec<isize>),
+    OpenTaskMenu {
+        hwnd: isize,
+        path: String,
+        title: String,
+        pinned: bool,
+    },
+    ToggleWifi,
+    ToggleVolume,
+    ToggleCalendar,
+    ShiftCalendar(i32),
+    CalendarToday,
+    ToggleLanguage,
+    ToggleBattery,
+    SelectLanguage(u32),
+    ToggleBluetooth,
+    ToggleOverflow,
+    ToggleSeatOverflow,
+    ClickTray(TrayIcon),
+    ConnectWifi { guid: GUID, profile: String },
+    SetWifiRadio { on: bool },
+    RefreshWifi,
+    SetBluetooth { on: bool },
+    SetVolume { percent: u8 },
+    WheelVolume { percent: u8 },
+    SetMute { muted: bool },
+    SetBrightness { percent: u8 },
+    OpenSettings,
+    OpenTaskMgr,
+    OpenLiteShellDir,
+    OpenSound,
+    OpenWifiSettings,
+    OpenBtSettings,
+    OpenLanguageSettings,
+    OpenPowerSettings,
+    ToggleDesktop,
+    OpenWinX,
+    OpenControlPanel,
+    SetTheme(ThemeId),
+    SetEdge(BarEdge),
+    LaunchCpl(&'static str),
+    WinXLaunch(&'static str),
+    RefreshBluetooth,
+    ReplaceSettings(settings::Settings),
+    HideTaskMenu,
+}
+
+pub fn run(groups: Vec<StartGroup>) {
     let event_loop = match EventLoop::<UserEvent>::with_user_event().build() {
         Ok(event_loop) => event_loop,
         Err(err) => {
@@ -69,182 +269,1127 @@ pub fn run(items: Vec<StartItem>) {
     };
     let proxy = event_loop.create_proxy();
     let wake_proxy = proxy.clone();
-    hotkey::start(Arc::new(move || {
-        let _ = wake_proxy.send_event(UserEvent::ToggleMenu);
+    hotkey::start(Arc::new(move |event| {
+        let user = match event {
+            hotkey::HotkeyWake::ToggleMenu => UserEvent::ToggleMenu,
+            hotkey::HotkeyWake::ActivateTask { index, mods } => {
+                UserEvent::ActivateTask { index, mods }
+            }
+            hotkey::HotkeyWake::TaskNavigate(nav) => UserEvent::TaskNavigate(nav),
+        };
+        let _ = wake_proxy.send_event(user);
     }));
-
-    logutil::info("entering winit+egui event loop (ControlFlow::Wait, UserEvent toggle)");
-    let mut app = ShellApp::new(items, proxy);
+    tray::start();
+    logutil::info("entering winit+egui event loop (bar always visible, flyout toggled)");
+    let mut app = ShellApp::new(groups, proxy);
     if let Err(err) = event_loop.run_app(&mut app) {
         logutil::error(&format!("winit event loop exited: {err}"));
     }
 }
 
-struct ShellApp {
-    items: Vec<StartItem>,
-    proxy: EventLoopProxy<UserEvent>,
-    gl_window: Option<GlutinWindowContext>,
-    gl: Option<Arc<glow::Context>>,
-    egui_glow: Option<egui_glow::EguiGlow>,
-    textures: HashMap<String, TextureHandle>,
-    query: String,
-    selected: usize,
-    visible: bool,
-    saw_focus: bool,
-    focus_search: bool,
-    pending_toggle: bool,
-    create_failed: bool,
+struct GlowSurface {
+    gl_window: GlutinWindowContext,
+    gl: Arc<glow::Context>,
+    egui_glow: egui_glow::EguiGlow,
+    /// Physical outer position + inner size. egui ViewportCommand must not override this.
+    locked_pos: Option<PhysicalPosition<i32>>,
+    locked_size: Option<PhysicalSize<u32>>,
 }
 
-impl ShellApp {
-    fn new(items: Vec<StartItem>, proxy: EventLoopProxy<UserEvent>) -> Self {
-        Self {
-            items,
-            proxy,
-            gl_window: None,
-            gl: None,
-            egui_glow: None,
-            textures: HashMap::new(),
-            query: String::new(),
-            selected: 0,
-            visible: false,
-            saw_focus: false,
-            focus_search: true,
-            pending_toggle: false,
-            create_failed: false,
-        }
-    }
-
-    fn attach_display(&mut self, event_loop: &ActiveEventLoop) {
-        if self.gl_window.is_some() || self.create_failed {
-            return;
-        }
-        let (gl_window, gl) = match create_display(event_loop) {
-            Ok(pair) => pair,
-            Err(err) => {
-                logutil::error(&format!("start flyout window create failed: {err}"));
-                self.create_failed = true;
-                return;
-            }
-        };
-        gl_window.window().set_visible(false);
-        let gl = Arc::new(gl);
+impl GlowSurface {
+    fn new(
+        event_loop: &ActiveEventLoop,
+        attrs: WindowAttributes,
+        proxy: EventLoopProxy<UserEvent>,
+    ) -> Result<Self, String> {
+        let gl_window = unsafe { GlutinWindowContext::new(event_loop, attrs)? };
+        let gl = Arc::new(unsafe {
+            glow::Context::from_loader_function(|symbol| {
+                let Ok(cstr) = std::ffi::CString::new(symbol) else {
+                    return std::ptr::null();
+                };
+                gl_window.get_proc_address(&cstr)
+            })
+        });
         let egui_glow = egui_glow::EguiGlow::new(event_loop, Arc::clone(&gl), None, None, true);
-        apply_shell_style(&egui_glow.egui_ctx);
-
-        let event_loop_proxy = self.proxy.clone();
+        chrome::apply_theme(&egui_glow.egui_ctx, ThemeId::Studio);
         egui_glow
             .egui_ctx
             .set_request_repaint_callback(move |info| {
                 if info.delay.is_zero() {
-                    let _ = event_loop_proxy.send_event(UserEvent::RequestRedraw);
+                    let _ = proxy.send_event(UserEvent::RequestRedraw);
                 }
             });
-
-        self.gl_window = Some(gl_window);
-        self.gl = Some(gl);
-        self.egui_glow = Some(egui_glow);
-        self.preload_icons();
-        match self.hwnd() {
-            Some(hwnd) => logutil::info(&format!("ui winit hwnd={:?}", hwnd.0)),
-            None => logutil::error("ui winit window has no Win32 HWND"),
-        }
+        Ok(Self {
+            gl_window,
+            gl,
+            egui_glow,
+            locked_pos: None,
+            locked_size: None,
+        })
     }
 
-    fn preload_icons(&mut self) {
-        let Some(egui_glow) = self.egui_glow.as_ref() else {
-            return;
-        };
-        let ctx = egui_glow.egui_ctx.clone();
-        for item in &self.items {
-            let key = item.lnk_path.to_string_lossy().into_owned();
-            if self.textures.contains_key(&key) {
-                continue;
-            }
-            if let Some(texture) = load_icon_texture(&ctx, item) {
-                self.textures.insert(key, texture);
-            }
-        }
+    fn window(&self) -> &Window {
+        self.gl_window.window()
+    }
+
+    fn window_id(&self) -> WindowId {
+        self.window().id()
     }
 
     fn hwnd(&self) -> Option<HWND> {
-        let window = self.gl_window.as_ref()?.window();
-        let handle = window.window_handle().ok()?;
+        let handle = self.window().window_handle().ok()?;
         match handle.as_raw() {
             RawWindowHandle::Win32(win) => Some(HWND(win.hwnd.get() as *mut c_void)),
             _ => None,
         }
     }
 
+    fn make_current(&self) -> Result<(), String> {
+        self.gl_window.make_current()
+    }
+
+    fn resize(&mut self, physical_size: PhysicalSize<u32>) {
+        if self.make_current().is_ok() {
+            self.gl_window.resize(physical_size);
+        }
+    }
+
+    fn on_window_event(&mut self, event: &WindowEvent) -> bool {
+        self.egui_glow
+            .on_window_event(self.gl_window.window(), event)
+            .repaint
+    }
+
+    fn set_locked_geom(&mut self, pos: PhysicalPosition<i32>, size: PhysicalSize<u32>) {
+        self.locked_pos = Some(pos);
+        self.locked_size = Some(size);
+    }
+
+    /// Undo egui `ViewportCommand::{InnerSize,MinInnerSize,MaxInnerSize,OuterPosition}`.
+    /// Never `SWP_SHOWWINDOW` here — that steals focus from the flyout.
+    fn enforce_locked_geom(&self) {
+        let Some(size) = self.locked_size else {
+            return;
+        };
+        let window = self.window();
+        window.set_resizable(false);
+        window.set_min_inner_size(Some(size));
+        window.set_max_inner_size(Some(size));
+        if window.inner_size() != size {
+            let _ = window.request_inner_size(size);
+        }
+        let Some(pos) = self.locked_pos else {
+            return;
+        };
+        let drifted = match window.outer_position() {
+            Ok(current) => (current.x - pos.x).abs() > 8 || (current.y - pos.y).abs() > 8,
+            Err(_) => true,
+        };
+        if drifted {
+            window.set_outer_position(pos);
+        }
+    }
+
+    fn run_and_swap<F>(&mut self, paint: F) -> Result<(), String>
+    where
+        F: FnMut(&egui::Context),
+    {
+        self.make_current()?;
+        self.egui_glow.run(self.gl_window.window(), paint);
+        // egui_glow applies viewport resize/move; snap back before present.
+        self.enforce_locked_geom();
+        unsafe {
+            self.gl.clear_color(0.114, 0.114, 0.122, 1.0);
+            self.gl.clear(glow::COLOR_BUFFER_BIT);
+        }
+        self.egui_glow.paint(self.gl_window.window());
+        self.gl_window
+            .swap_buffers()
+            .map_err(|err| format!("swap_buffers failed: {err}"))
+    }
+
+    fn destroy(&mut self) {
+        self.egui_glow.destroy();
+    }
+}
+
+struct PopoutWin {
+    surface: GlowSurface,
+    visible: bool,
+    saw_focus: bool,
+    ignore_focus_loss_until: Instant,
+    width_dip: f32,
+    height_dip: f32,
+    anchor: PopoutAnchor,
+}
+
+impl PopoutWin {
+    fn window_id(&self) -> WindowId {
+        self.surface.window_id()
+    }
+
+    fn hwnd(&self) -> Option<HWND> {
+        self.surface.hwnd()
+    }
+
+    fn arm_focus_grace(&mut self) {
+        self.saw_focus = false;
+        self.ignore_focus_loss_until = Instant::now() + FOCUS_GRACE;
+    }
+}
+
+struct ShellApp {
+    groups: Vec<StartGroup>,
+    proxy: EventLoopProxy<UserEvent>,
+    start: Option<PopoutWin>,
+    wifi: Option<PopoutWin>,
+    volume: Option<PopoutWin>,
+    bluetooth: Option<PopoutWin>,
+    overflow: Option<PopoutWin>,
+    task_menu: Option<PopoutWin>,
+    settings_win: Option<PopoutWin>,
+    cpl_win: Option<PopoutWin>,
+    winx: Option<PopoutWin>,
+    calendar: Option<PopoutWin>,
+    language: Option<PopoutWin>,
+    battery: Option<PopoutWin>,
+    bar: Option<GlowSurface>,
+    textures: HashMap<String, TextureHandle>,
+    query: String,
+    selected: usize,
+    focus_search: bool,
+    pending_toggle: bool,
+    task_nav: Option<usize>,
+    create_failed: bool,
+    jump_letter: Option<char>,
+    dismiss_retries: u8,
+    bar_textures: HashMap<String, TextureHandle>,
+    overflow_textures: HashMap<String, TextureHandle>,
+    icon_failed: HashSet<String>,
+    user_pins: Vec<Pin>,
+    status: StatusChips,
+    volume_state: VolumeState,
+    status_ticks: u8,
+    last_bar_geom: Option<(i32, i32, i32, i32)>,
+    wifi_networks: Vec<WifiNetwork>,
+    wifi_error: Option<String>,
+    wifi_radio_on: bool,
+    wifi_hardware_on: bool,
+    wifi_connected_ssid: Option<String>,
+    last_wifi_refresh: Instant,
+    wifi_opened_at: Option<Instant>,
+    volume_osd_until: Option<Instant>,
+    brightness: Option<status::MonitorBrightness>,
+    tray_icons: Vec<TrayIcon>,
+    hwnd_order: HashMap<isize, u64>,
+    hwnd_order_seq: u64,
+    task_menu_target: Option<TaskMenuTarget>,
+    settings: Settings,
+    bt_devices: Vec<BtDevice>,
+    launcher_folders: Vec<LauncherFolder>,
+    open_launcher_folder: Option<String>,
+    hidden_apps: Vec<String>,
+    show_hidden_apps: bool,
+    hidden_categories: Vec<String>,
+    category_overrides: HashMap<String, String>,
+    /// Last foreground HWND that was not LiteShell (for native minimize-toggle).
+    last_app_hwnd: Option<isize>,
+    bar_overflow: Vec<BarSlot>,
+    bar_peers: Vec<(isize, String)>,
+    overflow_panel: OverflowPanel,
+    calendar_year: i32,
+    calendar_month: u32,
+}
+
+impl ShellApp {
+    fn new(groups: Vec<StartGroup>, proxy: EventLoopProxy<UserEvent>) -> Self {
+        let mut launcher_folders = launcher_folders::load();
+        normalize_launcher_folder_paths(&mut launcher_folders, &groups);
+        launcher_folders::save(&launcher_folders);
+        let this = Self {
+            groups,
+            proxy,
+            start: None,
+            wifi: None,
+            volume: None,
+            bluetooth: None,
+            overflow: None,
+            task_menu: None,
+            settings_win: None,
+            cpl_win: None,
+            winx: None,
+            calendar: None,
+            language: None,
+            battery: None,
+            bar: None,
+            textures: HashMap::new(),
+            query: String::new(),
+            selected: 0,
+            focus_search: true,
+            pending_toggle: false,
+            task_nav: None,
+            create_failed: false,
+            jump_letter: None,
+            dismiss_retries: 0,
+            bar_textures: HashMap::new(),
+            overflow_textures: HashMap::new(),
+            icon_failed: HashSet::new(),
+            user_pins: pins::load(),
+            status: status::probe(),
+            volume_state: audio::probe(),
+            status_ticks: 0,
+            last_bar_geom: None,
+            wifi_networks: Vec::new(),
+            wifi_error: None,
+            wifi_radio_on: false,
+            wifi_hardware_on: true,
+            wifi_connected_ssid: None,
+            last_wifi_refresh: Instant::now(),
+            wifi_opened_at: None,
+            volume_osd_until: None,
+            brightness: None,
+            tray_icons: Vec::new(),
+            hwnd_order: HashMap::new(),
+            hwnd_order_seq: 0,
+            task_menu_target: None,
+            settings: settings::load(),
+            bt_devices: Vec::new(),
+            launcher_folders,
+            open_launcher_folder: None,
+            hidden_apps: hidden_apps::load(),
+            show_hidden_apps: false,
+            hidden_categories: hidden_apps::load_categories(),
+            category_overrides: category_moves::load(),
+            last_app_hwnd: None,
+            bar_overflow: Vec::new(),
+            bar_peers: Vec::new(),
+            overflow_panel: OverflowPanel::Tray,
+            calendar_year: 1,
+            calendar_month: 1,
+        };
+        logutil::info(&format!(
+            "pins on bar: {}",
+            this.user_pins.len()
+        ));
+        this
+    }
+
+    fn attach_displays(&mut self, event_loop: &ActiveEventLoop) {
+        if self.bar.is_some() || self.create_failed {
+            return;
+        }
+
+        let bar_attrs = WindowAttributes::default()
+            .with_title("LiteShellBar")
+            .with_inner_size(LogicalSize::new(800.0, chrome::BAR_HEIGHT_DIP))
+            .with_resizable(false)
+            .with_decorations(false)
+            .with_visible(false)
+            .with_window_level(WindowLevel::AlwaysOnTop)
+            .with_skip_taskbar(true)
+            .with_corner_preference(CornerPreference::DoNotRound);
+
+        match GlowSurface::new(event_loop, bar_attrs, self.proxy.clone()) {
+            Ok(bar) => {
+                match bar.hwnd() {
+                    Some(hwnd) => {
+                        suppress_window_flash(hwnd);
+                        logutil::info(&format!("ui bar hwnd={:?}", hwnd.0));
+                    }
+                    None => logutil::error("ui bar window has no Win32 HWND"),
+                }
+                self.bar = Some(bar);
+            }
+            Err(err) => {
+                logutil::error(&format!("taskbar window create failed: {err}"));
+                self.create_failed = true;
+                return;
+            }
+        }
+
+        self.start = self.make_popout(
+            event_loop,
+            "LiteShell",
+            bar_logic::launcher_flyout_width(bar_logic::LAUNCHER_FOLDER_DIP)
+                + f32::from(chrome::PAD_PANEL) * 2.0,
+            MENU_HEIGHT_DIP,
+            PopoutAnchor::StartLeft,
+        );
+        self.wifi = self.make_popout(
+            event_loop,
+            "LiteShellWifi",
+            WIFI_WIDTH_DIP,
+            WIFI_HEIGHT_DIP,
+            PopoutAnchor::StatusRight,
+        );
+        self.volume = self.make_popout(
+            event_loop,
+            "LiteShellVolume",
+            VOLUME_WIDTH_DIP,
+            VOLUME_HEIGHT_DIP,
+            PopoutAnchor::StatusRight,
+        );
+        self.bluetooth = self.make_popout(
+            event_loop,
+            "LiteShellBluetooth",
+            BT_WIDTH_DIP,
+            BT_HEIGHT_DIP,
+            PopoutAnchor::StatusRight,
+        );
+        self.overflow = self.make_popout(
+            event_loop,
+            "LiteShellOverflow",
+            OVERFLOW_WIDTH_DIP,
+            OVERFLOW_POPOUT_HEIGHT_DIP,
+            PopoutAnchor::StatusRight,
+        );
+        self.task_menu = self.make_popout(
+            event_loop,
+            "LiteShellTaskMenu",
+            TASK_MENU_WIDTH_DIP,
+            TASK_MENU_HEIGHT_DIP,
+            PopoutAnchor::StartLeft,
+        );
+        self.settings_win = self.make_popout(
+            event_loop,
+            "LiteShellSettings",
+            SETTINGS_WIDTH_DIP,
+            SETTINGS_HEIGHT_DIP,
+            PopoutAnchor::StatusRight,
+        );
+        self.cpl_win = self.make_popout(
+            event_loop,
+            "LiteShellControlPanel",
+            CPL_WIDTH_DIP,
+            CPL_HEIGHT_DIP,
+            PopoutAnchor::StatusRight,
+        );
+        self.winx = self.make_popout(
+            event_loop,
+            "LiteShellWinX",
+            WINX_WIDTH_DIP,
+            WINX_HEIGHT_DIP,
+            PopoutAnchor::StartLeft,
+        );
+        self.calendar = self.make_popout(
+            event_loop,
+            "LiteShellCalendar",
+            CALENDAR_WIDTH_DIP,
+            CALENDAR_HEIGHT_DIP,
+            PopoutAnchor::StatusRight,
+        );
+        self.language = self.make_popout(
+            event_loop,
+            "LiteShellLanguage",
+            LANGUAGE_WIDTH_DIP,
+            LANGUAGE_HEIGHT_DIP,
+            PopoutAnchor::StatusRight,
+        );
+        self.battery = self.make_popout(
+            event_loop,
+            "LiteShellBattery",
+            BATTERY_WIDTH_DIP,
+            BATTERY_HEIGHT_DIP,
+            PopoutAnchor::StatusRight,
+        );
+
+        self.apply_theme_all();
+        self.preload_icons();
+        self.place_bar();
+        self.lock_popout_geom(PopoutId::Start);
+        if let Some(bar) = self.bar.as_ref() {
+            bar.window().request_redraw();
+        }
+    }
+
+    fn make_popout(
+        &self,
+        event_loop: &ActiveEventLoop,
+        title: &'static str,
+        width_dip: f32,
+        height_dip: f32,
+        anchor: PopoutAnchor,
+    ) -> Option<PopoutWin> {
+        let attrs = WindowAttributes::default()
+            .with_title(title)
+            .with_inner_size(LogicalSize::new(width_dip, height_dip))
+            .with_resizable(false)
+            .with_decorations(false)
+            .with_visible(false)
+            .with_window_level(WindowLevel::AlwaysOnTop)
+            .with_skip_taskbar(true)
+            .with_corner_preference(CornerPreference::Round)
+            .with_undecorated_shadow(true);
+        match GlowSurface::new(event_loop, attrs, self.proxy.clone()) {
+            Ok(surface) => {
+                surface.window().set_visible(false);
+                match surface.hwnd() {
+                    Some(hwnd) => {
+                        suppress_window_flash(hwnd);
+                        logutil::info(&format!("ui {title} hwnd={:?}", hwnd.0));
+                    }
+                    None => logutil::error(&format!("ui {title} has no Win32 HWND")),
+                }
+                Some(PopoutWin {
+                    surface,
+                    visible: false,
+                    saw_focus: false,
+                    ignore_focus_loss_until: Instant::now(),
+                    width_dip,
+                    height_dip,
+                    anchor,
+                })
+            }
+            Err(err) => {
+                logutil::error(&format!("{title} window create failed: {err}"));
+                None
+            }
+        }
+    }
+
+    fn preload_icons(&mut self) {
+        let Some(start) = self.start.as_ref() else {
+            return;
+        };
+        let ctx = start.surface.egui_glow.egui_ctx.clone();
+        let px = bar_logic::LAUNCHER_ICON_DIP as i32;
+        for group in &self.groups {
+            for item in &group.items {
+                let key = item.lnk_path.to_string_lossy().into_owned();
+                if self.textures.contains_key(&key) {
+                    continue;
+                }
+                let rgba = icons::rgba_from_path(&item.lnk_path, px).or_else(|| {
+                    if item._target_path.is_empty() {
+                        None
+                    } else {
+                        icons::rgba_from_path(Path::new(&item._target_path), px)
+                    }
+                });
+                if let Some(rgba) = rgba {
+                    if let Some(texture) = icons::load_texture(&ctx, &key, &rgba, px) {
+                        self.textures.insert(key, texture);
+                        continue;
+                    }
+                }
+                if let Some(texture) = load_icon_texture(&ctx, item) {
+                    self.textures.insert(key, texture);
+                }
+            }
+        }
+    }
+
+    fn popout(&self, id: PopoutId) -> Option<&PopoutWin> {
+        match id {
+            PopoutId::Start => self.start.as_ref(),
+            PopoutId::Wifi => self.wifi.as_ref(),
+            PopoutId::Volume => self.volume.as_ref(),
+            PopoutId::Bluetooth => self.bluetooth.as_ref(),
+            PopoutId::Overflow => self.overflow.as_ref(),
+            PopoutId::TaskMenu => self.task_menu.as_ref(),
+            PopoutId::Settings => self.settings_win.as_ref(),
+            PopoutId::ControlPanel => self.cpl_win.as_ref(),
+            PopoutId::WinX => self.winx.as_ref(),
+            PopoutId::Calendar => self.calendar.as_ref(),
+            PopoutId::Language => self.language.as_ref(),
+            PopoutId::Battery => self.battery.as_ref(),
+        }
+    }
+
+    fn popout_mut(&mut self, id: PopoutId) -> Option<&mut PopoutWin> {
+        match id {
+            PopoutId::Start => self.start.as_mut(),
+            PopoutId::Wifi => self.wifi.as_mut(),
+            PopoutId::Volume => self.volume.as_mut(),
+            PopoutId::Bluetooth => self.bluetooth.as_mut(),
+            PopoutId::Overflow => self.overflow.as_mut(),
+            PopoutId::TaskMenu => self.task_menu.as_mut(),
+            PopoutId::Settings => self.settings_win.as_mut(),
+            PopoutId::ControlPanel => self.cpl_win.as_mut(),
+            PopoutId::WinX => self.winx.as_mut(),
+            PopoutId::Calendar => self.calendar.as_mut(),
+            PopoutId::Language => self.language.as_mut(),
+            PopoutId::Battery => self.battery.as_mut(),
+        }
+    }
+
+    fn popout_visible(&self, id: PopoutId) -> bool {
+        self.popout(id).is_some_and(|pop| pop.visible)
+    }
+
+    fn our_hwnds(&self) -> Vec<isize> {
+        let mut hwnds = Vec::new();
+        if let Some(hwnd) = self.bar.as_ref().and_then(GlowSurface::hwnd) {
+            hwnds.push(hwnd.0 as isize);
+        }
+        for id in [
+            PopoutId::Start,
+            PopoutId::Wifi,
+            PopoutId::Volume,
+            PopoutId::Bluetooth,
+            PopoutId::Overflow,
+            PopoutId::TaskMenu,
+            PopoutId::Settings,
+            PopoutId::ControlPanel,
+            PopoutId::WinX,
+            PopoutId::Calendar,
+            PopoutId::Language,
+            PopoutId::Battery,
+        ] {
+            if let Some(hwnd) = self.popout(id).and_then(PopoutWin::hwnd) {
+                hwnds.push(hwnd.0 as isize);
+            }
+        }
+        hwnds
+    }
+
+    /// Remember the last foreground app that is not a LiteShell HWND.
+    fn note_last_app_hwnd(&mut self) {
+        let fg = unsafe { GetForegroundWindow() }.0 as isize;
+        if fg != 0 && !self.our_hwnds().contains(&fg) {
+            self.last_app_hwnd = Some(fg);
+        }
+    }
+
+    fn displayed_pins(&self) -> Vec<Pin> {
+        if self.user_pins.is_empty() {
+            pins::load_windows_taskbar_pins()
+        } else {
+            self.user_pins.clone()
+        }
+    }
+
+    fn persist_settings(&mut self) {
+        settings::save(&self.settings);
+        self.apply_theme_all();
+        self.last_bar_geom = None;
+        self.place_bar();
+        for id in [
+            PopoutId::Start,
+            PopoutId::Wifi,
+            PopoutId::Volume,
+            PopoutId::Bluetooth,
+            PopoutId::Overflow,
+            PopoutId::ControlPanel,
+            PopoutId::Calendar,
+            PopoutId::Language,
+            PopoutId::Battery,
+        ] {
+            if self.popout_visible(id) {
+                self.lock_popout_geom(id);
+            }
+        }
+    }
+
+    fn relock_menus_to_bar(&mut self) {
+        for id in [PopoutId::Settings, PopoutId::WinX, PopoutId::TaskMenu] {
+            if self.popout_visible(id) {
+                self.lock_popout_geom_follow(id, false);
+            }
+        }
+    }
+
+    fn apply_theme_all(&mut self) {
+        let theme = self.settings.theme;
+        if let Some(bar) = self.bar.as_ref() {
+            chrome::apply_theme(&bar.egui_glow.egui_ctx, theme);
+        }
+        for id in [
+            PopoutId::Start,
+            PopoutId::Wifi,
+            PopoutId::Volume,
+            PopoutId::Bluetooth,
+            PopoutId::Overflow,
+            PopoutId::TaskMenu,
+            PopoutId::Settings,
+            PopoutId::ControlPanel,
+            PopoutId::WinX,
+            PopoutId::Calendar,
+            PopoutId::Language,
+            PopoutId::Battery,
+        ] {
+            if let Some(pop) = self.popout(id) {
+                chrome::apply_theme(&pop.surface.egui_glow.egui_ctx, theme);
+            }
+        }
+    }
+
+    fn schedule_start_dismiss(&mut self) {
+        let skip = self.our_hwnds();
+        start_dismiss::dismiss_native_start(&skip);
+        self.dismiss_retries = DISMISS_RETRIES;
+    }
+
+    fn should_hide_popout(&self, id: PopoutId) -> bool {
+        if matches!(id, PopoutId::Settings | PopoutId::ControlPanel | PopoutId::WinX | PopoutId::TaskMenu) {
+            return false;
+        }
+        let Some(pop) = self.popout(id) else {
+            return false;
+        };
+        if !pop.visible {
+            return false;
+        }
+        if Instant::now() < pop.ignore_focus_loss_until {
+            return false;
+        }
+        let fg = unsafe { GetForegroundWindow() }.0 as isize;
+        if fg != 0 && self.our_hwnds().contains(&fg) {
+            return false;
+        }
+        true
+    }
+
     fn toggle(&mut self, event_loop: &ActiveEventLoop) {
-        if self.gl_window.is_none() {
+        if self.bar.is_none() {
             if self.create_failed {
-                logutil::error("Win toggle ignored: flyout window was never created");
+                logutil::error("Win toggle ignored: windows were never created");
                 return;
             }
             self.pending_toggle = !self.pending_toggle;
             logutil::info("Win toggle queued until winit resumed");
             return;
         }
-        if self.visible {
+        self.schedule_start_dismiss();
+        if self.popout_visible(PopoutId::Start) {
             logutil::info("ui toggle take -> hide");
-            self.hide_menu(event_loop);
+            self.hide_popout(PopoutId::Start, event_loop);
         } else {
             logutil::info("ui toggle take -> show");
-            self.show_menu();
+            self.preload_icons();
+            self.show_popout(PopoutId::Start, event_loop);
         }
     }
 
-    fn show_menu(&mut self) {
-        let Some(gl_window) = self.gl_window.as_ref() else {
-            logutil::error("show_menu: no winit window");
+    fn activate_task_number(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        index: u8,
+        mods: TaskMods,
+    ) {
+        let skip = self.our_hwnds();
+        let tasks = taskbar::list_tasks(&skip);
+        let pins = self.displayed_pins();
+        let slots = merge_bar_slots(
+            &pins,
+            &tasks,
+            &mut self.hwnd_order,
+            &mut self.hwnd_order_seq,
+        );
+        let Some(slot) = slots.get(usize::from(index)) else {
             return;
         };
-        self.visible = true;
-        self.saw_focus = false;
-        self.focus_search = true;
-        self.query.clear();
-        self.selected = 0;
-
-        let window = gl_window.window();
-        if let Some((x, y, width, height, scale)) = menu_rect_bottom_left() {
-            let _ = window.request_inner_size(PhysicalSize::new(width as u32, height as u32));
-            window.set_outer_position(PhysicalPosition::new(x, y));
-            window.set_window_level(WindowLevel::AlwaysOnTop);
-            window.set_visible(true);
-            if let Some(hwnd) = self.hwnd() {
-                unsafe {
-                    let _ = SetWindowPos(
-                        hwnd,
-                        Some(HWND_TOPMOST),
-                        x,
-                        y,
-                        width,
-                        height,
-                        SWP_SHOWWINDOW,
-                    );
-                    let _ = SetForegroundWindow(hwnd);
-                }
-            }
-            logutil::info(&format!(
-                "ui show menu pos=({x},{y}) size={width}x{height} scale={scale:.2}"
-            ));
-        } else {
-            window.set_visible(true);
-            logutil::error("ui show menu: monitor rect failed, using default position");
+        let hwnd = slot.hwnd;
+        let exe = slot.exe.clone();
+        let title = slot.title.clone();
+        let pinned = slot.pinned;
+        let running = slot.running;
+        let hwnds: Vec<isize> = slots.iter().map(|slot| slot.hwnd).collect();
+        let path_owned: Vec<String> = slots.iter().map(|slot| slot.exe.clone()).collect();
+        let paths: Vec<&str> = path_owned.iter().map(String::as_str).collect();
+        self.hide_all_popouts(event_loop);
+        if mods.alt {
+            self.apply_bar_cmd(
+                event_loop,
+                BarCmd::OpenTaskMenu {
+                    hwnd,
+                    path: exe,
+                    title,
+                    pinned,
+                },
+            );
+            return;
         }
-        window.focus_window();
-        window.request_redraw();
+        let focus = if running && hwnd != 0 {
+            BarCmd::Activate(hwnd)
+        } else if !exe.is_empty() {
+            BarCmd::LaunchExe(exe.clone())
+        } else {
+            BarCmd::None
+        };
+        let cmd = match bar_logic::task_primary_modifier(mods.ctrl, mods.shift, !exe.is_empty()) {
+            bar_logic::TaskPrimaryModifier::NewInstance => BarCmd::LaunchExe(exe),
+            bar_logic::TaskPrimaryModifier::RunAsAdmin => BarCmd::RunAs(exe),
+            bar_logic::TaskPrimaryModifier::CycleWindows => bar_logic::next_same_app_window(
+                &hwnds,
+                &paths,
+                hwnd,
+            )
+            .map(BarCmd::Activate)
+            .unwrap_or(focus),
+            bar_logic::TaskPrimaryModifier::Focus => focus,
+        };
+        self.apply_bar_cmd(event_loop, cmd);
     }
 
-    fn hide_menu(&mut self, event_loop: &ActiveEventLoop) {
-        self.visible = false;
-        self.saw_focus = false;
-        if let Some(gl_window) = self.gl_window.as_ref() {
-            gl_window.window().set_visible(false);
+    fn task_slots(&mut self) -> Vec<BarSlot> {
+        let skip = self.our_hwnds();
+        let tasks = taskbar::list_tasks(&skip);
+        let pins = self.displayed_pins();
+        merge_bar_slots(
+            &pins,
+            &tasks,
+            &mut self.hwnd_order,
+            &mut self.hwnd_order_seq,
+        )
+    }
+
+    fn on_task_nav(&mut self, event_loop: &ActiveEventLoop, nav: TaskNav) {
+        let len = self.task_slots().len();
+        match nav {
+            TaskNav::Cancel => self.task_nav = None,
+            TaskNav::Advance | TaskNav::Move(_) if len == 0 => self.task_nav = None,
+            TaskNav::Advance => {
+                self.task_nav = Some(match self.task_nav {
+                    Some(index) => (index + 1) % len,
+                    None => 0,
+                });
+            }
+            TaskNav::Move(delta) => {
+                let current = self.task_nav.unwrap_or(0) as i32;
+                let next = (current + i32::from(delta)).rem_euclid(len as i32) as usize;
+                self.task_nav = Some(next);
+            }
+            TaskNav::Activate => {
+                if let Some(index) = self.task_nav.take() {
+                    if let Ok(index) = u8::try_from(index) {
+                        self.activate_task_number(event_loop, index, TaskMods::default());
+                    }
+                }
+            }
+            TaskNav::Menu => {
+                if let Some(index) = self.task_nav.take() {
+                    if let Ok(index) = u8::try_from(index) {
+                        self.activate_task_number(
+                            event_loop,
+                            index,
+                            TaskMods {
+                                alt: true,
+                                ..TaskMods::default()
+                            },
+                        );
+                    }
+                }
+            }
         }
-        event_loop.set_control_flow(ControlFlow::Wait);
-        logutil::info("ui hide menu (winit set_visible false, loop still Wait)");
+        self.request_bar_redraw();
+    }
+
+    fn toggle_overflow_panel(&mut self, panel: OverflowPanel, event_loop: &ActiveEventLoop) {
+        let open = self.popout_visible(PopoutId::Overflow);
+        if open && self.overflow_panel == panel {
+            self.hide_popout(PopoutId::Overflow, event_loop);
+            return;
+        }
+        self.overflow_panel = panel;
+        if panel == OverflowPanel::Tray {
+            self.tray_icons = tray::list_notify_icons();
+        }
+        if !open {
+            self.show_popout(PopoutId::Overflow, event_loop);
+        }
+    }
+
+    fn toggle_popout(&mut self, id: PopoutId, event_loop: &ActiveEventLoop) {
+        if self.popout_visible(id) {
+            self.hide_popout(id, event_loop);
+            return;
+        }
+        match id {
+            PopoutId::Wifi => {
+                self.wifi_opened_at = Some(Instant::now());
+                self.apply_wifi_snapshot(status::list_wifi());
+            }
+            PopoutId::Overflow => {
+                self.tray_icons = tray::list_notify_icons();
+            }
+            PopoutId::Volume => {
+                self.volume_state = audio::probe();
+            }
+            PopoutId::Bluetooth => {
+                self.status = status::probe();
+                self.bt_devices = status::list_bluetooth_devices(true);
+            }
+            _ => {}
+        }
+        self.show_popout(id, event_loop);
+    }
+
+    fn show_popout(&mut self, id: PopoutId, event_loop: &ActiveEventLoop) {
+        self.present_popout(id, true, event_loop);
+    }
+
+    fn present_popout(&mut self, id: PopoutId, take_focus: bool, event_loop: &ActiveEventLoop) {
+        if id == PopoutId::Start {
+            self.focus_search = true;
+            self.query.clear();
+            self.selected = 0;
+            self.jump_letter = None;
+        }
+        {
+            let Some(pop) = self.popout_mut(id) else {
+                logutil::error(&format!("show_popout: missing {:?}", id));
+                return;
+            };
+            pop.visible = true;
+            pop.arm_focus_grace();
+        }
+        let locked = self.lock_popout_geom(id);
+        place_popout_hidden(self.popout(id));
+        let before = self
+            .popout(id)
+            .map(|pop| (pop.width_dip, pop.height_dip));
+        self.redraw_popout(id, event_loop);
+        let after = self
+            .popout(id)
+            .map(|pop| (pop.width_dip, pop.height_dip));
+        if before != after {
+            self.redraw_popout(id, event_loop);
+        }
+        place_popout_hidden(self.popout(id));
+        if let Some(pop) = self.popout(id) {
+            let window = pop.surface.window();
+            window.set_window_level(WindowLevel::AlwaysOnTop);
+            window.set_visible(true);
+            if take_focus {
+                if let Some(hwnd) = pop.surface.hwnd() {
+                    unsafe {
+                        let _ = SetForegroundWindow(hwnd);
+                    }
+                }
+                window.focus_window();
+            }
+        }
+        if let Some((x, y, width, height, scale)) = locked {
+            logutil::info(&format!(
+                "ui show {:?} pos=({x},{y}) size={width}x{height} scale={scale:.2}",
+                id
+            ));
+        }
+        if id == PopoutId::Start {
+            self.schedule_start_dismiss();
+        }
+        if let Some(bar) = self.bar.as_ref() {
+            bar.window().request_redraw();
+        }
+    }
+
+    fn hide_popout(&mut self, id: PopoutId, event_loop: &ActiveEventLoop) {
+        if let Some(pop) = self.popout_mut(id) {
+            pop.visible = false;
+            pop.saw_focus = false;
+            pop.surface.window().set_visible(false);
+        }
+        if id == PopoutId::Wifi {
+            self.wifi_opened_at = None;
+        }
+        if id == PopoutId::Volume {
+            self.volume_osd_until = None;
+        }
+        if id == PopoutId::TaskMenu {
+            self.task_menu_target = None;
+        }
+        event_loop.set_control_flow(self.wait_flow());
+        if let Some(bar) = self.bar.as_ref() {
+            bar.window().request_redraw();
+        }
+        logutil::info(&format!("ui hide {:?}", id));
+    }
+
+    fn hide_all_popouts(&mut self, event_loop: &ActiveEventLoop) {
+        for id in [
+            PopoutId::Start,
+            PopoutId::Wifi,
+            PopoutId::Volume,
+            PopoutId::Bluetooth,
+            PopoutId::Overflow,
+            PopoutId::TaskMenu,
+            PopoutId::Settings,
+            PopoutId::ControlPanel,
+            PopoutId::WinX,
+            PopoutId::Calendar,
+            PopoutId::Language,
+            PopoutId::Battery,
+        ] {
+            if self.popout_visible(id) {
+                self.hide_popout(id, event_loop);
+            }
+        }
+    }
+
+    fn lock_popout_geom(&mut self, id: PopoutId) -> Option<(i32, i32, i32, i32, f32)> {
+        self.lock_popout_geom_follow(id, true)
+    }
+
+    fn lock_popout_geom_follow(
+        &mut self,
+        id: PopoutId,
+        follow_cursor: bool,
+    ) -> Option<(i32, i32, i32, i32, f32)> {
+        let (width_dip, height_dip, anchor) = {
+            let pop = self.popout(id)?;
+            (pop.width_dip, pop.height_dip, pop.anchor)
+        };
+        let (x, y, width, height, scale) = if matches!(
+            id,
+            PopoutId::Settings | PopoutId::WinX | PopoutId::TaskMenu
+        ) {
+            popout_rect_on_bar(
+                width_dip,
+                height_dip,
+                self.settings.edge,
+                self.settings.bar_on_cursor_monitor,
+                follow_cursor,
+            )?
+        } else {
+            popout_rect(
+                width_dip,
+                height_dip,
+                anchor,
+                self.settings.edge,
+                self.settings.bar_on_cursor_monitor,
+            )?
+        };
+        let pop = self.popout_mut(id)?;
+        pop.surface.set_locked_geom(
+            PhysicalPosition::new(x, y),
+            PhysicalSize::new(width as u32, height as u32),
+        );
+        pop.surface.enforce_locked_geom();
+        Some((x, y, width, height, scale))
+    }
+
+    fn popout_fit_limits(id: PopoutId) -> (f32, f32, f32, f32) {
+        match id {
+            PopoutId::Volume => (220.0, 64.0, VOLUME_WIDTH_DIP, VOLUME_HEIGHT_DIP),
+            PopoutId::TaskMenu => (220.0, 96.0, 360.0, 560.0),
+            PopoutId::Wifi => (280.0, 160.0, WIFI_WIDTH_DIP, WIFI_HEIGHT_DIP),
+            PopoutId::Bluetooth => (280.0, 120.0, BT_WIDTH_DIP, BT_HEIGHT_DIP),
+            PopoutId::Overflow => (220.0, 80.0, OVERFLOW_WIDTH_DIP, OVERFLOW_POPOUT_HEIGHT_DIP),
+            PopoutId::Settings => (320.0, 180.0, SETTINGS_WIDTH_DIP, SETTINGS_HEIGHT_DIP),
+            PopoutId::ControlPanel => (320.0, 180.0, CPL_WIDTH_DIP, CPL_HEIGHT_DIP),
+            PopoutId::WinX => (240.0, 120.0, WINX_WIDTH_DIP, WINX_HEIGHT_DIP),
+            PopoutId::Calendar => (
+                CALENDAR_WIDTH_DIP,
+                CALENDAR_HEIGHT_DIP,
+                CALENDAR_WIDTH_DIP,
+                CALENDAR_HEIGHT_DIP,
+            ),
+            PopoutId::Language => (
+                LANGUAGE_WIDTH_DIP,
+                120.0,
+                LANGUAGE_WIDTH_DIP,
+                LANGUAGE_HEIGHT_DIP,
+            ),
+            PopoutId::Battery => (
+                BATTERY_WIDTH_DIP,
+                96.0,
+                BATTERY_WIDTH_DIP,
+                BATTERY_HEIGHT_DIP,
+            ),
+            PopoutId::Start => {
+                let w = bar_logic::launcher_flyout_width(bar_logic::LAUNCHER_FOLDER_DIP);
+                (w, 400.0, 720.0, MENU_HEIGHT_DIP)
+            }
+        }
+    }
+
+    fn fit_popout_to_content(&mut self, id: PopoutId, content: Vec2) {
+        if content.x <= 1.0 && content.y <= 1.0 {
+            return;
+        }
+        let pad = f32::from(chrome::PAD_PANEL) * 2.0;
+        let (min_w, min_h, max_w, max_h) = Self::popout_fit_limits(id);
+        let (width, fitted_h) =
+            bar_logic::fitted_popout_dip(content.x, content.y, pad, min_w, min_h, max_w, max_h);
+        let height = if id == PopoutId::Start {
+            MENU_HEIGHT_DIP
+        } else {
+            fitted_h
+        };
+        let Some(pop) = self.popout_mut(id) else {
+            return;
+        };
+        if (pop.width_dip - width).abs() < 2.0 && (pop.height_dip - height).abs() < 2.0 {
+            return;
+        }
+        pop.width_dip = width;
+        pop.height_dip = height;
+        let _ = self.lock_popout_geom(id);
+        if let Some(pop) = self.popout(id) {
+            pop.surface.window().request_redraw();
+        }
+    }
+
+    fn apply_wifi_snapshot(&mut self, snap: status::WifiSnapshot) {
+        self.wifi_networks = snap.networks;
+        self.wifi_error = snap.error;
+        self.wifi_radio_on = snap.radio_on;
+        self.wifi_hardware_on = snap.hardware_on;
+        self.wifi_connected_ssid = snap.connected_ssid;
+        self.last_wifi_refresh = Instant::now();
+        self.status.wifi_connected = self.wifi_connected_ssid.is_some();
+        self.status.wifi_ssid = self.wifi_connected_ssid.clone();
+        self.status.wifi_radio_on = snap.radio_on && snap.hardware_on;
+    }
+
+    fn place_bar(&mut self) {
+        let Some((x, y, width, height, scale, monitor, bar_rect)) = bar_geom(&self.settings) else {
+            logutil::error("place_bar: monitor rect failed");
+            return;
+        };
+        let overflow = (bar_logic::wave_overflow_dip(chrome::TILE_SIZE_DIP, chrome::BAR_HEIGHT_DIP)
+            * scale)
+            .round() as i32;
+        let edge = match self.settings.edge {
+            BarEdge::Bottom => bar_logic::DockEdge::Bottom,
+            BarEdge::Top => bar_logic::DockEdge::Top,
+            BarEdge::Left => bar_logic::DockEdge::Left,
+            BarEdge::Right => bar_logic::DockEdge::Right,
+        };
+        let (x, y, width, height) =
+            bar_logic::expand_bar_inward(x, y, width, height, overflow, edge);
+        let geom = (x, y, width, height);
+        let size = PhysicalSize::new(width as u32, height as u32);
+        let pos = PhysicalPosition::new(x, y);
+        let Some(bar) = self.bar.as_mut() else {
+            return;
+        };
+        bar.set_locked_geom(pos, size);
+        let window = bar.window();
+        window.set_resizable(false);
+        window.set_min_inner_size(Some(size));
+        window.set_max_inner_size(Some(size));
+        if self.last_bar_geom == Some(geom) && window.inner_size() == size {
+            work_area::apply_for_bar(bar.hwnd(), monitor, bar_rect, self.settings.edge);
+            return;
+        }
+        self.last_bar_geom = Some(geom);
+        if window.inner_size() != size {
+            let _ = window.request_inner_size(size);
+        }
+        window.set_outer_position(pos);
+        window.set_window_level(WindowLevel::AlwaysOnTop);
+        window.set_visible(true);
+        if let Some(hwnd) = bar.hwnd() {
+            unsafe {
+                let _ = SetWindowPos(
+                    hwnd,
+                    Some(HWND_TOPMOST),
+                    x,
+                    y,
+                    width,
+                    height,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+            }
+        }
+        logutil::info(&format!(
+            "ui bar pos=({x},{y}) size={width}x{height} scale={scale:.2} edge={:?} SPI_SETWORKAREA",
+            self.settings.edge
+        ));
+        work_area::apply_for_bar(bar.hwnd(), monitor, bar_rect, self.settings.edge);
     }
 
     fn launch(&mut self, item: &StartItem, event_loop: &ActiveEventLoop) {
@@ -261,62 +1406,1035 @@ impl ShellApp {
             );
         }
         logutil::info(&format!("launch {}", item.lnk_path.display()));
-        self.hide_menu(event_loop);
+        self.hide_all_popouts(event_loop);
     }
 
-    fn redraw(&mut self, event_loop: &ActiveEventLoop) {
-        if !self.visible {
-            event_loop.set_control_flow(ControlFlow::Wait);
+    fn apply_volume_percent(&mut self, percent: u8, from_wheel: bool, event_loop: &ActiveEventLoop) {
+        if self.volume_state.muted && percent > 0 {
+            let _ = audio::set_mute(false);
+        }
+        self.volume_state = audio::set_percent(percent);
+        let pinned = self.popout_visible(PopoutId::Volume) && self.volume_osd_until.is_none();
+        if !pinned {
+            self.volume_osd_until = Some(Instant::now() + VOLUME_OSD_HOLD);
+            if self.popout_visible(PopoutId::Volume) {
+                if let Some(pop) = self.popout(PopoutId::Volume) {
+                    pop.surface.window().request_redraw();
+                }
+            } else if from_wheel {
+                self.present_popout(PopoutId::Volume, false, event_loop);
+            }
+        } else if let Some(pop) = self.popout(PopoutId::Volume) {
+            pop.surface.window().request_redraw();
+        }
+        self.request_bar_redraw();
+    }
+
+    fn tick_volume_osd(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(until) = self.volume_osd_until else {
+            return;
+        };
+        if Instant::now() < until {
             return;
         }
+        self.volume_osd_until = None;
+        if self.popout_visible(PopoutId::Volume) {
+            self.hide_popout(PopoutId::Volume, event_loop);
+        }
+    }
 
+    fn wait_flow(&self) -> ControlFlow {
+        let mut ms = if self.dismiss_retries > 0 {
+            DISMISS_RETRY_MS
+        } else if self.popout_visible(PopoutId::Wifi)
+            && self
+                .wifi_opened_at
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(5))
+        {
+            400
+        } else if self.popout_visible(PopoutId::Wifi) || self.popout_visible(PopoutId::Bluetooth) {
+            WIFI_REFRESH_MS
+        } else {
+            CLOCK_TICK_MS
+        };
+        if let Some(until) = self.volume_osd_until {
+            let left = until.saturating_duration_since(Instant::now()).as_millis() as u64;
+            ms = ms.min(left.max(32));
+        }
+        ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(ms))
+    }
+
+    fn tick_dismiss(&mut self) {
+        if self.dismiss_retries == 0 {
+            return;
+        }
+        let skip = self.our_hwnds();
+        start_dismiss::dismiss_native_start(&skip);
+        self.dismiss_retries -= 1;
+    }
+
+    fn tick_wifi_refresh(&mut self) {
+        if !self.popout_visible(PopoutId::Wifi) {
+            return;
+        }
+        let opened = self.wifi_opened_at.unwrap_or_else(Instant::now);
+        let poll_fast = opened.elapsed() < Duration::from_secs(5);
+        let interval = if poll_fast {
+            Duration::from_millis(400)
+        } else {
+            Duration::from_millis(WIFI_REFRESH_MS)
+        };
+        if self.last_wifi_refresh.elapsed() < interval {
+            return;
+        }
+        self.apply_wifi_snapshot(if poll_fast {
+            status::poll_wifi()
+        } else {
+            status::list_wifi()
+        });
+        if let Some(pop) = self.popout(PopoutId::Wifi) {
+            pop.surface.window().request_redraw();
+        }
+    }
+
+    fn tick_bt_refresh(&mut self) {
+        if !self.popout_visible(PopoutId::Bluetooth) {
+            return;
+        }
+        self.bt_devices = status::list_bluetooth_devices(false);
+        self.status = status::probe();
+        if let Some(pop) = self.popout(PopoutId::Bluetooth) {
+            pop.surface.window().request_redraw();
+        }
+    }
+
+    fn redraw_start(&mut self, event_loop: &ActiveEventLoop) {
+        if !self.popout_visible(PopoutId::Start) {
+            return;
+        }
+        let pins_snapshot = self.displayed_pins();
+        let folders_snapshot = self.launcher_folders.clone();
+        let hidden_snapshot = self.hidden_apps.clone();
+        let hidden_cats = self.hidden_categories.clone();
+        let overrides_snapshot = self.category_overrides.clone();
+        let show_hidden = self.show_hidden_apps;
+        let open_folder = self.open_launcher_folder.clone();
+        let groups = &self.groups;
+        let textures = &self.textures;
+        let query = &mut self.query;
+        let selected = &mut self.selected;
+        let focus_search = &mut self.focus_search;
+        let jump_letter = &mut self.jump_letter;
         let cmd = {
-            let Some(egui_glow) = self.egui_glow.as_mut() else {
+            let Some(pop) = self.start.as_mut() else {
                 return;
             };
-            let window = match self.gl_window.as_ref() {
-                Some(gl_window) => gl_window.window(),
-                None => return,
-            };
-            let mut cmd = FlyoutCmd::None;
-            let items = &self.items;
-            let textures = &self.textures;
-            let query = &mut self.query;
-            let selected = &mut self.selected;
-            let focus_search = &mut self.focus_search;
-            egui_glow.run(window, |ctx| {
-                cmd = paint_flyout(ctx, items, textures, query, selected, focus_search);
-            });
+            let mut cmd = FlyoutShellCmd::None;
+            if let Err(err) = pop.surface.run_and_swap(|ctx| {
+                cmd = match paint_flyout(
+                    ctx,
+                    groups,
+                    textures,
+                    query,
+                    selected,
+                    focus_search,
+                    jump_letter,
+                    &pins_snapshot,
+                    &folders_snapshot,
+                    open_folder.as_deref(),
+                    &hidden_snapshot,
+                    &hidden_cats,
+                    &overrides_snapshot,
+                    show_hidden,
+                ) {
+                    FlyoutCmd::Hide => FlyoutShellCmd::Hide,
+                    FlyoutCmd::Launch(item) => FlyoutShellCmd::Launch(item),
+                    FlyoutCmd::TogglePin { path, title } => FlyoutShellCmd::TogglePin { path, title },
+                    FlyoutCmd::MergeFolder {
+                        a,
+                        b,
+                        into_folder,
+                    } => FlyoutShellCmd::MergeFolder {
+                        a,
+                        b,
+                        into_folder,
+                    },
+                    FlyoutCmd::CombineFolders { source_id, target_id } => {
+                        FlyoutShellCmd::CombineFolders { source_id, target_id }
+                    }
+                    FlyoutCmd::UnpackFolder(id) => FlyoutShellCmd::UnpackFolder(id),
+                    FlyoutCmd::OpenFolder(id) => FlyoutShellCmd::OpenFolder(id),
+                    FlyoutCmd::RenameFolder { id, title } => {
+                        FlyoutShellCmd::RenameFolder { id, title }
+                    }
+                    FlyoutCmd::HideApp(path) => FlyoutShellCmd::HideApp(path),
+                    FlyoutCmd::UnhideApp(path) => FlyoutShellCmd::UnhideApp(path),
+                    FlyoutCmd::ToggleShowHidden => FlyoutShellCmd::ToggleShowHidden,
+                    FlyoutCmd::MoveToFolder {
+                        path,
+                        title,
+                        from_id,
+                        to_id,
+                    } => FlyoutShellCmd::MoveToFolder {
+                        path,
+                        title,
+                        from_id,
+                        to_id,
+                    },
+                    FlyoutCmd::HideCategory(name) => FlyoutShellCmd::HideCategory(name),
+                    FlyoutCmd::UnhideCategory(name) => FlyoutShellCmd::UnhideCategory(name),
+                    FlyoutCmd::MergeCategories { source_id, target_id } => {
+                        FlyoutShellCmd::MergeCategories { source_id, target_id }
+                    },
+                    FlyoutCmd::None => FlyoutShellCmd::None,
+                };
+            }) {
+                logutil::error(&err);
+            }
             cmd
         };
-
-        if let (Some(gl), Some(gl_window), Some(egui_glow)) = (
-            self.gl.as_ref(),
-            self.gl_window.as_ref(),
-            self.egui_glow.as_mut(),
-        ) {
-            unsafe {
-                gl.clear_color(0.125, 0.125, 0.141, 1.0);
-                gl.clear(glow::COLOR_BUFFER_BIT);
-            }
-            egui_glow.paint(gl_window.window());
-            if let Err(err) = gl_window.swap_buffers() {
-                logutil::error(&format!("swap_buffers failed: {err}"));
-            }
+        if !matches!(cmd, FlyoutShellCmd::Hide) {
+            let max_folder = self
+                .launcher_folders
+                .iter()
+                .map(|folder| bar_logic::folder_tile_dip(folder.items.len()))
+                .fold(bar_logic::LAUNCHER_FOLDER_DIP, f32::max);
+            let grid = bar_logic::launcher_flyout_width(max_folder);
+            self.fit_popout_to_content(PopoutId::Start, Vec2::new(grid, MENU_HEIGHT_DIP));
         }
-
         match cmd {
-            FlyoutCmd::Hide => self.hide_menu(event_loop),
-            FlyoutCmd::Launch(item) => self.launch(&item, event_loop),
-            FlyoutCmd::None => event_loop.set_control_flow(ControlFlow::Wait),
+            FlyoutShellCmd::Hide => {
+                self.open_launcher_folder = None;
+                self.hide_popout(PopoutId::Start, event_loop);
+            }
+            FlyoutShellCmd::Launch(item) => self.launch(&item, event_loop),
+            FlyoutShellCmd::TogglePin { path, title } => {
+                let now_pinned = pins::toggle(&mut self.user_pins, path.clone(), title);
+                logutil::info(&format!(
+                    "flyout pin {} {path}",
+                    if now_pinned { "add" } else { "remove" }
+                ));
+            }
+            FlyoutShellCmd::MergeFolder {
+                a,
+                b,
+                into_folder,
+            } => {
+                if let Some(id) = into_folder {
+                    if a.path.is_empty() {
+                        // ignore
+                    } else if b.path.is_empty() {
+                        let _ = launcher_folders::add_item_to_folder(
+                            &mut self.launcher_folders,
+                            &id,
+                            a,
+                        );
+                        launcher_folders::save(&self.launcher_folders);
+                        logutil::info(&format!("launcher folder add -> {id}"));
+                    } else {
+                        let id = launcher_folders::merge_into_folder(
+                            &mut self.launcher_folders,
+                            Some(&id),
+                            a,
+                            b,
+                        );
+                        launcher_folders::save(&self.launcher_folders);
+                        logutil::info(&format!("launcher folder merge -> {id}"));
+                    }
+                } else if !a.path.is_empty() && !b.path.is_empty() {
+                    let id = launcher_folders::merge_into_folder(
+                        &mut self.launcher_folders,
+                        None,
+                        a,
+                        b,
+                    );
+                    if let Some(folder) = self
+                        .launcher_folders
+                        .iter_mut()
+                        .find(|f| f.id == id && f.title == "Folder")
+                    {
+                        folder.title = loc::t("Тека", "Folder").to_string();
+                    }
+                    launcher_folders::save(&self.launcher_folders);
+                    logutil::info(&format!("launcher folder merge -> {id}"));
+                }
+            }
+            FlyoutShellCmd::CombineFolders { source_id, target_id } => {
+                if source_id.starts_with("catalog:") || target_id.starts_with("catalog:") {
+                    self.merge_categories(&source_id, &target_id);
+                } else if launcher_folders::merge_folders(
+                    &mut self.launcher_folders,
+                    &source_id,
+                    &target_id,
+                ) {
+                    launcher_folders::save(&self.launcher_folders);
+                    if self.open_launcher_folder.as_deref() == Some(source_id.as_str()) {
+                        self.open_launcher_folder = Some(target_id.clone());
+                    }
+                    logutil::info(&format!(
+                        "launcher folders combine {source_id} -> {target_id}"
+                    ));
+                }
+            }
+            FlyoutShellCmd::UnpackFolder(id) => {
+                let _ = launcher_folders::unpack_folder(&mut self.launcher_folders, &id);
+                launcher_folders::save(&self.launcher_folders);
+                if self.open_launcher_folder.as_deref() == Some(id.as_str()) {
+                    self.open_launcher_folder = None;
+                }
+                logutil::info(&format!("launcher folder unpack {id}"));
+            }
+            FlyoutShellCmd::OpenFolder(id) => {
+                self.open_launcher_folder = if id.is_empty() { None } else { Some(id) };
+            }
+            FlyoutShellCmd::RenameFolder { id, title } => {
+                if launcher_folders::rename_folder(&mut self.launcher_folders, &id, &title) {
+                    if self
+                        .launcher_folders
+                        .iter()
+                        .find(|f| f.id == id)
+                        .is_some_and(|f| f.title == "Folder")
+                    {
+                        if let Some(folder) = self.launcher_folders.iter_mut().find(|f| f.id == id) {
+                            folder.title = loc::t("Тека", "Folder").to_string();
+                        }
+                    }
+                    launcher_folders::save(&self.launcher_folders);
+                    logutil::info(&format!("launcher folder rename {id}"));
+                }
+            }
+            FlyoutShellCmd::HideApp(path) => {
+                hidden_apps::hide(&mut self.hidden_apps, path.clone());
+                hidden_apps::save(&self.hidden_apps);
+                logutil::info(&format!("launcher hide {path}"));
+            }
+            FlyoutShellCmd::UnhideApp(path) => {
+                hidden_apps::unhide(&mut self.hidden_apps, &path);
+                hidden_apps::save(&self.hidden_apps);
+            }
+            FlyoutShellCmd::ToggleShowHidden => {
+                self.show_hidden_apps = !self.show_hidden_apps;
+            }
+            FlyoutShellCmd::MoveToFolder {
+                path,
+                title,
+                from_id,
+                to_id,
+            } => {
+                if let Some(name) = to_id.strip_prefix("catalog:") {
+                    category_moves::set(
+                        &mut self.category_overrides,
+                        path.clone(),
+                        name.to_string(),
+                    );
+                    category_moves::save(&self.category_overrides);
+                    if let Some(from) = from_id {
+                        if !from.starts_with("catalog:") {
+                            let _ = launcher_folders::remove_item_from_folder(
+                                &mut self.launcher_folders,
+                                &from,
+                                &path,
+                            );
+                            launcher_folders::save(&self.launcher_folders);
+                        }
+                    }
+                } else {
+                    category_moves::clear(&mut self.category_overrides, &path);
+                    category_moves::save(&self.category_overrides);
+                    let _ = launcher_folders::add_item_to_folder(
+                        &mut self.launcher_folders,
+                        &to_id,
+                        FolderItem {
+                            path: path.clone(),
+                            title,
+                        },
+                    );
+                    if let Some(from) = from_id {
+                        if !from.starts_with("catalog:") {
+                            let _ = launcher_folders::remove_item_from_folder(
+                                &mut self.launcher_folders,
+                                &from,
+                                &path,
+                            );
+                        }
+                    }
+                    launcher_folders::save(&self.launcher_folders);
+                }
+            }
+            FlyoutShellCmd::HideCategory(name) => {
+                hidden_apps::hide(&mut self.hidden_categories, name.clone());
+                hidden_apps::save_categories(&self.hidden_categories);
+                let cat_id = catalog_folder_id(&name);
+                if self.open_launcher_folder.as_deref() == Some(cat_id.as_str()) {
+                    self.open_launcher_folder = None;
+                }
+            }
+            FlyoutShellCmd::UnhideCategory(name) => {
+                hidden_apps::unhide(&mut self.hidden_categories, &name);
+                hidden_apps::save_categories(&self.hidden_categories);
+            }
+            FlyoutShellCmd::MergeCategories { source_id, target_id } => {
+                self.merge_categories(&source_id, &target_id);
+            }
+            FlyoutShellCmd::None => {}
         }
+    }
+
+    fn merge_categories(&mut self, source_id: &str, target_id: &str) {
+        if source_id == target_id {
+            return;
+        }
+        let source_items: Vec<FolderItem> = if source_id.starts_with("catalog:") {
+            catalog_group_folder(
+                &self.groups,
+                source_id,
+                &self.category_overrides,
+                &self.launcher_folders,
+            )
+            .map(|folder| folder.items)
+            .unwrap_or_default()
+        } else {
+            self.launcher_folders
+                .iter()
+                .find(|folder| folder.id == source_id)
+                .map(|folder| folder.items.clone())
+                .unwrap_or_default()
+        };
+        if source_items.is_empty() {
+            return;
+        }
+        if let Some(target_name) = target_id.strip_prefix("catalog:") {
+            for item in &source_items {
+                category_moves::set(
+                    &mut self.category_overrides,
+                    item.path.clone(),
+                    target_name.to_string(),
+                );
+            }
+            category_moves::save(&self.category_overrides);
+            if !source_id.starts_with("catalog:") {
+                let _ = launcher_folders::unpack_folder(&mut self.launcher_folders, source_id);
+                launcher_folders::save(&self.launcher_folders);
+            }
+            if let Some(source_name) = source_id.strip_prefix("catalog:") {
+                hidden_apps::hide(&mut self.hidden_categories, source_name.to_string());
+                hidden_apps::save_categories(&self.hidden_categories);
+            }
+        } else {
+            for item in source_items {
+                let _ = launcher_folders::add_item_to_folder(
+                    &mut self.launcher_folders,
+                    target_id,
+                    item,
+                );
+            }
+            if !source_id.starts_with("catalog:") {
+                let _ = launcher_folders::unpack_folder(&mut self.launcher_folders, source_id);
+            }
+            launcher_folders::save(&self.launcher_folders);
+            if let Some(source_name) = source_id.strip_prefix("catalog:") {
+                hidden_apps::hide(&mut self.hidden_categories, source_name.to_string());
+                hidden_apps::save_categories(&self.hidden_categories);
+            }
+        }
+        if self.open_launcher_folder.as_deref() == Some(source_id) {
+            self.open_launcher_folder = Some(target_id.to_string());
+        }
+    }
+
+    fn redraw_status_popout(&mut self, id: PopoutId, event_loop: &ActiveEventLoop) {
+        if !self.popout_visible(id) {
+            return;
+        }
+        if matches!(id, PopoutId::Overflow) {
+            self.tray_icons = tray::list_notify_icons();
+            let skip = self.our_hwnds();
+            let overflow = taskbar::list_overflow(&skip);
+            let px = chrome::BAR_ICON_SIZE as i32;
+            let mut overflow_fail = HashSet::new();
+            if let Some(pop) = self.overflow.as_ref() {
+                let ctx = pop.surface.egui_glow.egui_ctx.clone();
+                match self.overflow_panel {
+                    OverflowPanel::Windows => {
+                        for slot in &self.bar_overflow {
+                            ensure_bar_icon(
+                                &ctx,
+                                &mut self.overflow_textures,
+                                &mut overflow_fail,
+                                &slot.exe,
+                                slot.hwnd,
+                                px,
+                            );
+                        }
+                    }
+                    OverflowPanel::Tray => {
+                        for task in &overflow {
+                            ensure_bar_icon(
+                                &ctx,
+                                &mut self.overflow_textures,
+                                &mut overflow_fail,
+                                &task.exe_path,
+                                task.hwnd,
+                                px,
+                            );
+                        }
+                        for icon in &self.tray_icons {
+                            ensure_tray_icon(&ctx, &mut self.overflow_textures, icon, px);
+                        }
+                    }
+                }
+            }
+            self.redraw_overflow_with(event_loop, overflow);
+            return;
+        }
+        let wifi_networks = self.wifi_networks.clone();
+        let wifi_error = self.wifi_error.clone();
+        let radio_on = self.wifi_radio_on;
+        let hardware_on = self.wifi_hardware_on;
+        let connected = self.wifi_connected_ssid.clone();
+        let status = self.status.clone();
+        let volume = self.volume_state.clone();
+        let brightness = self.brightness;
+        let task = self.task_menu_target.clone();
+        let task_windows = task.as_ref().map(|target| {
+            let tasks = taskbar::list_tasks(&self.our_hwnds());
+            windows_of_same_app(&tasks, target.hwnd)
+        });
+        let bt_devices = self.bt_devices.clone();
+        let settings = self.settings.clone();
+        let calendar_year = self.calendar_year;
+        let calendar_month = self.calendar_month;
+        let today = taskbar::local_ymd();
+        let (input_layouts, current_langid) = taskbar::input_layouts(self.last_app_hwnd);
+        let (cmd, hide, used) = {
+            let Some(pop) = self.popout_mut(id) else {
+                return;
+            };
+            let mut cmd = BarCmd::None;
+            let mut hide = false;
+            let mut used = Vec2::ZERO;
+            if let Err(err) = pop.surface.run_and_swap(|ctx| {
+                hide = ctx.input(|i| i.key_pressed(Key::Escape));
+                egui::CentralPanel::default()
+                    .frame(
+                        Frame::new()
+                            .fill(chrome::panel())
+                            .inner_margin(Margin::same(chrome::PAD_PANEL))
+                            .corner_radius(chrome::panel_rounding())
+                            .shadow(chrome::panel_shadow()),
+                    )
+                    .show(ctx, |ui| {
+                        if hide {
+                            return;
+                        }
+                        used = ui
+                            .vertical(|ui| {
+                                cmd = match id {
+                                    PopoutId::Wifi => paint_wifi_panel(
+                                        ui,
+                                        &wifi_networks,
+                                        wifi_error.as_deref(),
+                                        radio_on,
+                                        hardware_on,
+                                        connected.as_deref(),
+                                    ),
+                                    PopoutId::Volume => paint_volume_panel(ui, &volume),
+                                    PopoutId::Bluetooth => paint_bt_panel(ui, &status, &bt_devices),
+                                    PopoutId::Settings => paint_settings_panel(ui, &settings),
+                                    PopoutId::ControlPanel => paint_cpl_panel(ui),
+                                    PopoutId::WinX => paint_winx_panel(ui),
+                                    PopoutId::Calendar => paint_calendar_panel(
+                                        ui,
+                                        calendar_year,
+                                        calendar_month,
+                                        today,
+                                    ),
+                                    PopoutId::Language => {
+                                        paint_language_panel(ui, &input_layouts, current_langid)
+                                    }
+                                    PopoutId::Battery => {
+                                        paint_battery_panel(ui, &status.battery, brightness)
+                                    }
+                                    PopoutId::TaskMenu => {
+                                        if let Some(target) = &task {
+                                            paint_task_menu(
+                                                ui,
+                                                target.hwnd,
+                                                &target.path,
+                                                &target.title,
+                                                target.pinned,
+                                                task_windows.as_deref().unwrap_or(&[]),
+                                                &target.recent,
+                                            )
+                                        } else {
+                                            BarCmd::None
+                                        }
+                                    }
+                                    _ => BarCmd::None,
+                                };
+                                ui.min_size()
+                            })
+                            .inner;
+                    });
+            }) {
+                logutil::error(&err);
+            }
+            (cmd, hide, used)
+        };
+        if hide {
+            self.hide_popout(id, event_loop);
+            return;
+        }
+        if id == PopoutId::Wifi {
+            let (want_w, want_h) = bar_logic::wifi_flyout_size(
+                wifi_networks.len(),
+                WIFI_ROW_DIP,
+                WIFI_ROW_GAP_DIP,
+                WIFI_HEADER_DIP,
+                WIFI_MAX_VISIBLE,
+            );
+            self.fit_popout_to_content(id, Vec2::new(want_w, want_h));
+        } else {
+            self.fit_popout_to_content(id, used);
+        }
+        self.apply_bar_cmd(event_loop, cmd);
+    }
+
+    fn redraw_overflow_with(&mut self, event_loop: &ActiveEventLoop, overflow: Vec<TaskEntry>) {
+        let tray_icons = self.tray_icons.clone();
+        let bar_hidden = self.bar_overflow.clone();
+        let bar_peers = self.bar_peers.clone();
+        let panel = self.overflow_panel;
+        let textures = &self.overflow_textures;
+        let (cmd, hide) = {
+            let Some(pop) = self.overflow.as_mut() else {
+                return;
+            };
+            let mut cmd = BarCmd::None;
+            let mut hide = false;
+            if let Err(err) = pop.surface.run_and_swap(|ctx| {
+                hide = ctx.input(|i| i.key_pressed(Key::Escape));
+                egui::CentralPanel::default()
+                    .frame(
+                        Frame::new()
+                            .fill(chrome::panel())
+                            .inner_margin(Margin::same(chrome::PAD_PANEL))
+                            .corner_radius(chrome::panel_rounding())
+                            .shadow(chrome::panel_shadow()),
+                    )
+                    .show(ctx, |ui| {
+                        if hide {
+                            return;
+                        }
+                        cmd = paint_overflow(
+                            ui,
+                            panel,
+                            &overflow,
+                            &bar_hidden,
+                            &bar_peers,
+                            &tray_icons,
+                            textures,
+                        );
+                    });
+            }) {
+                logutil::error(&err);
+            }
+            (cmd, hide)
+        };
+        let tile = chrome::TILE_SIZE_DIP;
+        let gap = 8.0;
+        let (want_w, want_h) = match panel {
+            OverflowPanel::Windows => bar_logic::windows_overflow_size(
+                bar_hidden.len(),
+                tile,
+                gap,
+                chrome::WINDOWS_OVERFLOW_HEADER_DIP,
+                chrome::WINDOWS_OVERFLOW_MAX_VISIBLE,
+            ),
+            OverflowPanel::Tray => {
+                let n = if tray_icons.is_empty() {
+                    overflow.len()
+                } else {
+                    tray_icons.len()
+                };
+                bar_logic::tray_overflow_size(n, tile, gap, 8, 46.0)
+            }
+        };
+        if hide {
+            self.hide_popout(PopoutId::Overflow, event_loop);
+            return;
+        }
+        self.fit_popout_to_content(PopoutId::Overflow, Vec2::new(want_w, want_h));
+        self.apply_bar_cmd(event_loop, cmd);
+    }
+
+    fn redraw_popout(&mut self, id: PopoutId, event_loop: &ActiveEventLoop) {
+        match id {
+            PopoutId::Start => self.redraw_start(event_loop),
+            PopoutId::Overflow => self.redraw_status_popout(id, event_loop),
+            _ => self.redraw_status_popout(id, event_loop),
+        }
+    }
+
+    fn redraw_bar(&mut self, event_loop: &ActiveEventLoop) {
+        self.status_ticks = self.status_ticks.saturating_add(1);
+        if self.status_ticks >= 3 {
+            self.status_ticks = 0;
+            self.status = status::probe();
+            self.volume_state = audio::probe();
+            self.place_bar();
+        }
+        let skip = self.our_hwnds();
+        let tasks = taskbar::list_tasks(&skip);
+        let pins = self.displayed_pins();
+        let slots = merge_bar_slots(
+            &pins,
+            &tasks,
+            &mut self.hwnd_order,
+            &mut self.hwnd_order_seq,
+        );
+        self.bar_peers = slots
+            .iter()
+            .map(|slot| (slot.hwnd, slot.exe.clone()))
+            .collect();
+        let clock = taskbar::clock_face(
+            self.settings.clock_24h,
+            self.settings.clock_seconds,
+            self.settings.show_date,
+        );
+        let lang = taskbar::keyboard_label_for(self.last_app_hwnd);
+        let status = self.status.clone();
+        let volume = self.volume_state.clone();
+        let wifi_open = self.popout_visible(PopoutId::Wifi);
+        let vol_open = self.popout_visible(PopoutId::Volume);
+        let bt_open = self.popout_visible(PopoutId::Bluetooth);
+        let calendar_open = self.popout_visible(PopoutId::Calendar);
+        let lang_open = self.popout_visible(PopoutId::Language);
+        let battery_open = self.popout_visible(PopoutId::Battery);
+        let overflow_open = self.popout_visible(PopoutId::Overflow)
+            && self.overflow_panel == OverflowPanel::Tray;
+        let seat_overflow_open = self.popout_visible(PopoutId::Overflow)
+            && self.overflow_panel == OverflowPanel::Windows;
+        let px = chrome::BAR_ICON_SIZE as i32;
+        let icon_jobs: Vec<(String, isize)> = slots
+            .iter()
+            .map(|slot| (slot.exe.clone(), slot.hwnd))
+            .collect();
+        let live_keys: HashSet<String> = slots
+            .iter()
+            .map(|slot| icons::texture_key(&slot.exe, slot.hwnd))
+            .collect();
+        self.bar_textures.retain(|key, _| live_keys.contains(key) || key.starts_with("tray:"));
+        {
+            let Some(bar) = self.bar.as_ref() else {
+                return;
+            };
+            let ctx = bar.egui_glow.egui_ctx.clone();
+            for (exe, hwnd) in icon_jobs {
+                ensure_bar_icon(
+                    &ctx,
+                    &mut self.bar_textures,
+                    &mut self.icon_failed,
+                    &exe,
+                    hwnd,
+                    px,
+                );
+            }
+        }
+        let cmd = {
+            let Some(bar) = self.bar.as_mut() else {
+                return;
+            };
+            let mut cmd = BarCmd::None;
+            let textures = &self.bar_textures;
+            let mut hidden_slots = Vec::new();
+            let bar_hwnd = bar.hwnd();
+            if let Err(err) = bar.run_and_swap(|ctx| {
+                cmd = paint_bar(
+                    ctx,
+                    &slots,
+                    textures,
+                    &clock,
+                    &status,
+                    &volume,
+                    wifi_open,
+                    vol_open,
+                    bt_open,
+                    overflow_open,
+                    seat_overflow_open,
+                    calendar_open,
+                    lang_open,
+                    battery_open,
+                    self.settings.edge,
+                    &self.settings,
+                    &lang,
+                    self.task_nav,
+                    bar_hwnd,
+                    &mut hidden_slots,
+                );
+            }) {
+                logutil::error(&err);
+            }
+            self.bar_overflow = hidden_slots;
+            cmd
+        };
+        self.apply_bar_cmd(event_loop, cmd);
+    }
+
+    fn apply_bar_cmd(&mut self, event_loop: &ActiveEventLoop, cmd: BarCmd) {
+        match cmd {
+            BarCmd::ToggleMenu => self.toggle(event_loop),
+            BarCmd::Activate(hwnd) => {
+                self.hide_all_popouts(event_loop);
+                let was_fg = self.last_app_hwnd == Some(hwnd);
+                taskbar::activate(hwnd, was_fg);
+            }
+            BarCmd::LaunchExe(exe) => {
+                self.hide_all_popouts(event_loop);
+                taskbar::open_uri(&exe);
+            }
+            BarCmd::RunAs(exe) => {
+                self.hide_all_popouts(event_loop);
+                taskbar::runas(&exe);
+            }
+            BarCmd::TogglePin { path, title } => {
+                let now_pinned = pins::toggle(&mut self.user_pins, path.clone(), title);
+                self.hide_popout(PopoutId::TaskMenu, event_loop);
+                logutil::info(&format!(
+                    "pin {} {path}",
+                    if now_pinned { "add" } else { "remove" }
+                ));
+            }
+            BarCmd::ReorderPins { from, to } => {
+                pins::reorder(&mut self.user_pins, from, to);
+                logutil::info(&format!("pin reorder {from} -> {to}"));
+            }
+            BarCmd::CloseWindow(hwnd) => {
+                taskbar::close_window(hwnd);
+                self.hide_popout(PopoutId::TaskMenu, event_loop);
+            }
+            BarCmd::CloseWindows(hwnds) => {
+                for hwnd in hwnds {
+                    taskbar::close_window(hwnd);
+                }
+                self.hide_popout(PopoutId::TaskMenu, event_loop);
+            }
+            BarCmd::OpenTaskMenu {
+                hwnd,
+                path,
+                title,
+                pinned,
+            } => {
+                let recent = jumplist::recent_for_task(hwnd, &path);
+                if !recent.is_empty() {
+                    logutil::info(&format!("jump recent {} for {path}", recent.len()));
+                }
+                self.task_menu_target = Some(TaskMenuTarget {
+                    hwnd,
+                    path,
+                    title,
+                    pinned,
+                    recent,
+                });
+                self.show_popout(PopoutId::TaskMenu, event_loop);
+            }
+            BarCmd::ToggleWifi => self.toggle_popout(PopoutId::Wifi, event_loop),
+            BarCmd::ToggleVolume => {
+                self.volume_osd_until = None;
+                self.toggle_popout(PopoutId::Volume, event_loop);
+            }
+            BarCmd::ToggleCalendar => {
+                if !self.popout_visible(PopoutId::Calendar) {
+                    let (year, month, _) = taskbar::local_ymd();
+                    self.calendar_year = year;
+                    self.calendar_month = month;
+                }
+                self.toggle_popout(PopoutId::Calendar, event_loop);
+            }
+            BarCmd::ToggleLanguage => self.toggle_popout(PopoutId::Language, event_loop),
+            BarCmd::ToggleBattery => {
+                if !self.popout_visible(PopoutId::Battery) {
+                    self.brightness = status::read_brightness();
+                }
+                self.toggle_popout(PopoutId::Battery, event_loop);
+            }
+            BarCmd::SetBrightness { percent } => {
+                self.brightness = status::set_brightness_percent(percent);
+                if let Some(pop) = self.popout(PopoutId::Battery) {
+                    pop.surface.window().request_redraw();
+                }
+            }
+            BarCmd::SelectLanguage(langid) => {
+                taskbar::activate_input_layout(self.last_app_hwnd, langid);
+                self.hide_popout(PopoutId::Language, event_loop);
+                self.request_bar_redraw();
+            }
+            BarCmd::ShiftCalendar(delta) => {
+                let (year, month) =
+                    bar_logic::shift_month(self.calendar_year, self.calendar_month, delta);
+                self.calendar_year = year;
+                self.calendar_month = month;
+            }
+            BarCmd::CalendarToday => {
+                let (year, month, _) = taskbar::local_ymd();
+                self.calendar_year = year;
+                self.calendar_month = month;
+            }
+            BarCmd::ToggleBluetooth => self.toggle_popout(PopoutId::Bluetooth, event_loop),
+            BarCmd::ToggleOverflow => {
+                self.toggle_overflow_panel(OverflowPanel::Tray, event_loop);
+            }
+            BarCmd::ToggleSeatOverflow => {
+                self.toggle_overflow_panel(OverflowPanel::Windows, event_loop);
+            }
+            BarCmd::ClickTray(icon) => tray::click_notify_icon(&icon),
+            BarCmd::ConnectWifi { guid, profile } => {
+                if status::connect_profile(guid, &profile) {
+                    logutil::info(&format!("wifi connect profile={profile}"));
+                } else {
+                    logutil::info(&format!("wifi connect failed profile={profile}"));
+                }
+                self.apply_wifi_snapshot(status::list_wifi());
+                self.status = status::probe();
+            }
+            BarCmd::SetWifiRadio { on } => {
+                match status::set_wifi_radio(on) {
+                    Ok(()) => logutil::info(&format!("wifi radio {}", if on { "on" } else { "off" })),
+                    Err(err) => {
+                        logutil::info(&format!("wifi radio failed: {err}"));
+                        self.wifi_error = Some(err);
+                    }
+                }
+                self.apply_wifi_snapshot(status::list_wifi());
+                self.status = status::probe();
+            }
+            BarCmd::RefreshWifi => {
+                self.apply_wifi_snapshot(status::refresh_wifi());
+                self.status = status::probe();
+            }
+            BarCmd::SetBluetooth { on } => {
+                let _ = status::set_bluetooth_connectable(on);
+                self.status = status::probe();
+                self.bt_devices = status::list_bluetooth_devices(false);
+            }
+            BarCmd::SetVolume { percent } => {
+                self.apply_volume_percent(percent, false, event_loop);
+            }
+            BarCmd::WheelVolume { percent } => {
+                self.apply_volume_percent(percent, true, event_loop);
+            }
+            BarCmd::SetMute { muted } => {
+                self.volume_state = audio::set_mute(muted);
+            }
+            BarCmd::OpenSettings => self.toggle_popout(PopoutId::Settings, event_loop),
+            BarCmd::OpenWinX => self.toggle_popout(PopoutId::WinX, event_loop),
+            BarCmd::OpenControlPanel => self.toggle_popout(PopoutId::ControlPanel, event_loop),
+            BarCmd::SetTheme(theme) => {
+                self.settings.theme = theme;
+                self.persist_settings();
+            }
+            BarCmd::SetEdge(edge) => {
+                let changed = self.settings.edge != edge;
+                self.settings.edge = edge;
+                self.persist_settings();
+                if changed {
+                    self.relock_menus_to_bar();
+                }
+            }
+            BarCmd::LaunchCpl(name) => cpl::launch(name),
+            BarCmd::WinXLaunch(id) => {
+                winx::launch(id);
+                self.hide_popout(PopoutId::WinX, event_loop);
+            }
+            BarCmd::RefreshBluetooth => {
+                self.bt_devices = status::list_bluetooth_devices(true);
+                self.status = status::probe();
+            }
+            BarCmd::OpenTaskMgr => taskbar::open_uri("taskmgr"),
+            BarCmd::OpenLiteShellDir => {
+                let dir = crate::logutil::app_dir();
+                taskbar::open_uri(&dir.to_string_lossy());
+            }
+            BarCmd::OpenSound => taskbar::open_uri("ms-settings:sound"),
+            BarCmd::OpenWifiSettings => taskbar::open_uri("ms-settings:network-wifi"),
+            BarCmd::OpenBtSettings => taskbar::open_uri("ms-settings:bluetooth"),
+            BarCmd::OpenLanguageSettings => {
+                taskbar::open_uri("ms-settings:regionlanguage");
+                self.hide_popout(PopoutId::Language, event_loop);
+            }
+            BarCmd::OpenPowerSettings => {
+                taskbar::open_uri("ms-settings:powersleep");
+                self.hide_popout(PopoutId::Battery, event_loop);
+            }
+            BarCmd::ToggleDesktop => {
+                self.hide_all_popouts(event_loop);
+                taskbar::toggle_desktop();
+            }
+            BarCmd::ReplaceSettings(next) => {
+                self.settings = next;
+                self.persist_settings();
+            }
+            BarCmd::HideTaskMenu => self.hide_popout(PopoutId::TaskMenu, event_loop),
+            BarCmd::None => {}
+        }
+    }
+
+    fn request_bar_redraw(&self) {
+        if let Some(bar) = self.bar.as_ref() {
+            bar.window().request_redraw();
+        }
+    }
+
+    fn request_visible_popouts(&self) {
+        for id in [
+            PopoutId::Start,
+            PopoutId::Wifi,
+            PopoutId::Volume,
+            PopoutId::Bluetooth,
+            PopoutId::Overflow,
+            PopoutId::TaskMenu,
+            PopoutId::Settings,
+            PopoutId::ControlPanel,
+            PopoutId::WinX,
+            PopoutId::Calendar,
+            PopoutId::Language,
+            PopoutId::Battery,
+        ] {
+            if let Some(pop) = self.popout(id) {
+                if pop.visible {
+                    pop.surface.window().request_redraw();
+                }
+            }
+        }
+    }
+
+    fn popout_id_for(&self, window_id: WindowId) -> Option<PopoutId> {
+        for id in [
+            PopoutId::Start,
+            PopoutId::Wifi,
+            PopoutId::Volume,
+            PopoutId::Bluetooth,
+            PopoutId::Overflow,
+            PopoutId::TaskMenu,
+            PopoutId::Settings,
+            PopoutId::ControlPanel,
+            PopoutId::WinX,
+            PopoutId::Calendar,
+            PopoutId::Language,
+            PopoutId::Battery,
+        ] {
+            if self.popout(id).is_some_and(|pop| pop.window_id() == window_id) {
+                return Some(id);
+            }
+        }
+        None
     }
 }
 
 impl ApplicationHandler<UserEvent> for ShellApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        event_loop.set_control_flow(ControlFlow::Wait);
-        self.attach_display(event_loop);
+        event_loop.set_control_flow(self.wait_flow());
+        self.attach_displays(event_loop);
         if self.pending_toggle {
             self.pending_toggle = false;
             self.toggle(event_loop);
@@ -326,106 +2444,230 @@ impl ApplicationHandler<UserEvent> for ShellApp {
     fn window_event(
         &mut self,
         event_loop: &ActiveEventLoop,
-        _window_id: WindowId,
+        window_id: WindowId,
         event: WindowEvent,
     ) {
+        let is_bar = self.bar.as_ref().is_some_and(|bar| bar.window_id() == window_id);
+
+        if is_bar {
+            match &event {
+                WindowEvent::CloseRequested => {
+                    logutil::info("taskbar CloseRequested ignored (bar stays)");
+                    return;
+                }
+                WindowEvent::Focused(_) => {}
+                WindowEvent::MouseInput { state, .. } => {
+                    if matches!(*state, winit::event::ElementState::Pressed) && self.task_nav.is_some()
+                    {
+                        self.task_nav = None;
+                        self.request_bar_redraw();
+                    }
+                }
+                WindowEvent::Destroyed => {
+                    logutil::error("taskbar window destroyed unexpectedly");
+                    self.bar = None;
+                    return;
+                }
+                WindowEvent::RedrawRequested => {
+                    self.redraw_bar(event_loop);
+                    return;
+                }
+                WindowEvent::DroppedFile(path) => {
+                    let path = path.to_string_lossy().into_owned();
+                    if pins::pin_from_path(&mut self.user_pins, &path) {
+                        logutil::info(&format!("pin dropped onto bar: {path}"));
+                        self.request_bar_redraw();
+                    }
+                    return;
+                }
+                WindowEvent::Resized(physical_size) => {
+                    if let Some(bar) = self.bar.as_mut() {
+                        bar.resize(*physical_size);
+                        bar.enforce_locked_geom();
+                    }
+                    if let Some((_, _, w, h, _, _, _)) = bar_geom(&self.settings) {
+                        let locked = PhysicalSize::new(w as u32, h as u32);
+                        if *physical_size != locked {
+                            self.last_bar_geom = None;
+                            self.place_bar();
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if let Some(bar) = self.bar.as_mut() {
+                if bar.on_window_event(&event) {
+                    bar.window().request_redraw();
+                }
+            }
+            return;
+        }
+
+        let Some(id) = self.popout_id_for(window_id) else {
+            return;
+        };
         match &event {
             WindowEvent::CloseRequested => {
-                self.hide_menu(event_loop);
+                self.hide_popout(id, event_loop);
                 return;
             }
             WindowEvent::Destroyed => {
-                logutil::error("flyout window destroyed unexpectedly");
-                self.gl_window = None;
-                self.egui_glow = None;
-                self.gl = None;
-                self.visible = false;
+                logutil::error(&format!("{:?} window destroyed unexpectedly", id));
+                match id {
+                    PopoutId::Start => self.start = None,
+                    PopoutId::Wifi => self.wifi = None,
+                    PopoutId::Volume => self.volume = None,
+                    PopoutId::Bluetooth => self.bluetooth = None,
+                    PopoutId::Overflow => self.overflow = None,
+                    PopoutId::TaskMenu => self.task_menu = None,
+                    PopoutId::Settings => self.settings_win = None,
+                    PopoutId::ControlPanel => self.cpl_win = None,
+                    PopoutId::WinX => self.winx = None,
+                    PopoutId::Calendar => self.calendar = None,
+                    PopoutId::Language => self.language = None,
+                    PopoutId::Battery => self.battery = None,
+                }
                 return;
             }
             WindowEvent::Focused(focused) => {
                 if *focused {
-                    self.saw_focus = true;
-                } else if self.saw_focus && self.visible {
-                    self.hide_menu(event_loop);
-                    return;
+                    if let Some(pop) = self.popout_mut(id) {
+                        pop.saw_focus = true;
+                    }
+                    if id == PopoutId::Volume {
+                        self.volume_osd_until = None;
+                    }
+                } else {
+                    let saw = self.popout(id).is_some_and(|pop| pop.saw_focus);
+                    if saw && self.should_hide_popout(id) {
+                        self.hide_popout(id, event_loop);
+                        return;
+                    }
                 }
             }
             WindowEvent::RedrawRequested => {
-                self.redraw(event_loop);
+                self.redraw_popout(id, event_loop);
                 return;
             }
             WindowEvent::Resized(physical_size) => {
-                if let Some(gl_window) = self.gl_window.as_mut() {
-                    gl_window.resize(*physical_size);
+                if let Some(pop) = self.popout_mut(id) {
+                    pop.surface.resize(*physical_size);
+                    pop.surface.enforce_locked_geom();
                 }
             }
             _ => {}
         }
-
-        let Some(egui_glow) = self.egui_glow.as_mut() else {
-            return;
-        };
-        let Some(gl_window) = self.gl_window.as_ref() else {
-            return;
-        };
-        let response = egui_glow.on_window_event(gl_window.window(), &event);
-        if response.repaint && self.visible {
-            gl_window.window().request_redraw();
+        let visible = self.popout_visible(id);
+        if let Some(pop) = self.popout_mut(id) {
+            if pop.surface.on_window_event(&event) && visible {
+                pop.surface.window().request_redraw();
+            }
         }
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
             UserEvent::ToggleMenu => self.toggle(event_loop),
+            UserEvent::ActivateTask { index, mods } => {
+                self.task_nav = None;
+                self.activate_task_number(event_loop, index, mods);
+            }
+            UserEvent::TaskNavigate(nav) => self.on_task_nav(event_loop, nav),
             UserEvent::RequestRedraw => {
-                if self.visible {
-                    if let Some(gl_window) = self.gl_window.as_ref() {
-                        gl_window.window().request_redraw();
-                    }
-                }
+                self.request_bar_redraw();
+                self.request_visible_popouts();
             }
         }
     }
 
-    fn new_events(&mut self, _event_loop: &ActiveEventLoop, cause: StartCause) {
-        if matches!(cause, StartCause::ResumeTimeReached { .. }) && self.visible {
-            if let Some(gl_window) = self.gl_window.as_ref() {
-                gl_window.window().request_redraw();
-            }
+    fn new_events(&mut self, event_loop: &ActiveEventLoop, cause: StartCause) {
+        if matches!(cause, StartCause::ResumeTimeReached { .. }) {
+            self.note_last_app_hwnd();
+            self.tick_dismiss();
+            self.tick_wifi_refresh();
+            self.tick_bt_refresh();
+            self.tick_volume_osd(event_loop);
+            self.request_bar_redraw();
+            self.request_visible_popouts();
+            event_loop.set_control_flow(self.wait_flow());
         }
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        if !self.visible {
-            event_loop.set_control_flow(ControlFlow::Wait);
-        }
+        self.note_last_app_hwnd();
+        event_loop.set_control_flow(self.wait_flow());
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
-        if let Some(egui_glow) = self.egui_glow.as_mut() {
-            egui_glow.destroy();
+        for id in [
+            PopoutId::Start,
+            PopoutId::Wifi,
+            PopoutId::Volume,
+            PopoutId::Bluetooth,
+            PopoutId::Overflow,
+            PopoutId::TaskMenu,
+            PopoutId::Settings,
+            PopoutId::ControlPanel,
+            PopoutId::WinX,
+            PopoutId::Calendar,
+            PopoutId::Language,
+            PopoutId::Battery,
+        ] {
+            if let Some(pop) = self.popout_mut(id) {
+                pop.surface.destroy();
+            }
         }
+        if let Some(bar) = self.bar.as_mut() {
+            bar.destroy();
+        }
+        work_area::restore();
         logutil::error("winit event loop exiting");
     }
 }
 
 fn paint_flyout(
     ctx: &egui::Context,
-    items: &[StartItem],
+    groups: &[StartGroup],
     textures: &HashMap<String, TextureHandle>,
     query: &mut String,
     selected: &mut usize,
     focus_search: &mut bool,
+    jump_letter: &mut Option<char>,
+    pins: &[Pin],
+    folders: &[LauncherFolder],
+    open_folder: Option<&str>,
+    hidden: &[String],
+    hidden_cats: &[String],
+    overrides: &HashMap<String, String>,
+    show_hidden: bool,
 ) -> FlyoutCmd {
-    let filtered: Vec<&StartItem> = items
+    let filtered_groups: Vec<(&str, Vec<&StartItem>)> = groups
         .iter()
-        .filter(|item| crate::catalog::name_matches_query(&item.name, query))
+        .filter_map(|group| {
+            let items: Vec<&StartItem> = group
+                .items
+                .iter()
+                .filter(|item| crate::catalog::name_matches_query(&item.name, query))
+                .collect();
+            if items.is_empty() {
+                None
+            } else {
+                Some((group.name.as_str(), items))
+            }
+        })
+        .collect();
+    let filtered: Vec<&StartItem> = filtered_groups
+        .iter()
+        .flat_map(|(_, items)| items.iter().copied())
         .collect();
     if *selected >= filtered.len() {
         *selected = filtered.len().saturating_sub(1);
     }
 
     if ctx.input(|i| i.key_pressed(Key::Escape)) {
+        if open_folder.is_some() {
+            return FlyoutCmd::OpenFolder(String::new());
+        }
         return FlyoutCmd::Hide;
     }
     if ctx.input(|i| i.key_pressed(Key::ArrowDown)) && !filtered.is_empty() {
@@ -443,25 +2685,32 @@ fn paint_flyout(
     egui::CentralPanel::default()
         .frame(
             Frame::new()
-                .fill(COLOR_BG)
-                .inner_margin(Margin::same(16))
-                .corner_radius(CornerRadius::same(12)),
+                .fill(chrome::panel())
+                .inner_margin(Margin::same(chrome::PAD_PANEL))
+                .corner_radius(chrome::panel_rounding())
+                .shadow(chrome::panel_shadow()),
         )
         .show(ctx, |ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(10.0, 8.0);
-            ui.colored_label(COLOR_MUTED, "LiteShell");
-            ui.add_space(4.0);
+            ui.spacing_mut().item_spacing = Vec2::new(12.0, 10.0);
+            let chromeos = chrome::current_theme() == ThemeId::Chromeos;
+            if !chromeos {
+                ui.colored_label(chrome::muted(), "LiteShell");
+                ui.add_space(6.0);
+            }
             Frame::new()
-                .fill(COLOR_SEARCH)
-                .corner_radius(CornerRadius::same(8))
-                .inner_margin(Margin::symmetric(10, 8))
+                .fill(chrome::elevated())
+                .corner_radius(chrome::pill_rounding())
+                .inner_margin(Margin::symmetric(14, chrome::PAD_PILL))
                 .show(ui, |ui| {
                     let search = ui.add(
                         egui::TextEdit::singleline(query)
                             .desired_width(f32::INFINITY)
-                            .hint_text("Search apps")
+                            .hint_text(loc::t(
+                                "Шукайте ярлики, файли, програми",
+                                "Search shortcuts, files, apps",
+                            ))
                             .frame(false)
-                            .text_color(COLOR_TEXT)
+                            .text_color(chrome::text())
                             .id(egui::Id::new("liteshell-search")),
                     );
                     if *focus_search {
@@ -470,84 +2719,4143 @@ fn paint_flyout(
                     }
                 });
             ui.add_space(8.0);
+            if chromeos {
+                ui.horizontal(|ui| {
+                    let label = if show_hidden {
+                        loc::t("Приховані значки: видимі", "Hidden icons: visible")
+                    } else {
+                        loc::t("Показати приховані значки", "Show hidden icons")
+                    };
+                    if ui
+                        .add(
+                            Button::new(label)
+                                .fill(chrome::elevated())
+                                .sense(Sense::click()),
+                        )
+                        .clicked()
+                    {
+                        cmd = FlyoutCmd::ToggleShowHidden;
+                    }
+                });
+                ui.add_space(6.0);
+                let icon = bar_logic::LAUNCHER_ICON_DIP;
+                let cols = bar_logic::LAUNCHER_GRID_COLUMNS;
+                let folder_cols = bar_logic::LAUNCHER_FOLDER_COLUMNS;
+                let drag_mem = Id::new("launcher-drag-src");
+                let searching = !query.trim().is_empty();
+                if let Some(folder_id) = open_folder {
+                    let catalog_owned = catalog_group_folder(groups, folder_id, overrides, folders);
+                    let folder = folders
+                        .iter()
+                        .find(|f| f.id == folder_id)
+                        .or(catalog_owned.as_ref());
+                    if let Some(folder) = folder {
+                        let is_catalog = folder_id.starts_with("catalog:");
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add(
+                                    Button::new(loc::t("← Назад", "← Back"))
+                                        .fill(chrome::elevated())
+                                        .sense(Sense::click()),
+                                )
+                                .clicked()
+                            {
+                                cmd = FlyoutCmd::OpenFolder(String::new());
+                            }
+                            ui.colored_label(chrome::text(), &folder.title);
+                            if !is_catalog {
+                                if ui
+                                    .add(
+                                        Button::new(loc::t("Розібрати", "Unpack"))
+                                            .fill(chrome::elevated())
+                                            .sense(Sense::click()),
+                                    )
+                                    .clicked()
+                                {
+                                    cmd = FlyoutCmd::UnpackFolder(folder.id.clone());
+                                }
+                            }
+                        });
+                        ui.separator();
+                        let folder_list_h = ui.available_height().max(120.0);
+                        egui::ScrollArea::vertical()
+                            .max_height(folder_list_h)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                        let cell_w = bar_logic::launcher_cell_width(ui.available_width(), cols);
+                        egui::Grid::new("chromeos-folder-open")
+                            .num_columns(cols)
+                            .min_col_width(cell_w)
+                            .max_col_width(cell_w)
+                            .min_row_height(bar_logic::launcher_cell_height(icon))
+                            .spacing([bar_logic::LAUNCHER_GRID_GAP_DIP, 12.0])
+                            .show(ui, |ui| {
+                                let mut painted = 0usize;
+                                for item in folder.items.iter() {
+                                    if !show_hidden && hidden_apps::contains(hidden, &item.path) {
+                                        continue;
+                                    }
+                                    let tex = texture_for_path(textures, groups, &item.path);
+                                    let response = paint_launcher_app_cell(
+                                        ui,
+                                        cell_w,
+                                        icon,
+                                        tex,
+                                        &item.title,
+                                        Sense::click(),
+                                        chrome::elevated(),
+                                    );
+                                    response.clone().on_hover_text(&item.title);
+                                    response.clone().context_menu(|ui| {
+                                            let hide_now =
+                                                hidden_apps::contains(hidden, &item.path);
+                                            if hide_now {
+                                                if ui
+                                                    .button(loc::t(
+                                                        "Показати значок",
+                                                        "Show icon",
+                                                    ))
+                                                    .clicked()
+                                                {
+                                                    cmd = FlyoutCmd::UnhideApp(item.path.clone());
+                                                    ui.close();
+                                                }
+                                            } else if ui
+                                                .button(loc::t("Приховати значок", "Hide icon"))
+                                                .clicked()
+                                            {
+                                                cmd = FlyoutCmd::HideApp(item.path.clone());
+                                                ui.close();
+                                            }
+                                            paint_move_to_folder_menu(
+                                                ui,
+                                                &mut cmd,
+                                                item.path.clone(),
+                                                item.title.clone(),
+                                                Some(folder_id.to_string()),
+                                                folders,
+                                                groups,
+                                            );
+                                        });
+                                        if response.clicked() {
+                                            taskbar::open_uri(&item.path);
+                                            cmd = FlyoutCmd::Hide;
+                                        }
+                                    painted += 1;
+                                    if painted % cols == 0 {
+                                        ui.end_row();
+                                    }
+                                }
+                                if painted > 0 && painted % cols != 0 {
+                                    ui.end_row();
+                                }
+                            });
+                            });
+                        return;
+                    }
+                }
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let mut drop_hits: Vec<(Rect, LauncherDropHit)> = Vec::new();
+                        let catalog_folders: Vec<LauncherFolder> = groups
+                            .iter()
+                            .filter(|group| group.name != crate::catalog::ROOT_GROUP)
+                            .filter(|group| {
+                                crate::catalog::name_matches_query(&group.name, query)
+                                    || group.items.iter().any(|item| {
+                                        crate::catalog::name_matches_query(&item.name, query)
+                                    })
+                            })
+                            .filter(|group| {
+                                group.items.iter().any(|item| {
+                                    let path = launcher_path_for_item(item);
+                                    !launcher_folders::paths_in_any_folder(folders, &path)
+                                })
+                            })
+                            .filter_map(|group| {
+                                catalog_group_folder(
+                                    groups,
+                                    &catalog_folder_id(&group.name),
+                                    overrides,
+                                    folders,
+                                )
+                            })
+                            .filter(|folder| {
+                                show_hidden
+                                    || !hidden_apps::contains(hidden_cats, &folder.title)
+                            })
+                            .collect();
+                        if !folders.is_empty() || !catalog_folders.is_empty() {
+                            ui.colored_label(
+                                chrome::muted(),
+                                RichText::new(loc::t("Теки", "Folders")).size(13.0),
+                            );
+                            ui.add_space(4.0);
+                            egui::Grid::new("chromeos-folders")
+                                .num_columns(folder_cols)
+                                .spacing([20.0, 18.0])
+                                .show(ui, |ui| {
+                                    for (i, folder) in folders.iter().enumerate() {
+                                        ui.vertical_centered(|ui| {
+                                            let rename_flag = Id::new(("folder-renaming", &folder.id));
+                                            let draft_id = Id::new(("folder-rename-draft", &folder.id));
+                                            let renaming = ui.memory_mut(|m| {
+                                                m.data.get_persisted::<bool>(rename_flag).unwrap_or(false)
+                                            });
+                                            let vis = folder
+                                                .items
+                                                .iter()
+                                                .filter(|item| {
+                                                    show_hidden
+                                                        || !hidden_apps::contains(hidden, &item.path)
+                                                })
+                                                .count();
+                                            let folder_tile = bar_logic::folder_tile_dip(vis);
+                                            let (rect, response) = ui.allocate_exact_size(
+                                                Vec2::splat(folder_tile),
+                                                if renaming {
+                                                    Sense::click()
+                                                } else {
+                                                    Sense::click_and_drag()
+                                                },
+                                            );
+                                            ui.painter().rect_filled(
+                                                rect,
+                                                12.0,
+                                                chrome::elevated(),
+                                            );
+                                            drop_hits.push((
+                                                rect,
+                                                LauncherDropHit::Folder {
+                                                    id: folder.id.clone(),
+                                                },
+                                            ));
+                                            paint_folder_preview(
+                                                ui,
+                                                rect,
+                                                folder,
+                                                textures,
+                                                groups,
+                                                hidden,
+                                                show_hidden,
+                                            );
+                                            if renaming {
+                                                let mut draft = ui.memory_mut(|m| {
+                                                    m.data
+                                                        .get_persisted::<String>(draft_id)
+                                                        .unwrap_or_else(|| folder.title.clone())
+                                                });
+                                                let edit = ui.add(
+                                                    egui::TextEdit::singleline(&mut draft)
+                                                        .desired_width(folder_tile)
+                                                        .text_color(chrome::text()),
+                                                );
+                                                ui.memory_mut(|m| {
+                                                    m.data.insert_persisted(draft_id, draft.clone())
+                                                });
+                                                let focus_id = Id::new(("folder-rename-focus", &folder.id));
+                                                if ui.memory(|m| {
+                                                    m.data.get_temp::<bool>(focus_id).unwrap_or(true)
+                                                }) {
+                                                    edit.request_focus();
+                                                    ui.memory_mut(|m| m.data.insert_temp(focus_id, false));
+                                                }
+                                                let submit = ui.input(|i| i.key_pressed(Key::Enter))
+                                                    || edit.lost_focus();
+                                                if ui.input(|i| i.key_pressed(Key::Escape)) {
+                                                    ui.memory_mut(|m| {
+                                                        m.data.remove::<bool>(rename_flag);
+                                                        m.data.remove::<String>(draft_id);
+                                                    });
+                                                } else if submit && !edit.has_focus() {
+                                                    cmd = FlyoutCmd::RenameFolder {
+                                                        id: folder.id.clone(),
+                                                        title: draft,
+                                                    };
+                                                    ui.memory_mut(|m| {
+                                                        m.data.remove::<bool>(rename_flag);
+                                                        m.data.remove::<String>(draft_id);
+                                                    });
+                                                } else if ui.input(|i| i.key_pressed(Key::Enter)) {
+                                                    cmd = FlyoutCmd::RenameFolder {
+                                                        id: folder.id.clone(),
+                                                        title: draft,
+                                                    };
+                                                    ui.memory_mut(|m| {
+                                                        m.data.remove::<bool>(rename_flag);
+                                                        m.data.remove::<String>(draft_id);
+                                                    });
+                                                }
+                                            } else {
+                                                ui.label(
+                                                    RichText::new(&folder.title)
+                                                        .color(chrome::text())
+                                                        .size(12.0),
+                                                );
+                                            }
+                                            let drag_delta = ui.input(|i| {
+                                                match (
+                                                    i.pointer.press_origin(),
+                                                    i.pointer.latest_pos(),
+                                                ) {
+                                                    (Some(o), Some(p))
+                                                        if response.dragged()
+                                                            || response.drag_started()
+                                                            || response.drag_stopped() =>
+                                                    {
+                                                        o.distance(p)
+                                                    }
+                                                    _ => 0.0,
+                                                }
+                                            });
+                                            let dragging_source = ui.memory_mut(|m| {
+                                                m.data.get_persisted::<String>(drag_mem)
+                                            });
+                                            if !renaming && dragging_source.is_none() {
+                                                if (response.dragged() || response.drag_started())
+                                                    && drag_delta
+                                                        >= bar_logic::PIN_DRAG_THRESHOLD_DIP
+                                                {
+                                                    ui.memory_mut(|m| {
+                                                        m.data.insert_persisted(
+                                                            drag_mem,
+                                                            folder.id.clone(),
+                                                        )
+                                                    });
+                                                } else if response.clicked()
+                                                    || (response.drag_stopped()
+                                                        && drag_delta
+                                                            < bar_logic::PIN_DRAG_THRESHOLD_DIP)
+                                                {
+                                                    cmd = FlyoutCmd::OpenFolder(folder.id.clone());
+                                                }
+                                            }
+                                            let dragging_source = ui.memory_mut(|m| {
+                                                m.data.get_persisted::<String>(drag_mem)
+                                            });
+                                            if dragging_source.as_deref() != Some(folder.id.as_str())
+                                            {
+                                                if let Some(pos) =
+                                                    ui.input(|i| i.pointer.latest_pos())
+                                                {
+                                                    if dragging_source.is_some() && rect.contains(pos)
+                                                    {
+                                                        ui.painter().rect_stroke(
+                                                            rect.expand(4.0),
+                                                            10.0,
+                                                            Stroke::new(
+                                                                1.6_f32,
+                                                                chrome::accent(),
+                                                            ),
+                                                            egui::StrokeKind::Outside,
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                            if dragging_source.as_deref() == Some(folder.id.as_str())
+                                                && drag_delta >= bar_logic::PIN_DRAG_THRESHOLD_DIP
+                                            {
+                                                if let Some(pos) =
+                                                    ui.input(|i| i.pointer.latest_pos())
+                                                {
+                                                    let ghost = Rect::from_center_size(
+                                                        pos,
+                                                        Vec2::splat(folder_tile * 0.55),
+                                                    );
+                                                    ui.painter().rect_filled(
+                                                        ghost,
+                                                        10.0,
+                                                        chrome::elevated().gamma_multiply(0.85),
+                                                    );
+                                                }
+                                            }
+                                            response.context_menu(|ui| {
+                                                if ui
+                                                    .button(loc::t(
+                                                        "Перейменувати",
+                                                        "Rename",
+                                                    ))
+                                                    .clicked()
+                                                {
+                                                    ui.memory_mut(|m| {
+                                                        m.data.insert_persisted(rename_flag, true);
+                                                        m.data.insert_persisted(
+                                                            draft_id,
+                                                            folder.title.clone(),
+                                                        );
+                                                    });
+                                                    ui.close();
+                                                }
+                                                if ui
+                                                    .button(loc::t(
+                                                        "Розібрати теку",
+                                                        "Unpack folder",
+                                                    ))
+                                                    .clicked()
+                                                {
+                                                    cmd = FlyoutCmd::UnpackFolder(
+                                                        folder.id.clone(),
+                                                    );
+                                                    ui.close();
+                                                }
+                                            });
+                                        });
+                                        if (i + 1) % folder_cols == 0 {
+                                            ui.end_row();
+                                        }
+                                    }
+                                    for (ci, folder) in catalog_folders.iter().enumerate() {
+                                        let i = folders.len() + ci;
+                                        ui.vertical_centered(|ui| {
+                                            let vis = folder
+                                                .items
+                                                .iter()
+                                                .filter(|item| {
+                                                    show_hidden
+                                                        || !hidden_apps::contains(hidden, &item.path)
+                                                })
+                                                .count();
+                                            let folder_tile =
+                                                bar_logic::folder_tile_dip(vis);
+                                            let (rect, response) = ui.allocate_exact_size(
+                                                Vec2::splat(folder_tile),
+                                                Sense::click_and_drag(),
+                                            );
+                                            ui.painter().rect_filled(
+                                                rect,
+                                                12.0,
+                                                chrome::elevated(),
+                                            );
+                                            drop_hits.push((
+                                                rect,
+                                                LauncherDropHit::Folder {
+                                                    id: folder.id.clone(),
+                                                },
+                                            ));
+                                            paint_folder_preview(
+                                                ui,
+                                                rect,
+                                                folder,
+                                                textures,
+                                                groups,
+                                                hidden,
+                                                show_hidden,
+                                            );
+                                            ui.label(
+                                                RichText::new(&folder.title)
+                                                    .color(chrome::text())
+                                                    .size(12.0),
+                                            );
+                                            let drag_delta = ui.input(|i| {
+                                                match (
+                                                    i.pointer.press_origin(),
+                                                    i.pointer.latest_pos(),
+                                                ) {
+                                                    (Some(o), Some(p))
+                                                        if response.dragged()
+                                                            || response.drag_started()
+                                                            || response.drag_stopped() =>
+                                                    {
+                                                        o.distance(p)
+                                                    }
+                                                    _ => 0.0,
+                                                }
+                                            });
+                                            let dragging_source = ui.memory_mut(|m| {
+                                                m.data.get_persisted::<String>(drag_mem)
+                                            });
+                                            if dragging_source.is_none() {
+                                                if (response.dragged() || response.drag_started())
+                                                    && drag_delta
+                                                        >= bar_logic::PIN_DRAG_THRESHOLD_DIP
+                                                {
+                                                    ui.memory_mut(|m| {
+                                                        m.data.insert_persisted(
+                                                            drag_mem,
+                                                            folder.id.clone(),
+                                                        )
+                                                    });
+                                                } else if response.clicked()
+                                                    || (response.drag_stopped()
+                                                        && drag_delta
+                                                            < bar_logic::PIN_DRAG_THRESHOLD_DIP)
+                                                {
+                                                    cmd = FlyoutCmd::OpenFolder(folder.id.clone());
+                                                }
+                                            }
+                                            let cat_hidden = hidden_apps::contains(
+                                                hidden_cats,
+                                                &folder.title,
+                                            );
+                                            response.clone().context_menu(|ui| {
+                                                if cat_hidden {
+                                                    if ui
+                                                        .button(loc::t(
+                                                            "Показати категорію",
+                                                            "Show category",
+                                                        ))
+                                                        .clicked()
+                                                    {
+                                                        cmd = FlyoutCmd::UnhideCategory(
+                                                            folder.title.clone(),
+                                                        );
+                                                        ui.close();
+                                                    }
+                                                } else if ui
+                                                    .button(loc::t(
+                                                        "Приховати категорію",
+                                                        "Hide category",
+                                                    ))
+                                                    .clicked()
+                                                {
+                                                    cmd = FlyoutCmd::HideCategory(
+                                                        folder.title.clone(),
+                                                    );
+                                                    ui.close();
+                                                }
+                                                ui.menu_button(
+                                                    loc::t(
+                                                        "Об'єднати з категорією",
+                                                        "Merge with category",
+                                                    ),
+                                                    |ui| {
+                                                        launcher_scroll_menu(ui, |ui| {
+                                                            for group in groups {
+                                                                let dest_id =
+                                                                    catalog_folder_id(&group.name);
+                                                                if dest_id == folder.id {
+                                                                    continue;
+                                                                }
+                                                                if ui.button(&group.name).clicked()
+                                                                {
+                                                                    cmd = FlyoutCmd::MergeCategories {
+                                                                        source_id: folder.id.clone(),
+                                                                        target_id: dest_id,
+                                                                    };
+                                                                    ui.close();
+                                                                }
+                                                            }
+                                                            for dest in folders {
+                                                                if ui.button(&dest.title).clicked()
+                                                                {
+                                                                    cmd = FlyoutCmd::MergeCategories {
+                                                                        source_id: folder.id.clone(),
+                                                                        target_id: dest.id.clone(),
+                                                                    };
+                                                                    ui.close();
+                                                                }
+                                                            }
+                                                        });
+                                                    },
+                                                );
+                                            });
+                                        });
+                                        if (i + 1) % folder_cols == 0 {
+                                            ui.end_row();
+                                        }
+                                    }
+                                    let folder_total = folders.len() + catalog_folders.len();
+                                    if folder_total > 0 && folder_total % folder_cols != 0 {
+                                        ui.end_row();
+                                    }
+                                });
+                            ui.add_space(10.0);
+                        }
+                        for (group_name, items) in &filtered_groups {
+                            if !searching && *group_name != crate::catalog::ROOT_GROUP {
+                                continue;
+                            }
+                            let visible: Vec<&StartItem> = if !searching
+                                && *group_name == crate::catalog::ROOT_GROUP
+                            {
+                                let q = query.as_str();
+                                groups
+                                    .iter()
+                                    .flat_map(|group| {
+                                        group.items.iter().filter(move |item| {
+                                            let lnk = launcher_path_for_item(item);
+                                            let pin = pin_path_for_item(item);
+                                            if launcher_folders::paths_in_any_folder(folders, &lnk)
+                                                || launcher_folders::paths_in_any_folder(
+                                                    folders, &pin,
+                                                )
+                                            {
+                                                return false;
+                                            }
+                                            if category_moves::assigned(
+                                                overrides,
+                                                &lnk,
+                                                group.name.as_str(),
+                                            ) != crate::catalog::ROOT_GROUP
+                                            {
+                                                return false;
+                                            }
+                                            let hidden_item = hidden_apps::contains(hidden, &lnk)
+                                                || hidden_apps::contains(hidden, &pin);
+                                            crate::catalog::name_matches_query(&item.name, q)
+                                                && (show_hidden || !hidden_item)
+                                        })
+                                    })
+                                    .collect()
+                            } else {
+                                items
+                                    .iter()
+                                    .copied()
+                                    .filter(|item| {
+                                        let lnk = launcher_path_for_item(item);
+                                        let pin = pin_path_for_item(item);
+                                        if launcher_folders::paths_in_any_folder(folders, &lnk)
+                                            || launcher_folders::paths_in_any_folder(folders, &pin)
+                                        {
+                                            return false;
+                                        }
+                                        let hidden_item = hidden_apps::contains(hidden, &lnk)
+                                            || hidden_apps::contains(hidden, &pin);
+                                        show_hidden || !hidden_item
+                                    })
+                                    .collect()
+                            };
+                            if visible.is_empty() {
+                                continue;
+                            }
+                            ui.add_space(8.0);
+                            ui.colored_label(
+                                chrome::muted(),
+                                RichText::new(*group_name).size(13.0),
+                            );
+                            ui.add_space(4.0);
+                            let cell_w = bar_logic::launcher_cell_width(ui.available_width(), cols);
+                            egui::Grid::new(format!("chromeos-{group_name}"))
+                                .num_columns(cols)
+                                .min_col_width(cell_w)
+                                .max_col_width(cell_w)
+                                .min_row_height(bar_logic::launcher_cell_height(icon))
+                                .spacing([bar_logic::LAUNCHER_GRID_GAP_DIP, 12.0])
+                                .show(ui, |ui| {
+                                    for (i, item) in visible.iter().enumerate() {
+                                        let key = item.lnk_path.to_string_lossy().into_owned();
+                                        let launch_path = launcher_path_for_item(item);
+                                        let pin_path = pin_path_for_item(item);
+                                        let pinned = pins.iter().any(|pin| {
+                                            pin.path.eq_ignore_ascii_case(&pin_path)
+                                                || pin.path.eq_ignore_ascii_case(&launch_path)
+                                                || pins::paths_match(
+                                                    &pin.path,
+                                                    &item._target_path,
+                                                )
+                                        });
+                                        let tex = textures.get(&key);
+                                        let response = paint_launcher_app_cell(
+                                            ui,
+                                            cell_w,
+                                            icon,
+                                            tex,
+                                            &item.name,
+                                            Sense::click_and_drag(),
+                                            Color32::TRANSPARENT,
+                                        );
+                                        response.clone().on_hover_text(&item.name);
+                                            drop_hits.push((
+                                                response.rect,
+                                                LauncherDropHit::App {
+                                                    path: launch_path.clone(),
+                                                    title: item.name.clone(),
+                                                },
+                                            ));
+                                            let drag_delta = ui.input(|i| {
+                                                match (
+                                                    i.pointer.press_origin(),
+                                                    i.pointer.latest_pos(),
+                                                ) {
+                                                    (Some(o), Some(p))
+                                                        if response.dragged()
+                                                            || response.drag_started()
+                                                            || response.drag_stopped() =>
+                                                    {
+                                                        o.distance(p)
+                                                    }
+                                                    _ => 0.0,
+                                                }
+                                            });
+                                            let dragging_source = ui.memory_mut(|m| {
+                                                m.data.get_persisted::<String>(drag_mem)
+                                            });
+                                            let this_is_source = dragging_source.as_deref()
+                                                == Some(launch_path.as_str())
+                                                || response.dragged()
+                                                || response.drag_started();
+                                            if dragging_source.is_none() {
+                                                if this_is_source
+                                                    && drag_delta >= bar_logic::PIN_DRAG_THRESHOLD_DIP
+                                                {
+                                                    ui.memory_mut(|m| {
+                                                        m.data.insert_persisted(
+                                                            drag_mem,
+                                                            launch_path.clone(),
+                                                        )
+                                                    });
+                                                } else if response.clicked()
+                                                    || (response.drag_stopped()
+                                                        && drag_delta
+                                                            < bar_logic::PIN_DRAG_THRESHOLD_DIP)
+                                                {
+                                                    cmd = FlyoutCmd::Launch((**item).clone());
+                                                }
+                                            }
+                                            let pointer = ui.input(|i| i.pointer.latest_pos());
+                                            if dragging_source.is_some()
+                                                && pointer.is_some_and(|p| response.rect.contains(p))
+                                                && dragging_source.as_deref()
+                                                    != Some(launch_path.as_str())
+                                            {
+                                                ui.painter().rect_stroke(
+                                                    response.rect.expand(4.0),
+                                                    10.0,
+                                                    Stroke::new(1.6_f32, chrome::accent()),
+                                                    egui::StrokeKind::Outside,
+                                                );
+                                            }
+                                            if this_is_source {
+                                                if let Some(pos) =
+                                                    ui.input(|i| i.pointer.latest_pos())
+                                                {
+                                                    if drag_delta
+                                                        >= bar_logic::PIN_DRAG_THRESHOLD_DIP
+                                                    {
+                                                        if let Some(tex) = textures.get(&key) {
+                                                            let ghost = Vec2::splat(icon * 0.9);
+                                                            ui.painter().circle_filled(
+                                                                pos,
+                                                                icon * 0.48,
+                                                                chrome::elevated()
+                                                                    .gamma_multiply(0.7),
+                                                            );
+                                                            Image::new((tex.id(), ghost)).paint_at(
+                                                                ui,
+                                                                Rect::from_center_size(pos, ghost),
+                                                            );
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            response.clone().context_menu(|ui| {
+                                                let label = if pinned {
+                                                    loc::t(
+                                                        "Відкріпити з панелі",
+                                                        "Unpin from taskbar",
+                                                    )
+                                                } else {
+                                                    loc::t(
+                                                        "Закріпити на панелі",
+                                                        "Pin to taskbar",
+                                                    )
+                                                };
+                                                if ui.button(label).clicked() {
+                                                    cmd = FlyoutCmd::TogglePin {
+                                                        path: launch_path.clone(),
+                                                        title: item.name.clone(),
+                                                    };
+                                                    ui.close();
+                                                }
+                                                let hide_now = hidden_apps::contains(hidden, &launch_path)
+                                                    || hidden_apps::contains(hidden, &pin_path);
+                                                if hide_now {
+                                                    if ui
+                                                        .button(loc::t(
+                                                            "Показати значок",
+                                                            "Show icon",
+                                                        ))
+                                                        .clicked()
+                                                    {
+                                                        cmd = FlyoutCmd::UnhideApp(launch_path.clone());
+                                                        ui.close();
+                                                    }
+                                                } else if ui
+                                                    .button(loc::t("Приховати значок", "Hide icon"))
+                                                    .clicked()
+                                                {
+                                                    cmd = FlyoutCmd::HideApp(launch_path.clone());
+                                                    ui.close();
+                                                }
+                                                paint_move_to_folder_menu(
+                                                    ui,
+                                                    &mut cmd,
+                                                    launch_path.clone(),
+                                                    item.name.clone(),
+                                                    None,
+                                                    folders,
+                                                    groups,
+                                                );
+                                            });
+                                        if (i + 1) % cols == 0 {
+                                            ui.end_row();
+                                        }
+                                    }
+                                    if !visible.is_empty() && visible.len() % cols != 0 {
+                                        ui.end_row();
+                                    }
+                                });
+                        }
+                        resolve_launcher_drop(
+                            ui,
+                            drag_mem,
+                            &drop_hits,
+                            &filtered,
+                            folders,
+                            &mut cmd,
+                        );
+                        if !hidden.is_empty() {
+                            ui.add_space(8.0);
+                            let label = if show_hidden {
+                                loc::t("Сховати приховані значки", "Hide hidden icons")
+                            } else {
+                                loc::t("Показати приховані значки", "Show hidden icons")
+                            };
+                            if ui
+                                .add(
+                                    Button::new(label)
+                                        .fill(chrome::elevated())
+                                        .sense(Sense::click()),
+                                )
+                                .clicked()
+                            {
+                                cmd = FlyoutCmd::ToggleShowHidden;
+                            }
+                        }
+                    });
+                if filtered.is_empty() && folders.is_empty() {
+                    ui.colored_label(
+                        chrome::muted(),
+                        loc::t("Немає відповідних ярликів", "No matching shortcuts"),
+                    );
+                }
+                if ui.input(|i| !i.pointer.any_down() && !i.pointer.any_released()) {
+                    ui.memory_mut(|m| m.data.remove::<String>(drag_mem));
+                }
+                return;
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                for code in b'A'..=b'Z' {
+                    let letter = char::from(code);
+                    let has_group = filtered_groups
+                        .iter()
+                        .any(|(name, _)| group_starts_with(name, letter));
+                    let button = egui::Button::new(letter.to_string()).small();
+                    if ui.add_enabled(has_group, button).clicked() {
+                        *jump_letter = Some(letter);
+                    }
+                }
+            });
+            ui.add_space(6.0);
+            ui.separator();
+            ui.add_space(8.0);
 
+            let mut row_index = 0usize;
+            let mut consumed_jump = false;
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    for (index, item) in filtered.iter().enumerate() {
-                        let is_selected = index == *selected;
-                        let fill = if is_selected {
-                            COLOR_ROW_SELECTED
-                        } else {
-                            Color32::TRANSPARENT
-                        };
-                        let row = Frame::new()
-                            .fill(fill)
-                            .corner_radius(CornerRadius::same(8))
-                            .inner_margin(Margin::symmetric(8, 6))
+                    for (group_name, items) in &filtered_groups {
+                        if jump_letter.is_some_and(|letter| group_starts_with(group_name, letter)) {
+                            ui.scroll_to_cursor(Some(Align::TOP));
+                            consumed_jump = true;
+                        }
+                        egui::CollapsingHeader::new(*group_name)
+                            .default_open(true)
+                            .id_salt(format!("group-{group_name}"))
                             .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    let key = item.lnk_path.to_string_lossy().into_owned();
-                                    if let Some(tex) = textures.get(&key) {
-                                        ui.image((tex.id(), Vec2::splat(ICON_UI_SIZE)));
-                                    } else {
-                                        ui.allocate_exact_size(
-                                            Vec2::splat(ICON_UI_SIZE),
-                                            Sense::hover(),
-                                        );
+                                for item in items {
+                                    let lnk = launcher_path_for_item(item);
+                                    let pin_path = pin_path_for_item(item);
+                                    let hidden_item = hidden_apps::contains(hidden, &lnk)
+                                        || hidden_apps::contains(hidden, &pin_path);
+                                    if hidden_item && !show_hidden {
+                                        continue;
                                     }
-                                    ui.add_space(8.0);
-                                    ui.colored_label(COLOR_TEXT, &item.name);
-                                });
+                                    let is_selected = row_index == *selected;
+                                    let key = item.lnk_path.to_string_lossy().into_owned();
+                                    let pinned = pins.iter().any(|pin| {
+                                        pin.path.eq_ignore_ascii_case(&pin_path)
+                                            || pins::paths_match(&pin.path, &item._target_path)
+                                    });
+                                    let image = textures.get(&key).map(|tex| {
+                                        Image::new((tex.id(), Vec2::splat(chrome::ICON_SIZE)))
+                                            .fit_to_exact_size(Vec2::splat(chrome::ICON_SIZE))
+                                    });
+                                    let text = RichText::new(&item.name).color(chrome::text());
+                                    let mut button = if let Some(image) = image {
+                                        Button::image_and_text(image, text)
+                                    } else {
+                                        Button::new(text)
+                                    }
+                                    .sense(Sense::click())
+                                    .corner_radius(chrome::row_rounding());
+                                    if is_selected {
+                                        button = button.fill(chrome::selected()).selected(true);
+                                    }
+                                    let response = ui.add(button);
+                                    response.clone().on_hover_text(&item.name);
+                                    response.clone().context_menu(|ui| {
+                                        let label = if pinned {
+                                            loc::t("Відкріпити з панелі", "Unpin from taskbar")
+                                        } else {
+                                            loc::t("Закріпити на панелі", "Pin to taskbar")
+                                        };
+                                        if ui.button(label).clicked() {
+                                            cmd = FlyoutCmd::TogglePin {
+                                                path: pin_path.clone(),
+                                                title: item.name.clone(),
+                                            };
+                                            ui.close();
+                                        }
+                                        if hidden_item {
+                                            if ui
+                                                .button(loc::t("Показати значок", "Show icon"))
+                                                .clicked()
+                                            {
+                                                cmd = FlyoutCmd::UnhideApp(lnk.clone());
+                                                ui.close();
+                                            }
+                                        } else if ui
+                                            .button(loc::t("Приховати значок", "Hide icon"))
+                                            .clicked()
+                                        {
+                                            cmd = FlyoutCmd::HideApp(lnk.clone());
+                                            ui.close();
+                                        }
+                                        paint_move_to_folder_menu(
+                                            ui,
+                                            &mut cmd,
+                                            lnk.clone(),
+                                            item.name.clone(),
+                                            None,
+                                            folders,
+                                            groups,
+                                        );
+                                    });
+                                    if response.clicked() {
+                                        cmd = FlyoutCmd::Launch((*item).clone());
+                                    }
+                                    row_index += 1;
+                                }
                             });
-                        let response = row.response.interact(Sense::click());
-                        if response.hovered() && !is_selected {
-                            ui.painter().rect_filled(
-                                response.rect,
-                                CornerRadius::same(8),
-                                COLOR_ROW_HOVER,
-                            );
-                        }
-                        if response.clicked() {
-                            cmd = FlyoutCmd::Launch((*item).clone());
-                        }
                     }
                 });
+            if consumed_jump {
+                *jump_letter = None;
+            }
 
+            {
+                let label = if show_hidden {
+                    loc::t("Сховати приховані значки", "Hide hidden icons")
+                } else {
+                    loc::t("Показати приховані значки", "Show hidden icons")
+                };
+                if ui
+                    .add(
+                        Button::new(label)
+                            .fill(chrome::elevated())
+                            .sense(Sense::click()),
+                    )
+                    .clicked()
+                {
+                    cmd = FlyoutCmd::ToggleShowHidden;
+                }
+            }
             if filtered.is_empty() {
-                ui.colored_label(COLOR_MUTED, "No matching shortcuts");
+                ui.colored_label(
+                    chrome::muted(),
+                    loc::t("Немає відповідних ярликів", "No matching shortcuts"),
+                );
             }
         });
     cmd
 }
 
-fn apply_shell_style(ctx: &egui::Context) {
-    let mut style = (*ctx.style()).clone();
-    style.visuals = egui::Visuals::dark();
-    style.visuals.panel_fill = COLOR_BG;
-    style.visuals.window_fill = COLOR_BG;
-    style.visuals.window_corner_radius = CornerRadius::same(12);
-    style.visuals.widgets.inactive.corner_radius = CornerRadius::same(8);
-    style.visuals.widgets.hovered.bg_fill = COLOR_ROW_HOVER;
-    style.visuals.selection.bg_fill = COLOR_ROW_SELECTED;
-    style.visuals.override_text_color = Some(COLOR_TEXT);
-    style.spacing.item_spacing = Vec2::new(8.0, 6.0);
-    ctx.set_style(style);
+fn paint_bar(
+    ctx: &egui::Context,
+    slots: &[BarSlot],
+    textures: &HashMap<String, TextureHandle>,
+    clock: &taskbar::ClockFace,
+    status: &StatusChips,
+    volume: &VolumeState,
+    wifi_open: bool,
+    vol_open: bool,
+    bt_open: bool,
+    overflow_open: bool,
+    seat_overflow_open: bool,
+    calendar_open: bool,
+    lang_open: bool,
+    battery_open: bool,
+    edge: BarEdge,
+    settings: &Settings,
+    lang: &str,
+    task_nav: Option<usize>,
+    hwnd: Option<HWND>,
+    hidden_slots: &mut Vec<BarSlot>,
+) -> BarCmd {
+    let mut cmd = BarCmd::None;
+    egui::CentralPanel::default()
+        .frame(
+            Frame::new()
+                .fill(chrome::panel())
+                .inner_margin(if edge.is_vertical() {
+                    Margin {
+                        left: 0,
+                        right: 0,
+                        top: 4,
+                        bottom: 4,
+                    }
+                } else {
+                    Margin {
+                        left: 4,
+                        right: 4,
+                        top: 0,
+                        bottom: 0,
+                    }
+                }),
+        )
+        .show(ctx, |ui| {
+            ui.memory_mut(|m| m.data.remove::<Vec<Rect>>(Id::new("bar-shape")));
+            ui.spacing_mut().button_padding = Vec2::splat(4.0);
+            if edge.is_vertical() {
+                paint_bar_vertical(
+                    ui,
+                    slots,
+                    textures,
+                    clock,
+                    status,
+                    volume,
+                    wifi_open,
+                    vol_open,
+                    bt_open,
+                    overflow_open,
+                    seat_overflow_open,
+                    calendar_open,
+                    lang_open,
+                    battery_open,
+                    settings,
+                    lang,
+                    task_nav,
+                    &mut cmd,
+                    hidden_slots,
+                );
+            } else {
+                paint_bar_horizontal(
+                    ui,
+                    slots,
+                    textures,
+                    clock,
+                    status,
+                    volume,
+                    wifi_open,
+                    vol_open,
+                    bt_open,
+                    overflow_open,
+                    seat_overflow_open,
+                    calendar_open,
+                    lang_open,
+                    battery_open,
+                    settings,
+                    lang,
+                    task_nav,
+                    &mut cmd,
+                    hidden_slots,
+                );
+            }
+            if ui.input(|i| i.pointer.secondary_clicked()) && matches!(cmd, BarCmd::None) {
+                cmd = BarCmd::OpenSettings;
+            }
+            if let Some(hwnd) = hwnd {
+                let icons = ui
+                    .memory(|m| m.data.get_temp::<Vec<Rect>>(Id::new("bar-shape")))
+                    .unwrap_or_default();
+                apply_bar_region(hwnd, ui.ctx().pixels_per_point(), edge, &icons);
+            }
+        });
+    cmd
+}
+
+fn paint_start_button(ui: &mut egui::Ui, cmd: &mut BarCmd) {
+    let start = chrome::paint_start_mark(ui);
+    if start.secondary_clicked() {
+        *cmd = BarCmd::OpenWinX;
+    }
+    if start.on_hover_text(loc::t("Пуск", "Start")).clicked() {
+        *cmd = BarCmd::ToggleMenu;
+    }
+}
+
+fn paint_bar_horizontal(
+    ui: &mut egui::Ui,
+    slots: &[BarSlot],
+    textures: &HashMap<String, TextureHandle>,
+    clock: &taskbar::ClockFace,
+    status: &StatusChips,
+    volume: &VolumeState,
+    wifi_open: bool,
+    vol_open: bool,
+    bt_open: bool,
+    overflow_open: bool,
+    seat_overflow_open: bool,
+    calendar_open: bool,
+    lang_open: bool,
+    battery_open: bool,
+    settings: &Settings,
+    lang: &str,
+    task_nav: Option<usize>,
+    cmd: &mut BarCmd,
+    hidden_slots: &mut Vec<BarSlot>,
+) {
+    let full = ui.max_rect();
+    ui.allocate_rect(full, Sense::hover());
+    let studio = settings.theme == ThemeId::Studio;
+    let tile = chrome::TILE_SIZE_DIP;
+    let pitch = tile + 2.0;
+    let start_w = tile + 12.0;
+    let status_w = bar_logic::status_cluster_width(
+        settings.show_date,
+        settings.show_language,
+        settings.show_overflow,
+        settings.show_volume,
+        settings.show_bluetooth,
+        settings.show_wifi,
+        settings.show_battery && status.battery.present,
+    ) + if settings.show_desktop {
+        bar_logic::SHOW_DESKTOP_DIP
+    } else {
+        0.0
+    };
+    let bands = bar_logic::dock_bands(full.width(), start_w, status_w, 8.0);
+    let thick = chrome::BAR_HEIGHT_DIP.min(full.height());
+    let strip_top = if settings.edge == BarEdge::Bottom {
+        full.bottom() - thick
+    } else {
+        full.top()
+    };
+    let launcher_rect = Rect::from_min_size(
+        Pos2::new(full.left() + bands.start, strip_top),
+        Vec2::new(bands.start_len, thick),
+    );
+    let status_rect = Rect::from_min_size(
+        Pos2::new(full.left() + bands.status, strip_top),
+        Vec2::new(bands.status_len.max(1.0), thick),
+    );
+    let (cluster_rect, desktop_strip) = split_status_band(status_rect, settings.show_desktop, false);
+    let hotseat_rect = Rect::from_min_size(
+        Pos2::new(full.left() + bands.seat, full.top()),
+        Vec2::new(bands.seat_len.max(0.0), full.height()),
+    );
+    let visible = bar_logic::hotseat_visible_count(hotseat_rect.width(), slots.len(), pitch);
+    let show_ellipsis = visible < slots.len();
+    let (shown, hidden) = slots.split_at(visible.min(slots.len()));
+    hidden_slots.clear();
+    hidden_slots.extend_from_slice(hidden);
+    let extra_if_centered = if show_ellipsis {
+        0.0
+    } else {
+        bar_logic::strip_lead_space(
+            hotseat_rect.width(),
+            shown.len() + usize::from(show_ellipsis),
+            tile,
+            2.0,
+        )
+    };
+
+    ui.scope_builder(UiBuilder::new().max_rect(launcher_rect), |ui| {
+        ui.set_clip_rect(launcher_rect);
+        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+            paint_start_button(ui, cmd);
+        });
+    });
+    ui.scope_builder(UiBuilder::new().max_rect(hotseat_rect), |ui| {
+        ui.set_clip_rect(hotseat_rect);
+        paint_slot_strip(
+            ui,
+            shown,
+            slots,
+            textures,
+            settings,
+            studio,
+            false,
+            show_ellipsis,
+            extra_if_centered,
+            seat_overflow_open,
+            task_nav,
+            cmd,
+        );
+    });
+    ui.scope_builder(UiBuilder::new().max_rect(cluster_rect), |ui| {
+        ui.set_clip_rect(cluster_rect);
+        ui.horizontal_centered(|ui| {
+            paint_status_cluster(
+                ui,
+                clock,
+                status,
+                volume,
+                wifi_open,
+                vol_open,
+                bt_open,
+                overflow_open,
+                calendar_open,
+                lang_open,
+                battery_open,
+                settings,
+                lang,
+                cmd,
+                false,
+            );
+        });
+    });
+    if let Some(strip) = desktop_strip {
+        paint_show_desktop(ui, strip, cmd);
+    }
+}
+
+fn paint_slot_strip(
+    ui: &mut egui::Ui,
+    slots: &[BarSlot],
+    peers: &[BarSlot],
+    textures: &HashMap<String, TextureHandle>,
+    settings: &Settings,
+    studio: bool,
+    vertical: bool,
+    show_ellipsis: bool,
+    lead: f32,
+    overflow_open: bool,
+    task_nav: Option<usize>,
+    cmd: &mut BarCmd,
+) {
+    let mut pin_hits: Vec<(Rect, usize)> = Vec::new();
+    let hwnds: Vec<isize> = peers.iter().map(|slot| slot.hwnd).collect();
+    let paths: Vec<&str> = peers.iter().map(|slot| slot.exe.as_str()).collect();
+    ui.spacing_mut().item_spacing = Vec2::splat(2.0);
+    let outer_align = match settings.edge {
+        BarEdge::Bottom | BarEdge::Right => Align::Max,
+        BarEdge::Top | BarEdge::Left => Align::Min,
+    };
+    ui.memory_mut(|m| m.data.remove::<usize>(Id::new("task-wave-hover-now")));
+    let center = ui
+        .memory(|m| m.data.get_temp::<usize>(Id::new("task-wave-hover")))
+        .or(task_nav);
+    if vertical {
+        ui.with_layout(Layout::top_down(outer_align), |ui| {
+            if lead > 0.0 {
+                ui.add_space(lead);
+            }
+            for (index, slot) in slots.iter().enumerate() {
+                let icon_only = slot.pinned || !settings.show_labels;
+                let target = bar_logic::wave_target(index, center);
+                let scale = ui.ctx().animate_value_with_time(
+                    Id::new(("task-wave", slot.hwnd, slot.exe.as_str())),
+                    target,
+                    bar_logic::WAVE_ANIM_SECS,
+                );
+                if let Some(next) =
+                    paint_task_button(
+                        ui,
+                        slot,
+                        textures,
+                        icon_only,
+                        studio,
+                        index,
+                        &mut pin_hits,
+                        &hwnds,
+                        &paths,
+                        task_nav == Some(index),
+                        scale,
+                        vertical,
+                        settings.edge,
+                    )
+                {
+                    *cmd = next;
+                }
+            }
+            if show_ellipsis {
+                paint_seat_ellipsis(ui, overflow_open, cmd);
+            }
+        });
+    } else {
+        ui.with_layout(Layout::left_to_right(outer_align), |ui| {
+            if lead > 0.0 {
+                ui.add_space(lead);
+            }
+            for (index, slot) in slots.iter().enumerate() {
+                let icon_only = slot.pinned || !settings.show_labels;
+                let target = bar_logic::wave_target(index, center);
+                let scale = ui.ctx().animate_value_with_time(
+                    Id::new(("task-wave", slot.hwnd, slot.exe.as_str())),
+                    target,
+                    bar_logic::WAVE_ANIM_SECS,
+                );
+                if let Some(next) =
+                    paint_task_button(
+                        ui,
+                        slot,
+                        textures,
+                        icon_only,
+                        studio,
+                        index,
+                        &mut pin_hits,
+                        &hwnds,
+                        &paths,
+                        task_nav == Some(index),
+                        scale,
+                        vertical,
+                        settings.edge,
+                    )
+                {
+                    *cmd = next;
+                }
+            }
+            if show_ellipsis {
+                paint_seat_ellipsis(ui, overflow_open, cmd);
+            }
+        });
+    }
+    let hovered_now = ui.memory(|m| m.data.get_temp::<usize>(Id::new("task-wave-hover-now")));
+    let pointer_here = ui.rect_contains_pointer(ui.max_rect());
+    ui.memory_mut(|m| {
+        if let Some(index) = hovered_now {
+            m.data.insert_temp(Id::new("task-wave-hover"), index);
+        } else if !pointer_here {
+            m.data.remove::<usize>(Id::new("task-wave-hover"));
+        }
+    });
+    finish_pin_drag(ui, &pin_hits, cmd);
+}
+
+fn paint_seat_ellipsis(ui: &mut egui::Ui, overflow_open: bool, cmd: &mut BarCmd) {
+    let fill = if overflow_open {
+        chrome::selected()
+    } else {
+        chrome::elevated()
+    };
+    let btn = ui.add_sized(
+        Vec2::splat(chrome::TILE_SIZE_DIP.min(ui.available_width().max(22.0))),
+        Button::new(chrome::glyph_text(chrome::GLYPH_MORE))
+            .fill(fill)
+            .sense(Sense::click())
+            .corner_radius(chrome::row_rounding()),
+    );
+    if btn
+        .on_hover_text(loc::t("Інші вікна", "More windows"))
+        .clicked()
+    {
+        *cmd = BarCmd::ToggleSeatOverflow;
+    }
+}
+
+fn paint_bar_vertical(
+    ui: &mut egui::Ui,
+    slots: &[BarSlot],
+    textures: &HashMap<String, TextureHandle>,
+    clock: &taskbar::ClockFace,
+    status: &StatusChips,
+    volume: &VolumeState,
+    wifi_open: bool,
+    vol_open: bool,
+    bt_open: bool,
+    overflow_open: bool,
+    seat_overflow_open: bool,
+    calendar_open: bool,
+    lang_open: bool,
+    battery_open: bool,
+    settings: &Settings,
+    lang: &str,
+    task_nav: Option<usize>,
+    cmd: &mut BarCmd,
+    hidden_slots: &mut Vec<BarSlot>,
+) {
+    let full = ui.max_rect();
+    ui.allocate_rect(full, Sense::hover());
+    let studio = settings.theme == ThemeId::Studio;
+    let tile = chrome::TILE_SIZE_DIP;
+    let pitch = tile + 2.0;
+    let start_h = tile + 8.0;
+    let status_h = bar_logic::status_cluster_height(
+        settings.show_date,
+        settings.show_language,
+        settings.show_overflow,
+        settings.show_volume,
+        settings.show_bluetooth,
+        settings.show_wifi,
+        settings.show_battery && status.battery.present,
+    ) + if settings.show_desktop {
+        bar_logic::SHOW_DESKTOP_DIP
+    } else {
+        0.0
+    };
+    let bands = bar_logic::dock_bands(full.height(), start_h, status_h, 4.0);
+    let thick = chrome::BAR_HEIGHT_DIP.min(full.width());
+    let strip_left = if settings.edge == BarEdge::Right {
+        full.right() - thick
+    } else {
+        full.left()
+    };
+    let launcher_rect = Rect::from_min_size(
+        Pos2::new(strip_left, full.top() + bands.start),
+        Vec2::new(thick, bands.start_len),
+    );
+    let hotseat_rect = Rect::from_min_size(
+        Pos2::new(full.left(), full.top() + bands.seat),
+        Vec2::new(full.width(), bands.seat_len.max(0.0)),
+    );
+    let status_rect = Rect::from_min_size(
+        Pos2::new(strip_left, full.top() + bands.status),
+        Vec2::new(thick, bands.status_len.max(0.0)),
+    );
+    let (cluster_rect, desktop_strip) = split_status_band(status_rect, settings.show_desktop, true);
+    let visible = bar_logic::hotseat_visible_count(hotseat_rect.height(), slots.len(), pitch);
+    let show_ellipsis = visible < slots.len();
+    let (shown, hidden) = slots.split_at(visible.min(slots.len()));
+    hidden_slots.clear();
+    hidden_slots.extend_from_slice(hidden);
+    let extra_if_centered = if show_ellipsis {
+        0.0
+    } else {
+        bar_logic::strip_lead_space(
+            hotseat_rect.height(),
+            shown.len() + usize::from(show_ellipsis),
+            tile,
+            2.0,
+        )
+    };
+
+    ui.scope_builder(UiBuilder::new().max_rect(launcher_rect), |ui| {
+        ui.set_clip_rect(launcher_rect);
+        ui.with_layout(Layout::top_down(Align::Center), |ui| {
+            paint_start_button(ui, cmd);
+        });
+    });
+    ui.scope_builder(UiBuilder::new().max_rect(hotseat_rect), |ui| {
+        ui.set_clip_rect(hotseat_rect);
+        paint_slot_strip(
+            ui,
+            shown,
+            slots,
+            textures,
+            settings,
+            studio,
+            true,
+            show_ellipsis,
+            extra_if_centered,
+            seat_overflow_open,
+            task_nav,
+            cmd,
+        );
+    });
+    ui.scope_builder(UiBuilder::new().max_rect(cluster_rect), |ui| {
+        ui.set_clip_rect(cluster_rect);
+        ui.set_max_width(cluster_rect.width());
+        ui.spacing_mut().item_spacing = Vec2::new(2.0, 4.0);
+        ui.with_layout(Layout::top_down(Align::Center), |ui| {
+            paint_status_cluster(
+                ui,
+                clock,
+                status,
+                volume,
+                wifi_open,
+                vol_open,
+                bt_open,
+                overflow_open,
+                calendar_open,
+                lang_open,
+                battery_open,
+                settings,
+                lang,
+                cmd,
+                true,
+            );
+        });
+    });
+    if let Some(strip) = desktop_strip {
+        paint_show_desktop(ui, strip, cmd);
+    }
+}
+
+fn split_status_band(status: Rect, show_desktop: bool, vertical: bool) -> (Rect, Option<Rect>) {
+    let ((x, y, w, h), strip) = bar_logic::status_with_show_desktop(
+        status.min.x,
+        status.min.y,
+        status.width(),
+        status.height(),
+        show_desktop,
+        vertical,
+    );
+    let cluster = Rect::from_min_size(Pos2::new(x, y), Vec2::new(w, h));
+    let strip = strip.map(|(sx, sy, sw, sh)| Rect::from_min_size(Pos2::new(sx, sy), Vec2::new(sw, sh)));
+    (cluster, strip)
+}
+
+fn paint_show_desktop(ui: &mut egui::Ui, strip: Rect, cmd: &mut BarCmd) {
+    let response = ui.interact(strip, Id::new("show-desktop"), Sense::click());
+    let hovered = response.hovered();
+    if hovered {
+        ui.painter()
+            .rect_filled(strip, 0.0, chrome::selected());
+    }
+    let mark = if strip.width() <= strip.height() {
+        Rect::from_center_size(
+            strip.center(),
+            Vec2::new(2.0, (strip.height() * 0.42).max(8.0)),
+        )
+    } else {
+        Rect::from_center_size(
+            strip.center(),
+            Vec2::new((strip.width() * 0.42).max(8.0), 2.0),
+        )
+    };
+    let color = if hovered {
+        chrome::accent()
+    } else {
+        chrome::text().gamma_multiply(0.45)
+    };
+    ui.painter().rect_filled(mark, 1.0, color);
+    if response
+        .on_hover_cursor(egui::CursorIcon::Default)
+        .on_hover_text(loc::t("Показати робочий стіл", "Show desktop"))
+        .clicked()
+    {
+        *cmd = BarCmd::ToggleDesktop;
+    }
+}
+
+fn paint_status_cluster(
+    ui: &mut egui::Ui,
+    clock: &taskbar::ClockFace,
+    status: &StatusChips,
+    volume: &VolumeState,
+    wifi_open: bool,
+    vol_open: bool,
+    bt_open: bool,
+    overflow_open: bool,
+    calendar_open: bool,
+    lang_open: bool,
+    battery_open: bool,
+    settings: &Settings,
+    lang: &str,
+    cmd: &mut BarCmd,
+    vertical: bool,
+) {
+    let paint_clock = |ui: &mut egui::Ui| -> bool {
+        let fill = if calendar_open {
+            chrome::selected()
+        } else {
+            Color32::TRANSPARENT
+        };
+        let clock_ui = Frame::new()
+            .fill(fill)
+            .corner_radius(chrome::row_rounding())
+            .inner_margin(Margin::symmetric(4, 1))
+            .show(ui, |ui| {
+        if vertical {
+            let (hour, minute, date_short) =
+                bar_logic::vertical_clock_lines(&clock.time, clock.date.as_deref());
+            let clock_size = Vec2::new(
+                ui.available_width().min(chrome::TILE_SIZE_DIP).max(22.0),
+                bar_logic::vertical_clock_height(settings.show_date),
+            );
+            ui.allocate_ui_with_layout(
+                clock_size,
+                Layout::top_down(Align::Center),
+                |ui| {
+                    ui.set_width(clock_size.x);
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(hour).color(chrome::text()).size(13.0).strong(),
+                        )
+                        .truncate(),
+                    );
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(minute).color(chrome::text()).size(13.0).strong(),
+                        )
+                        .truncate(),
+                    );
+                    if settings.show_date {
+                        if let Some(date) = date_short {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(date).color(chrome::muted()).size(10.0),
+                                )
+                                .truncate(),
+                            );
+                        }
+                    }
+                },
+            );
+        } else {
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&clock.time)
+                            .color(chrome::text())
+                            .size(16.0)
+                            .strong(),
+                    )
+                    .truncate(),
+                );
+                if settings.show_date {
+                    if let Some(date) = clock.date.as_deref() {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(date).color(chrome::muted()).size(12.0),
+                            )
+                            .truncate(),
+                        );
+                    }
+                }
+            });
+        }
+            });
+        let hit = clock_ui.response.interact(Sense::click());
+        hit.clone()
+            .on_hover_cursor(egui::CursorIcon::Default)
+            .on_hover_text(loc::t("Календар", "Calendar"));
+        hit.clicked()
+    };
+    let paint_lang = |ui: &mut egui::Ui, cmd: &mut BarCmd| {
+        if !settings.show_language {
+            return;
+        }
+        let lang_fill = if lang_open {
+            chrome::selected()
+        } else {
+            chrome::elevated()
+        };
+        let lang_btn = ui.add_sized(
+            Vec2::splat(chrome::TILE_SIZE_DIP.min(ui.available_width()).max(22.0)),
+            Button::new(RichText::new(lang).color(chrome::text()).size(13.0).strong())
+                .fill(lang_fill)
+                .sense(Sense::click())
+                .corner_radius(chrome::row_rounding()),
+        );
+        if lang_btn
+            .on_hover_cursor(egui::CursorIcon::Default)
+            .on_hover_text(loc::t("Мова введення", "Input language"))
+            .clicked()
+        {
+            *cmd = BarCmd::ToggleLanguage;
+        }
+    };
+    let paint_overflow = |ui: &mut egui::Ui, cmd: &mut BarCmd| {
+        if !settings.show_overflow {
+            return;
+        }
+        let fill = if overflow_open {
+            chrome::selected()
+        } else {
+            chrome::elevated()
+        };
+        let ov = ui.add_sized(
+            Vec2::splat(chrome::TILE_SIZE_DIP.min(ui.available_width()).max(22.0)),
+            Button::new(chrome::glyph_text(chrome::GLYPH_CHEVRON_UP))
+                .fill(fill)
+                .sense(Sense::click())
+                .corner_radius(chrome::row_rounding()),
+        );
+        if ov
+            .on_hover_text(loc::t("Відобразити приховані піктограми", "Show hidden icons"))
+            .clicked()
+        {
+            *cmd = BarCmd::ToggleOverflow;
+        }
+    };
+    let vol_glyph = if volume.muted {
+        chrome::GLYPH_VOLUME_MUTE
+    } else {
+        chrome::GLYPH_VOLUME
+    };
+    let vol_tip = if volume.muted {
+        loc::t("Без звуку", "Volume muted").to_string()
+    } else {
+        format!("{} {}%", loc::t("Гучність", "Volume"), volume.percent)
+    };
+    let bt_tip = if !status.bluetooth_present {
+        loc::t("Bluetooth — немає радіо", "Bluetooth — no radio")
+    } else if status.bluetooth_connectable {
+        loc::t("Bluetooth увімкнено", "Bluetooth on")
+    } else {
+        loc::t("Bluetooth вимкнено", "Bluetooth off")
+    };
+    let wifi_tip = if let Some(ssid) = status.wifi_ssid.as_deref() {
+        format!("Wi-Fi · {ssid}")
+    } else if status.wifi_radio_on {
+        loc::t("Wi-Fi · немає з'єднання", "Wi-Fi · disconnected").into()
+    } else {
+        loc::t("Wi-Fi вимкнено", "Wi-Fi off").into()
+    };
+
+    if vertical {
+        paint_overflow(ui, cmd);
+        if settings.show_wifi {
+            glyph_chip(
+                ui,
+                chrome::GLYPH_WIFI,
+                wifi_open,
+                &wifi_tip,
+                status.wifi_connected,
+                cmd,
+                BarCmd::ToggleWifi,
+                None,
+            );
+        }
+        if settings.show_bluetooth {
+            glyph_chip(
+                ui,
+                chrome::GLYPH_BLUETOOTH,
+                bt_open,
+                bt_tip,
+                status.bluetooth_connectable,
+                cmd,
+                BarCmd::ToggleBluetooth,
+                None,
+            );
+        }
+        if settings.show_volume {
+            glyph_chip(
+                ui,
+                vol_glyph,
+                vol_open,
+                &vol_tip,
+                false,
+                cmd,
+                BarCmd::ToggleVolume,
+                Some(volume.percent),
+            );
+        }
+        paint_battery_chip(ui, &status.battery, battery_open, settings.show_battery, cmd);
+        paint_lang(ui, cmd);
+        if paint_clock(ui) {
+            *cmd = BarCmd::ToggleCalendar;
+        }
+    } else {
+        paint_overflow(ui, cmd);
+        if settings.show_wifi {
+            glyph_chip(
+                ui,
+                chrome::GLYPH_WIFI,
+                wifi_open,
+                &wifi_tip,
+                status.wifi_connected,
+                cmd,
+                BarCmd::ToggleWifi,
+                None,
+            );
+        }
+        if settings.show_bluetooth {
+            glyph_chip(
+                ui,
+                chrome::GLYPH_BLUETOOTH,
+                bt_open,
+                bt_tip,
+                status.bluetooth_connectable,
+                cmd,
+                BarCmd::ToggleBluetooth,
+                None,
+            );
+        }
+        if settings.show_volume {
+            glyph_chip(
+                ui,
+                vol_glyph,
+                vol_open,
+                &vol_tip,
+                false,
+                cmd,
+                BarCmd::ToggleVolume,
+                Some(volume.percent),
+            );
+        }
+        paint_battery_chip(ui, &status.battery, battery_open, settings.show_battery, cmd);
+        paint_lang(ui, cmd);
+        if paint_clock(ui) {
+            *cmd = BarCmd::ToggleCalendar;
+        }
+    }
+}
+
+fn paint_battery_chip(
+    ui: &mut egui::Ui,
+    battery: &status::BatteryState,
+    open: bool,
+    show: bool,
+    cmd: &mut BarCmd,
+) {
+    if !show || !battery.present {
+        return;
+    }
+    let fill = if open {
+        chrome::selected()
+    } else if chrome::current_theme() == ThemeId::Studio {
+        Color32::TRANSPARENT
+    } else {
+        chrome::elevated()
+    };
+    let tile = Vec2::splat(chrome::TILE_SIZE_DIP.min(ui.available_width()).max(22.0));
+    let percent = battery.percent.unwrap_or(0);
+    let tip = match battery.percent {
+        Some(value) if battery.charging => format!(
+            "{} {value}% · {}",
+            loc::t("Батарея", "Battery"),
+            loc::t("заряджається", "charging")
+        ),
+        Some(value) => format!("{} {value}%", loc::t("Батарея", "Battery")),
+        None => loc::t("Батарея", "Battery").to_string(),
+    };
+    let button = ui.add_sized(
+        tile,
+        Button::new("")
+            .fill(fill)
+            .sense(Sense::click())
+            .corner_radius(chrome::row_rounding()),
+    );
+    paint_battery_icon(ui.painter(), button.rect, percent, battery.charging);
+    if button
+        .on_hover_cursor(egui::CursorIcon::Default)
+        .on_hover_text(tip)
+        .clicked()
+    {
+        *cmd = BarCmd::ToggleBattery;
+    }
+}
+
+fn paint_battery_icon(painter: &egui::Painter, tile: Rect, percent: u8, charging: bool) {
+    let body = Rect::from_center_size(tile.center() - Vec2::new(1.2, 0.0), Vec2::new(16.0, 9.0));
+    let nub = Rect::from_center_size(
+        Pos2::new(body.right() + 1.4, body.center().y),
+        Vec2::new(2.2, 4.0),
+    );
+    let stroke = chrome::text();
+    painter.rect_stroke(
+        body,
+        1.5,
+        egui::Stroke::new(1.2_f32, stroke),
+        egui::StrokeKind::Inside,
+    );
+    painter.rect_filled(nub, 0.6, stroke);
+    let inner = body.shrink(1.8);
+    let ratio = (f32::from(percent) / 100.0).clamp(0.0, 1.0);
+    if ratio <= 0.0 {
+        return;
+    }
+    let fill = Rect::from_min_size(
+        inner.min,
+        Vec2::new((inner.width() * ratio).max(1.0), inner.height()),
+    );
+    let color = if percent <= BATTERY_LOW_PERCENT && !charging {
+        Color32::from_rgb(232, 96, 80)
+    } else if charging {
+        chrome::accent()
+    } else {
+        stroke
+    };
+    painter.rect_filled(fill, 1.0, color);
+}
+
+fn glyph_chip(
+    ui: &mut egui::Ui,
+    glyph: &str,
+    selected: bool,
+    tip: &str,
+    dot: bool,
+    cmd: &mut BarCmd,
+    next: BarCmd,
+    wheel_volume: Option<u8>,
+) {
+    let studio = chrome::current_theme() == ThemeId::Studio;
+    let fill = if selected {
+        chrome::selected()
+    } else if studio {
+        Color32::TRANSPARENT
+    } else {
+        chrome::elevated()
+    };
+    let tile = Vec2::splat(chrome::TILE_SIZE_DIP.min(ui.available_width()).max(22.0));
+    let button = ui.add_sized(
+        tile,
+        Button::new(chrome::glyph_text(glyph))
+            .fill(fill)
+            .sense(Sense::click())
+            .corner_radius(chrome::row_rounding()),
+    );
+    if dot {
+        let pos = button.rect.right_top() + Vec2::new(-7.0, 7.0);
+        ui.painter()
+            .circle_filled(pos, 3.2, chrome::text());
+    }
+    let button = button.on_hover_text(tip);
+    if let Some(percent) = wheel_volume {
+        if button.hovered() {
+            let next_percent =
+                bar_logic::volume_after_wheel(percent, ui.input(|i| i.raw_scroll_delta.y));
+            if next_percent != percent {
+                *cmd = BarCmd::WheelVolume {
+                    percent: next_percent,
+                };
+                return;
+            }
+        }
+    }
+    if button.clicked() {
+        *cmd = next;
+    }
+}
+
+fn task_primary_cmd(
+    clicked: bool,
+    ctrl: bool,
+    shift: bool,
+    target: &str,
+    hwnds: &[isize],
+    paths: &[&str],
+    current_hwnd: isize,
+) -> Option<BarCmd> {
+    if !clicked {
+        return None;
+    }
+    match bar_logic::task_primary_modifier(ctrl, shift, !target.is_empty()) {
+        bar_logic::TaskPrimaryModifier::NewInstance => Some(BarCmd::LaunchExe(target.to_string())),
+        bar_logic::TaskPrimaryModifier::RunAsAdmin => Some(BarCmd::RunAs(target.to_string())),
+        bar_logic::TaskPrimaryModifier::CycleWindows => {
+            bar_logic::next_same_app_window(hwnds, paths, current_hwnd).map(BarCmd::Activate)
+        }
+        bar_logic::TaskPrimaryModifier::Focus => None,
+    }
+}
+
+fn task_middle_cmd(middle: bool, slot: &BarSlot) -> Option<BarCmd> {
+    if !middle {
+        return None;
+    }
+    match bar_logic::task_middle_click(slot.running && slot.hwnd != 0, !slot.exe.is_empty()) {
+        Some(bar_logic::TaskMiddleClick::Close) => Some(BarCmd::CloseWindow(slot.hwnd)),
+        Some(bar_logic::TaskMiddleClick::Launch) => Some(BarCmd::LaunchExe(slot.exe.clone())),
+        None => None,
+    }
+}
+
+fn paint_task_button(
+    ui: &mut egui::Ui,
+    slot: &BarSlot,
+    textures: &HashMap<String, TextureHandle>,
+    icon_only: bool,
+    studio_running_dot: bool,
+    index: usize,
+    pin_hits: &mut Vec<(Rect, usize)>,
+    hwnds: &[isize],
+    paths: &[&str],
+    keyboard_focus: bool,
+    scale: f32,
+    vertical: bool,
+    edge: BarEdge,
+) -> Option<BarCmd> {
+    let drag_id = Id::new("bar-pin-drag");
+    let response = paint_task_tile(
+        ui,
+        slot,
+        textures,
+        icon_only,
+        studio_running_dot,
+        slot.pinned,
+        scale,
+        vertical,
+    );
+    if response.hovered() {
+        ui.memory_mut(|m| m.data.insert_temp(Id::new("task-wave-hover-now"), index));
+    }
+    if keyboard_focus {
+        ui.painter().rect_stroke(
+            response.rect,
+            chrome::row_rounding(),
+            Stroke::new(2.0_f32, chrome::accent()),
+            egui::StrokeKind::Outside,
+        );
+    }
+    let caption = if scale >= bar_logic::WAVE_FOCUS_SCALE - 0.2 {
+        Some(wave_caption(ui, response.rect, &slot.title, edge))
+    } else {
+        None
+    };
+    ui.memory_mut(|m| {
+        let rects = m
+            .data
+            .get_temp_mut_or_insert_with(Id::new("bar-shape"), Vec::new);
+        rects.push(response.rect);
+        if let Some(caption) = caption {
+            rects.push(caption);
+        }
+    });
+    if slot.pinned {
+        pin_hits.push((response.rect, index));
+    }
+    if response.secondary_clicked() {
+        return Some(BarCmd::OpenTaskMenu {
+            hwnd: slot.hwnd,
+            path: slot.exe.clone(),
+            title: slot.title.clone(),
+            pinned: slot.pinned,
+        });
+    }
+    if let Some(cmd) = task_middle_cmd(response.middle_clicked(), slot) {
+        return Some(cmd);
+    }
+    if response.hovered() {
+        let notches = bar_logic::wheel_notches(ui.input(|i| i.raw_scroll_delta.y));
+        if let Some(hwnd) = bar_logic::step_same_app_window(hwnds, paths, slot.hwnd, notches) {
+            return Some(BarCmd::Activate(hwnd));
+        }
+    }
+    let (ctrl, shift) = ui.input(|i| (i.modifiers.ctrl, i.modifiers.shift));
+    if let Some(cmd) = task_primary_cmd(
+        response.clicked(),
+        ctrl,
+        shift,
+        &slot.exe,
+        hwnds,
+        paths,
+        slot.hwnd,
+    ) {
+        ui.memory_mut(|m| m.data.remove::<usize>(drag_id));
+        return Some(cmd);
+    }
+    let drag_delta = ui.input(|i| {
+        match (i.pointer.press_origin(), i.pointer.latest_pos()) {
+            (Some(origin), Some(pos))
+                if response.dragged() || response.drag_started() || response.drag_stopped() =>
+            {
+                origin.distance(pos)
+            }
+            _ => 0.0,
+        }
+    });
+    let this_is_source = response.dragged() || response.drag_started() || response.drag_stopped();
+    if slot.pinned {
+        let dragging_from = ui.memory_mut(|m| m.data.get_persisted::<usize>(drag_id));
+        match bar_logic::pin_tile_action(
+            dragging_from,
+            index,
+            this_is_source,
+            drag_delta,
+            response.clicked(),
+            false,
+            ui.input(|i| i.pointer.primary_released()),
+        ) {
+            bar_logic::PinTileAction::BeginDrag => {
+                ui.memory_mut(|m| m.data.insert_persisted(drag_id, index));
+                if let Some(pos) = ui.input(|i| i.pointer.latest_pos()) {
+                    let key = icons::texture_key(&slot.exe, slot.hwnd);
+                    if let Some(tex) = textures.get(&key) {
+                        let ghost = Rect::from_center_size(pos, Vec2::splat(chrome::TILE_SIZE_DIP));
+                        ui.painter().rect_filled(
+                            ghost,
+                            chrome::row_rounding(),
+                            chrome::elevated().gamma_multiply(0.85),
+                        );
+                        egui::Image::new((tex.id(), Vec2::splat(chrome::BAR_ICON_SIZE))).paint_at(
+                            ui,
+                            Rect::from_center_size(pos, Vec2::splat(chrome::BAR_ICON_SIZE)),
+                        );
+                    }
+                }
+            }
+            bar_logic::PinTileAction::Launch => {
+                ui.memory_mut(|m| m.data.remove::<usize>(drag_id));
+                if slot.running && slot.hwnd != 0 {
+                    return Some(BarCmd::Activate(slot.hwnd));
+                }
+                if !slot.exe.is_empty() {
+                    return Some(BarCmd::LaunchExe(slot.exe.clone()));
+                }
+            }
+            bar_logic::PinTileAction::DropReorder { .. } | bar_logic::PinTileAction::None => {}
+        }
+        let pointer = ui.input(|i| i.pointer.latest_pos());
+        if dragging_from.is_some() && pointer.is_some_and(|p| response.rect.contains(p)) {
+            let shift = ui.ctx().animate_bool_with_time(
+                ui.id().with(("pin-shift", index)),
+                true,
+                0.12,
+            );
+            let r = response.rect.translate(Vec2::new(6.0 * shift, 0.0));
+            ui.painter().rect_stroke(
+                r,
+                chrome::row_rounding(),
+                Stroke::new(1.5_f32, chrome::accent()),
+                egui::StrokeKind::Outside,
+            );
+        }
+    } else if response.clicked() {
+        if slot.running && slot.hwnd != 0 {
+            return Some(BarCmd::Activate(slot.hwnd));
+        }
+        if !slot.exe.is_empty() {
+            return Some(BarCmd::LaunchExe(slot.exe.clone()));
+        }
+    }
+    None
+}
+
+fn finish_pin_drag(ui: &mut egui::Ui, hits: &[(Rect, usize)], cmd: &mut BarCmd) {
+    let drag_id = Id::new("bar-pin-drag");
+    let released = ui.input(|i| i.pointer.primary_released());
+    let idle = ui.input(|i| !i.pointer.any_down() && !i.pointer.any_released());
+    if idle {
+        ui.memory_mut(|m| m.data.remove::<usize>(drag_id));
+        return;
+    }
+    if !released {
+        return;
+    }
+    let Some(from) = ui.memory_mut(|m| m.data.get_persisted::<usize>(drag_id)) else {
+        return;
+    };
+    if let Some(pos) = ui.input(|i| i.pointer.latest_pos().or(i.pointer.interact_pos())) {
+        let rects: Vec<(f32, f32, f32, f32)> = hits
+            .iter()
+            .map(|(rect, _)| (rect.min.x, rect.min.y, rect.width(), rect.height()))
+            .collect();
+        let hit = bar_logic::hit_index(pos.x, pos.y, &rects).map(|index| hits[index].1);
+        if let Some(to) = bar_logic::pin_drop_to(from, hit) {
+            *cmd = BarCmd::ReorderPins { from, to };
+        }
+    }
+    ui.memory_mut(|m| m.data.remove::<usize>(drag_id));
+}
+
+fn wave_caption(ui: &mut egui::Ui, anchor: Rect, title: &str, edge: BarEdge) -> Rect {
+    let label = short_caption(title);
+    let galley = ui.fonts(|fonts| {
+        fonts.layout_no_wrap(label, FontId::proportional(13.0), chrome::text())
+    });
+    let size = galley.size() + Vec2::splat(8.0);
+    let pos = match edge {
+        BarEdge::Top => Pos2::new(anchor.center().x - size.x * 0.5, anchor.bottom() + 6.0),
+        BarEdge::Bottom => Pos2::new(
+            anchor.center().x - size.x * 0.5,
+            anchor.top() - 6.0 - size.y,
+        ),
+        BarEdge::Left => Pos2::new(anchor.right() + 6.0, anchor.center().y - size.y * 0.5),
+        BarEdge::Right => Pos2::new(
+            anchor.left() - 6.0 - size.x,
+            anchor.center().y - size.y * 0.5,
+        ),
+    };
+    let background = Rect::from_min_size(pos, size);
+    ui.painter()
+        .rect_filled(background, chrome::row_rounding(), chrome::elevated());
+    ui.painter()
+        .galley(pos + Vec2::splat(4.0), galley, chrome::text());
+    background
+}
+
+fn short_caption(title: &str) -> String {
+    let trimmed = title.trim();
+    let mut chars = trimmed.chars();
+    let head: String = chars.by_ref().take(28).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else if head.is_empty() {
+        "Програма".to_string()
+    } else {
+        head
+    }
+}
+
+fn paint_task_tile(
+    ui: &mut egui::Ui,
+    slot: &BarSlot,
+    textures: &HashMap<String, TextureHandle>,
+    icon_only: bool,
+    studio_running_dot: bool,
+    allow_drag: bool,
+    scale: f32,
+    vertical: bool,
+) -> egui::Response {
+    let key = icons::texture_key(&slot.exe, slot.hwnd);
+    let hover_id = ui.id().with(("hov", slot.hwnd, slot.exe.as_str()));
+    let last_hovered = ui.memory(|m| m.data.get_temp::<bool>(hover_id)).unwrap_or(false);
+    let chromeos = chrome::current_theme() == ThemeId::Chromeos;
+    let fill = if studio_running_dot || chromeos {
+        if last_hovered {
+            chrome::hover()
+        } else {
+            Color32::TRANSPARENT
+        }
+    } else if slot.running {
+        chrome::selected()
+    } else {
+        chrome::elevated()
+    };
+    let (tile_w, tile_h, icon_sz) = bar_logic::wave_button_size(
+        scale,
+        chrome::TILE_SIZE_DIP,
+        chrome::TILE_SIZE_DIP,
+        chrome::BAR_ICON_SIZE,
+        vertical,
+    );
+    let tile = Vec2::new(tile_w, tile_h);
+    let image = textures.get(&key).map(|tex| {
+        Image::new((tex.id(), Vec2::splat(icon_sz))).fit_to_exact_size(Vec2::splat(icon_sz))
+    });
+    let button = if icon_only {
+        let inner = if let Some(image) = image {
+            Button::image(image)
+        } else {
+            let letter = slot
+                .title
+                .chars()
+                .next()
+                .map(|c| c.to_uppercase().to_string())
+                .unwrap_or_else(|| "•".into());
+            Button::new(RichText::new(letter).color(chrome::text()))
+        };
+        ui.add_sized(
+            tile,
+            inner
+                .fill(fill)
+                .sense(if allow_drag {
+                    Sense::click_and_drag()
+                } else {
+                    Sense::click()
+                })
+                .corner_radius(chrome::row_rounding()),
+        )
+    } else {
+        let text = RichText::new(&slot.title).color(if slot.running {
+            chrome::text()
+        } else {
+            chrome::muted()
+        });
+        let inner = if let Some(image) = image {
+            Button::image_and_text(image, text)
+        } else {
+            Button::new(text)
+        };
+        ui.add_sized(
+            tile,
+            inner
+                .fill(fill)
+                .sense(Sense::click())
+                .corner_radius(chrome::row_rounding()),
+        )
+    };
+    ui.memory_mut(|m| m.data.insert_temp(hover_id, button.hovered()));
+    if studio_running_dot && slot.running {
+        let pos = button.rect.center_bottom() + Vec2::new(0.0, -5.0);
+        ui.painter().circle_filled(pos, 2.5, chrome::text());
+    } else if chromeos && slot.running {
+        let (x, y, w, h) = bar_logic::chromeos_running_bar(
+            button.rect.left(),
+            button.rect.top(),
+            button.rect.width(),
+            button.rect.height(),
+        );
+        ui.painter().rect_filled(
+            Rect::from_min_size(Pos2::new(x, y), Vec2::new(w, h)),
+            1.0,
+            chrome::accent(),
+        );
+    }
+    button.on_hover_text(&slot.title)
+}
+
+fn paint_overflow(
+    ui: &mut egui::Ui,
+    panel: OverflowPanel,
+    overflow: &[TaskEntry],
+    bar_hidden: &[BarSlot],
+    bar_peers: &[(isize, String)],
+    tray_icons: &[TrayIcon],
+    textures: &HashMap<String, TextureHandle>,
+) -> BarCmd {
+    match panel {
+        OverflowPanel::Windows => paint_windows_overflow(ui, bar_hidden, bar_peers, textures),
+        OverflowPanel::Tray => paint_tray_overflow(ui, overflow, tray_icons, textures),
+    }
+}
+
+fn paint_windows_overflow(
+    ui: &mut egui::Ui,
+    bar_hidden: &[BarSlot],
+    bar_peers: &[(isize, String)],
+    textures: &HashMap<String, TextureHandle>,
+) -> BarCmd {
+    let mut cmd = BarCmd::None;
+    ui.spacing_mut().item_spacing = Vec2::splat(8.0);
+    ui.colored_label(chrome::text(), loc::t("Інші вікна", "More windows"));
+    ui.separator();
+    if bar_hidden.is_empty() {
+        ui.colored_label(chrome::muted(), loc::t("Немає прихованих вікон", "No overflow windows"));
+        return cmd;
+    }
+    let hwnds: Vec<isize> = bar_peers.iter().map(|(hwnd, _)| *hwnd).collect();
+    let paths: Vec<&str> = bar_peers.iter().map(|(_, path)| path.as_str()).collect();
+    let paint_rows = |ui: &mut egui::Ui, cmd: &mut BarCmd| {
+        for slot in bar_hidden {
+            let key = icons::texture_key(&slot.exe, slot.hwnd);
+            let image = textures.get(&key).map(|tex| {
+                Image::new((tex.id(), Vec2::splat(chrome::BAR_ICON_SIZE)))
+                    .fit_to_exact_size(Vec2::splat(chrome::BAR_ICON_SIZE))
+            });
+            let text = RichText::new(&slot.title).color(chrome::text());
+            let inner = if let Some(image) = image {
+                Button::image_and_text(image, text)
+            } else {
+                Button::new(text)
+            };
+            let row = ui.add(
+                inner
+                    .fill(chrome::elevated())
+                    .sense(Sense::click())
+                    .min_size(Vec2::new(ui.available_width(), chrome::TILE_SIZE_DIP)),
+            );
+            let (ctrl, shift) = ui.input(|i| (i.modifiers.ctrl, i.modifiers.shift));
+            if let Some(next) = task_middle_cmd(row.middle_clicked(), slot) {
+                *cmd = next;
+            } else if let Some(next) =
+                task_primary_cmd(row.clicked(), ctrl, shift, &slot.exe, &hwnds, &paths, slot.hwnd)
+            {
+                *cmd = next;
+            } else if row.clicked() {
+                if slot.hwnd != 0 {
+                    *cmd = BarCmd::Activate(slot.hwnd);
+                } else if !slot.exe.is_empty() {
+                    *cmd = BarCmd::LaunchExe(slot.exe.clone());
+                }
+            }
+        }
+    };
+    let viewport = ui.available_height().max(chrome::TILE_SIZE_DIP);
+    egui::ScrollArea::vertical()
+        .max_height(viewport)
+        .auto_shrink([true, false])
+        .show(ui, |ui| paint_rows(ui, &mut cmd));
+    cmd
+}
+
+fn paint_tray_overflow(
+    ui: &mut egui::Ui,
+    overflow: &[TaskEntry],
+    tray_icons: &[TrayIcon],
+    textures: &HashMap<String, TextureHandle>,
+) -> BarCmd {
+    let mut cmd = BarCmd::None;
+    ui.spacing_mut().item_spacing = Vec2::splat(8.0);
+    ui.colored_label(
+        chrome::text(),
+        loc::t("Відобразити приховані піктограми", "Show hidden icons"),
+    );
+    ui.separator();
+    let n = if tray_icons.is_empty() {
+        overflow.len()
+    } else {
+        tray_icons.len()
+    };
+    let grid_h = bar_logic::tray_overflow_size(n, chrome::TILE_SIZE_DIP, 8.0, 8, 0.0).1;
+    let paint_grid = |ui: &mut egui::Ui, cmd: &mut BarCmd| {
+        let mut painted = 0usize;
+        ui.horizontal_wrapped(|ui| {
+                for icon in tray_icons {
+                    let key = icon.texture_key();
+                    let image = textures.get(&key).map(|tex| {
+                        Image::new((tex.id(), Vec2::splat(chrome::BAR_ICON_SIZE)))
+                            .fit_to_exact_size(Vec2::splat(chrome::BAR_ICON_SIZE))
+                    });
+                    let inner = if let Some(image) = image {
+                        Button::image(image)
+                    } else {
+                        let letter = icon
+                            .title
+                            .chars()
+                            .next()
+                            .map(|c| c.to_uppercase().to_string())
+                            .unwrap_or_else(|| "•".into());
+                        Button::new(RichText::new(letter).color(chrome::text()))
+                    };
+                    let button = ui.add_sized(
+                        Vec2::splat(chrome::TILE_SIZE_DIP),
+                        inner
+                            .fill(chrome::elevated())
+                            .sense(Sense::click())
+                            .corner_radius(chrome::row_rounding()),
+                    );
+                    if button.on_hover_text(&icon.title).clicked() {
+                        *cmd = BarCmd::ClickTray(icon.clone());
+                    }
+                    painted += 1;
+                }
+                if tray_icons.is_empty() {
+                    for task in overflow {
+                        let key = icons::texture_key(&task.exe_path, task.hwnd);
+                        let image = textures.get(&key).map(|tex| {
+                            Image::new((tex.id(), Vec2::splat(chrome::BAR_ICON_SIZE)))
+                                .fit_to_exact_size(Vec2::splat(chrome::BAR_ICON_SIZE))
+                        });
+                        let inner = if let Some(image) = image {
+                            Button::image(image)
+                        } else {
+                            let letter = task
+                                .title
+                                .chars()
+                                .next()
+                                .map(|c| c.to_uppercase().to_string())
+                                .unwrap_or_else(|| "•".into());
+                            Button::new(RichText::new(letter).color(chrome::text()))
+                        };
+                        let button = ui.add_sized(
+                            Vec2::splat(chrome::TILE_SIZE_DIP),
+                            inner
+                                .fill(chrome::elevated())
+                                .sense(Sense::click())
+                                .corner_radius(chrome::row_rounding()),
+                        );
+                        if button.on_hover_text(&task.title).clicked() {
+                            *cmd = BarCmd::Activate(task.hwnd);
+                        }
+                        painted += 1;
+                    }
+                }
+            });
+            if painted == 0 {
+                ui.colored_label(
+                    chrome::muted(),
+                    loc::t("Немає прихованих піктограм", "No hidden icons"),
+                );
+            }
+    };
+    if grid_h > chrome::OVERFLOW_HEIGHT_DIP {
+        egui::ScrollArea::vertical()
+            .max_height(chrome::OVERFLOW_HEIGHT_DIP)
+            .auto_shrink([true, true])
+            .show(ui, |ui| paint_grid(ui, &mut cmd));
+    } else {
+        paint_grid(ui, &mut cmd);
+    }
+    cmd
+}
+
+fn paint_wifi_panel(
+    ui: &mut egui::Ui,
+    networks: &[WifiNetwork],
+    error: Option<&str>,
+    radio_on: bool,
+    hardware_on: bool,
+    connected_ssid: Option<&str>,
+) -> BarCmd {
+    let mut cmd = BarCmd::None;
+    ui.spacing_mut().item_spacing = Vec2::splat(WIFI_ROW_GAP_DIP);
+    ui.horizontal(|ui| {
+        ui.colored_label(chrome::text(), "Wi-Fi");
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if ui
+                .add(
+                    Button::new(loc::t("Оновити", "Refresh"))
+                        .fill(chrome::elevated())
+                        .sense(Sense::click()),
+                )
+                .clicked()
+            {
+                cmd = BarCmd::RefreshWifi;
+            }
+        });
+    });
+    let radio_label = if !hardware_on {
+        loc::t("Апаратне радіо вимкнено", "Hardware radio off (airplane?)")
+    } else if radio_on {
+        loc::t("Радіо увімкнено", "Radio on")
+    } else {
+        loc::t("Радіо вимкнено", "Radio off")
+    };
+    ui.colored_label(chrome::muted(), radio_label);
+    if let Some(ssid) = connected_ssid {
+        ui.colored_label(
+            chrome::text(),
+            format!("{}: {ssid}", loc::t("Підключено", "Connected")),
+        );
+    }
+    ui.horizontal(|ui| {
+        let toggle = if radio_on {
+            loc::t("Вимкнути", "Turn off")
+        } else {
+            loc::t("Увімкнути", "Turn on")
+        };
+        if ui
+            .add(
+                Button::new(toggle)
+                    .fill(chrome::elevated())
+                    .sense(Sense::click()),
+            )
+            .clicked()
+        {
+            cmd = BarCmd::SetWifiRadio { on: !radio_on };
+        }
+        if ui
+            .add(
+                Button::new(loc::t("Параметри мережі", "Network settings"))
+                    .fill(chrome::elevated())
+                    .sense(Sense::click()),
+            )
+            .on_hover_text(loc::t(
+                "Потрібно для мереж без збереженого профілю",
+                "Needed to join a network that has no saved profile",
+            ))
+            .clicked()
+        {
+            cmd = BarCmd::OpenWifiSettings;
+        }
+    });
+    ui.label(
+        RichText::new(loc::t(
+            "Збережені профілі підключаються тут. Нові мережі — через параметри Windows.",
+            "Saved profiles connect here. New networks need Windows settings (no password UI).",
+        ))
+        .color(chrome::muted())
+        .small(),
+    );
+    ui.separator();
+    let list_max = WIFI_MAX_VISIBLE as f32 * WIFI_ROW_DIP
+        + (WIFI_MAX_VISIBLE.saturating_sub(1) as f32) * WIFI_ROW_GAP_DIP;
+    let paint_nets = |ui: &mut egui::Ui, cmd: &mut BarCmd| {
+            if networks.is_empty() {
+                ui.colored_label(
+                    chrome::muted(),
+                    error.unwrap_or(loc::t("Немає мереж", "No networks")),
+                );
+                return;
+            }
+            if let Some(err) = error {
+                ui.colored_label(chrome::muted(), err);
+            }
+            for net in networks {
+                let mark = if net.connected { "● " } else { "○ " };
+                let extra = if net.can_connect {
+                    format!("  {}%", net.signal)
+                } else {
+                    format!(
+                        "  {}%  · {}",
+                        net.signal,
+                        loc::t("потрібен профіль", "saved profile needed")
+                    )
+                };
+                let label = format!("{mark}{}{extra}", net.ssid);
+                let button = ui.add(
+                    Button::new(RichText::new(label).color(chrome::text()))
+                        .fill(if net.connected {
+                            chrome::selected()
+                        } else {
+                            chrome::elevated()
+                        })
+                        .sense(Sense::click())
+                        .min_size(Vec2::new(ui.available_width(), WIFI_ROW_DIP))
+                        .corner_radius(chrome::row_rounding()),
+                );
+                if button.on_hover_text(&net.ssid).clicked() {
+                    if net.can_connect && !net.profile.is_empty() {
+                        *cmd = BarCmd::ConnectWifi {
+                            guid: net.guid,
+                            profile: net.profile.clone(),
+                        };
+                    } else {
+                        *cmd = BarCmd::OpenWifiSettings;
+                    }
+                }
+            }
+    };
+    if networks.len() > WIFI_MAX_VISIBLE {
+        egui::ScrollArea::vertical()
+            .max_height(list_max)
+            .auto_shrink([true, true])
+            .show(ui, |ui| paint_nets(ui, &mut cmd));
+    } else {
+        paint_nets(ui, &mut cmd);
+    }
+    cmd
+}
+
+fn paint_language_panel(ui: &mut egui::Ui, layouts: &[taskbar::InputLayout], current: u32) -> BarCmd {
+    let mut cmd = BarCmd::None;
+    ui.label(
+        RichText::new(loc::t("Мова введення", "Input language"))
+            .color(chrome::text())
+            .size(15.0)
+            .strong(),
+    );
+    ui.add_space(6.0);
+    if layouts.is_empty() {
+        ui.colored_label(
+            chrome::muted(),
+            loc::t("Немає розкладок", "No layouts"),
+        );
+    }
+    for layout in layouts {
+        let fill = if layout.langid == current {
+            chrome::selected()
+        } else {
+            chrome::elevated()
+        };
+        let label = if layout.name.eq_ignore_ascii_case(&layout.tag) {
+            layout.tag.clone()
+        } else {
+            format!("{}  {}", layout.tag, layout.name)
+        };
+        if ui
+            .add_sized(
+                Vec2::new(ui.available_width(), 36.0),
+                Button::new(RichText::new(label).color(chrome::text()).size(14.0))
+                    .fill(fill)
+                    .sense(Sense::click())
+                    .corner_radius(chrome::row_rounding()),
+            )
+            .on_hover_cursor(egui::CursorIcon::Default)
+            .clicked()
+        {
+            cmd = BarCmd::SelectLanguage(layout.langid);
+        }
+    }
+    ui.add_space(8.0);
+    if ui
+        .add(
+            Button::new(loc::t("Мова й регіон", "Language & region"))
+                .fill(Color32::TRANSPARENT)
+                .sense(Sense::click()),
+        )
+        .on_hover_cursor(egui::CursorIcon::Default)
+        .clicked()
+    {
+        cmd = BarCmd::OpenLanguageSettings;
+    }
+    cmd
+}
+
+fn paint_battery_panel(
+    ui: &mut egui::Ui,
+    battery: &status::BatteryState,
+    brightness: Option<status::MonitorBrightness>,
+) -> BarCmd {
+    let mut cmd = BarCmd::None;
+    ui.label(
+        RichText::new(loc::t("Живлення", "Power"))
+            .color(chrome::text())
+            .size(15.0)
+            .strong(),
+    );
+    ui.add_space(6.0);
+    let percent = match battery.percent {
+        Some(value) => format!("{value}%"),
+        None => loc::t("Невідомо", "Unknown").to_string(),
+    };
+    ui.label(
+        RichText::new(percent)
+            .color(chrome::text())
+            .size(28.0)
+            .strong(),
+    );
+    let state = if battery.charging {
+        loc::t("Заряджається", "Charging")
+    } else if battery.on_ac {
+        loc::t("Від мережі", "On AC power")
+    } else {
+        loc::t("Від батареї", "On battery")
+    };
+    ui.colored_label(chrome::muted(), state);
+    if let Some(seconds) = battery.seconds_remaining {
+        if let Some((hours, minutes)) = bar_logic::battery_remaining_parts(seconds) {
+            let text = if hours == 0 {
+                format!(
+                    "{minutes} {}",
+                    loc::t("хв залишилось", "min remaining")
+                )
+            } else {
+                format!(
+                    "{hours} {} {minutes} {}",
+                    loc::t("год", "h"),
+                    loc::t("хв залишилось", "min remaining")
+                )
+            };
+            ui.colored_label(chrome::muted(), text);
+        }
+    }
+    if let Some(level) = brightness {
+        ui.add_space(8.0);
+        ui.colored_label(
+            chrome::muted(),
+            format!("{}  {}%", loc::t("Яскравість", "Brightness"), level.percent()),
+        );
+        let mut percent = f32::from(level.percent());
+        if ui
+            .add_sized(
+                Vec2::new(ui.available_width(), 28.0),
+                Slider::new(&mut percent, 0.0..=100.0).integer().show_value(false),
+            )
+            .changed()
+        {
+            cmd = BarCmd::SetBrightness {
+                percent: percent.round().clamp(0.0, 100.0) as u8,
+            };
+        }
+    }
+    ui.add_space(8.0);
+    if ui
+        .add_sized(
+            Vec2::new(ui.available_width(), 36.0),
+            Button::new(loc::t("Параметри живлення", "Power settings"))
+                .fill(chrome::elevated())
+                .sense(Sense::click())
+                .corner_radius(chrome::row_rounding()),
+        )
+        .on_hover_cursor(egui::CursorIcon::Default)
+        .clicked()
+    {
+        cmd = BarCmd::OpenPowerSettings;
+    }
+    cmd
+}
+
+fn month_name(month: u32) -> &'static str {
+    match month {
+        1 => loc::t("Січень", "January"),
+        2 => loc::t("Лютий", "February"),
+        3 => loc::t("Березень", "March"),
+        4 => loc::t("Квітень", "April"),
+        5 => loc::t("Травень", "May"),
+        6 => loc::t("Червень", "June"),
+        7 => loc::t("Липень", "July"),
+        8 => loc::t("Серпень", "August"),
+        9 => loc::t("Вересень", "September"),
+        10 => loc::t("Жовтень", "October"),
+        11 => loc::t("Листопад", "November"),
+        _ => loc::t("Грудень", "December"),
+    }
+}
+
+fn paint_calendar_panel(ui: &mut egui::Ui, year: i32, month: u32, today: (i32, u32, u32)) -> BarCmd {
+    let mut cmd = BarCmd::None;
+    let (today_year, today_month, today_day) = today;
+    ui.horizontal(|ui| {
+        if ui
+            .add(
+                Button::new(RichText::new("‹").color(chrome::text()).size(18.0))
+                    .fill(chrome::elevated())
+                    .sense(Sense::click())
+                    .corner_radius(chrome::row_rounding()),
+            )
+            .clicked()
+        {
+            cmd = BarCmd::ShiftCalendar(-1);
+        }
+        let next_w = 36.0;
+        let title_w = (ui.available_width() - next_w).max(40.0);
+        ui.allocate_ui_with_layout(
+            Vec2::new(title_w, 28.0),
+            Layout::top_down(Align::Center),
+            |ui| {
+                ui.label(
+                    RichText::new(format!("{} {year}", month_name(month)))
+                        .color(chrome::text())
+                        .size(16.0)
+                        .strong(),
+                );
+            },
+        );
+        if ui
+            .add(
+                Button::new(RichText::new("›").color(chrome::text()).size(18.0))
+                    .fill(chrome::elevated())
+                    .sense(Sense::click())
+                    .corner_radius(chrome::row_rounding()),
+            )
+            .clicked()
+        {
+            cmd = BarCmd::ShiftCalendar(1);
+        }
+    });
+    let viewing_today = today_year == year && today_month == month;
+    if viewing_today {
+        ui.colored_label(
+            chrome::muted(),
+            format!("{}: {today_day}", loc::t("Сьогодні", "Today")),
+        );
+    } else if ui
+        .add(
+            Button::new(loc::t("Сьогодні", "Today"))
+                .fill(chrome::elevated())
+                .sense(Sense::click()),
+        )
+        .clicked()
+    {
+        cmd = BarCmd::CalendarToday;
+    }
+    ui.add_space(6.0);
+    let weekdays = [
+        loc::t("Пн", "Mo"),
+        loc::t("Вт", "Tu"),
+        loc::t("Ср", "We"),
+        loc::t("Чт", "Th"),
+        loc::t("Пт", "Fr"),
+        loc::t("Сб", "Sa"),
+        loc::t("Нд", "Su"),
+    ];
+    let cell = 36.0;
+    egui::Grid::new("calendar-weekdays")
+        .num_columns(7)
+        .min_col_width(cell)
+        .max_col_width(cell)
+        .spacing([4.0, 4.0])
+        .show(ui, |ui| {
+            for label in weekdays {
+                ui.allocate_ui_with_layout(
+                    Vec2::splat(cell),
+                    Layout::top_down(Align::Center),
+                    |ui| {
+                        ui.label(RichText::new(label).color(chrome::muted()).size(12.0));
+                    },
+                );
+            }
+            ui.end_row();
+        });
+    let cells = bar_logic::month_cells(year, month);
+    egui::Grid::new("calendar-days")
+        .num_columns(7)
+        .min_col_width(cell)
+        .max_col_width(cell)
+        .spacing([4.0, 4.0])
+        .show(ui, |ui| {
+            for (index, day) in cells.iter().enumerate() {
+                if let Some(day) = day {
+                    let is_today = viewing_today && u32::from(*day) == today_day;
+                    let fill = if is_today {
+                        chrome::selected()
+                    } else {
+                        Color32::TRANSPARENT
+                    };
+                    ui.add_sized(
+                        Vec2::splat(cell),
+                        Button::new(
+                            RichText::new(day.to_string())
+                                .color(chrome::text())
+                                .size(14.0),
+                        )
+                        .fill(fill)
+                        .sense(Sense::hover())
+                        .corner_radius(chrome::row_rounding()),
+                    );
+                } else {
+                    ui.add_sized(Vec2::splat(cell), egui::Label::new(" "));
+                }
+                if (index + 1) % 7 == 0 {
+                    ui.end_row();
+                }
+            }
+        });
+    ui.add_space(8.0);
+    ui.separator();
+    ui.add_space(6.0);
+    ui.label(
+        RichText::new(loc::t("Сповіщення", "Notifications"))
+            .color(chrome::text())
+            .size(14.0)
+            .strong(),
+    );
+    ui.colored_label(
+        chrome::muted(),
+        loc::t("Немає нових сповіщень", "No new notifications"),
+    );
+    cmd
+}
+
+fn paint_volume_panel(ui: &mut egui::Ui, volume: &VolumeState) -> BarCmd {
+    let mut cmd = BarCmd::None;
+    if let Some(err) = volume.error.as_deref() {
+        ui.colored_label(chrome::muted(), err);
+    }
+    let level = if volume.muted {
+        loc::t("Без звуку", "Muted").to_string()
+    } else {
+        format!("{}%", volume.percent)
+    };
+    ui.label(
+        RichText::new(level)
+            .color(chrome::text())
+            .size(22.0)
+            .strong(),
+    );
+    let track = ui.available_width().max(160.0);
+    let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(track, 8.0), Sense::hover());
+    ui.painter()
+        .rect_filled(bar_rect, 4.0, chrome::elevated());
+    let fill_w = bar_rect.width() * f32::from(volume.percent) / 100.0;
+    if fill_w > 0.0 && !volume.muted {
+        ui.painter().rect_filled(
+            Rect::from_min_size(bar_rect.min, Vec2::new(fill_w, bar_rect.height())),
+            4.0,
+            chrome::accent(),
+        );
+    }
+    ui.add_space(6.0);
+    if ui.ui_contains_pointer() {
+        let next = bar_logic::volume_after_wheel(volume.percent, ui.input(|i| i.raw_scroll_delta.y));
+        if next != volume.percent {
+            cmd = BarCmd::WheelVolume { percent: next };
+        }
+    }
+    ui.horizontal(|ui| {
+        let mute_glyph = if volume.muted {
+            chrome::GLYPH_VOLUME_MUTE
+        } else {
+            chrome::GLYPH_VOLUME
+        };
+        let mute = ui.add_sized(
+            Vec2::splat(chrome::TILE_SIZE_DIP),
+            Button::new(chrome::glyph_text(mute_glyph))
+                .fill(if volume.muted {
+                    chrome::selected()
+                } else {
+                    chrome::elevated()
+                })
+                .sense(Sense::click())
+                .corner_radius(chrome::row_rounding()),
+        );
+        if mute
+            .on_hover_text(if volume.muted {
+                loc::t("Увімкнути звук", "Unmute")
+            } else {
+                loc::t("Вимкнути звук", "Mute")
+            })
+            .clicked()
+        {
+            cmd = BarCmd::SetMute {
+                muted: !volume.muted,
+            };
+        }
+        let mut percent = f32::from(volume.percent);
+        let slider_w = (ui.available_width() - chrome::TILE_SIZE_DIP - 8.0).max(120.0);
+        if ui
+            .add_sized(
+                Vec2::new(slider_w, 28.0),
+                Slider::new(&mut percent, 0.0..=100.0).integer().show_value(true),
+            )
+            .changed()
+        {
+            cmd = BarCmd::SetVolume {
+                percent: percent.round().clamp(0.0, 100.0) as u8,
+            };
+        }
+        let gear = ui.add_sized(
+            Vec2::splat(chrome::TILE_SIZE_DIP),
+            Button::new(chrome::glyph_text(chrome::GLYPH_SETTINGS))
+                .fill(chrome::elevated())
+                .sense(Sense::click())
+                .corner_radius(chrome::row_rounding()),
+        );
+        if gear
+            .on_hover_text(loc::t("Параметри звуку", "Sound settings"))
+            .clicked()
+        {
+            cmd = BarCmd::OpenSound;
+        }
+    });
+    cmd
+}
+
+fn paint_bt_panel(ui: &mut egui::Ui, status: &StatusChips, devices: &[BtDevice]) -> BarCmd {
+    let mut cmd = BarCmd::None;
+    ui.horizontal(|ui| {
+        ui.colored_label(chrome::text(), "Bluetooth");
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if ui
+                .add(
+                    Button::new(loc::t("Оновити", "Refresh"))
+                        .fill(chrome::elevated())
+                        .sense(Sense::click()),
+                )
+                .clicked()
+            {
+                cmd = BarCmd::RefreshBluetooth;
+            }
+        });
+    });
+    let state = if !status.bluetooth_present {
+        loc::t("Радіо не знайдено", "Radio not found")
+    } else if status.bluetooth_connectable {
+        loc::t("Вхідні з'єднання увімкнено", "Incoming connections on")
+    } else {
+        loc::t("Вхідні з'єднання вимкнено", "Incoming connections off")
+    };
+    ui.colored_label(chrome::muted(), state);
+    ui.horizontal(|ui| {
+        if status.bluetooth_present {
+            let label = if status.bluetooth_connectable {
+                loc::t("Вимкнути", "Turn off")
+            } else {
+                loc::t("Увімкнути", "Turn on")
+            };
+            if ui
+                .add(
+                    Button::new(label)
+                        .fill(chrome::elevated())
+                        .sense(Sense::click()),
+                )
+                .clicked()
+            {
+                cmd = BarCmd::SetBluetooth {
+                    on: !status.bluetooth_connectable,
+                };
+            }
+        }
+        if ui
+            .add(
+                Button::new(loc::t("Параметри Bluetooth", "Bluetooth settings"))
+                    .fill(chrome::elevated())
+                    .sense(Sense::click()),
+            )
+            .clicked()
+        {
+            cmd = BarCmd::OpenBtSettings;
+        }
+    });
+    ui.separator();
+    egui::ScrollArea::vertical()
+        .max_height(chrome::OVERFLOW_HEIGHT_DIP)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            let paired: Vec<&BtDevice> = devices.iter().filter(|d| d.remembered).collect();
+            let other: Vec<&BtDevice> = devices.iter().filter(|d| !d.remembered).collect();
+            ui.colored_label(chrome::muted(), loc::t("Зв'язані", "Paired"));
+            if paired.is_empty() {
+                ui.colored_label(chrome::muted(), loc::t("Немає", "None"));
+            }
+            for device in paired {
+                let mark = if device.connected { "● " } else { "○ " };
+                ui.colored_label(
+                    chrome::text(),
+                    format!("{mark}{} ({})", device.name, device.address),
+                );
+            }
+            ui.separator();
+            ui.colored_label(chrome::muted(), loc::t("Доступні", "Available"));
+            if other.is_empty() {
+                ui.colored_label(
+                    chrome::muted(),
+                    loc::t("Немає — натисніть Оновити", "None — Refresh to scan"),
+                );
+            }
+            for device in other {
+                ui.colored_label(
+                    chrome::text(),
+                    format!("○ {} ({})", device.name, device.address),
+                );
+            }
+        });
+    cmd
+}
+
+fn paint_settings_panel(ui: &mut egui::Ui, settings: &Settings) -> BarCmd {
+    let mut cmd = BarCmd::None;
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            ui.colored_label(chrome::text(), loc::t("Налаштування LiteShell", "LiteShell settings"));
+            ui.colored_label(chrome::muted(), loc::t("Тема", "Theme"));
+            ui.horizontal(|ui| {
+                if ui
+                    .add(
+                        Button::new("Mac Studio")
+                            .fill(if settings.theme == ThemeId::Studio {
+                                chrome::selected()
+                            } else {
+                                chrome::elevated()
+                            })
+                            .sense(Sense::click()),
+                    )
+                    .clicked()
+                {
+                    cmd = BarCmd::SetTheme(ThemeId::Studio);
+                }
+                if ui
+                    .add(
+                        Button::new("Chrome OS")
+                            .fill(if settings.theme == ThemeId::Chromeos {
+                                chrome::selected()
+                            } else {
+                                chrome::elevated()
+                            })
+                            .sense(Sense::click()),
+                    )
+                    .clicked()
+                {
+                    cmd = BarCmd::SetTheme(ThemeId::Chromeos);
+                }
+            });
+            ui.colored_label(chrome::muted(), loc::t("Положення панелі", "Bar position"));
+            ui.horizontal(|ui| {
+                for (uk, en, edge) in [
+                    ("Низ", "Bottom", BarEdge::Bottom),
+                    ("Верх", "Top", BarEdge::Top),
+                    ("Ліворуч", "Left", BarEdge::Left),
+                    ("Праворуч", "Right", BarEdge::Right),
+                ] {
+                    if ui
+                        .add(
+                            Button::new(loc::t(uk, en))
+                                .fill(if settings.edge == edge {
+                                    chrome::selected()
+                                } else {
+                                    chrome::elevated()
+                                })
+                                .sense(Sense::click()),
+                        )
+                        .clicked()
+                    {
+                        cmd = BarCmd::SetEdge(edge);
+                    }
+                }
+            });
+            ui.separator();
+            ui.colored_label(chrome::muted(), loc::t("Елементи панелі", "Bar items"));
+            let mut draft = settings.clone();
+            let mut changed = false;
+            changed |= ui.checkbox(&mut draft.show_labels, loc::t("Підписи відкритих вікон", "Show names on open apps")).changed();
+            changed |= ui.checkbox(&mut draft.show_overflow, loc::t("Відобразити приховані піктограми", "Hidden icons")).changed();
+            changed |= ui.checkbox(&mut draft.show_wifi, "Wi-Fi").changed();
+            changed |= ui.checkbox(&mut draft.show_bluetooth, "Bluetooth").changed();
+            changed |= ui.checkbox(&mut draft.show_volume, loc::t("Гучність", "Volume")).changed();
+            changed |= ui.checkbox(&mut draft.show_battery, loc::t("Батарея", "Battery")).changed();
+            changed |= ui
+                .checkbox(
+                    &mut draft.show_desktop,
+                    loc::t("Показати робочий стіл", "Show desktop"),
+                )
+                .changed();
+            changed |= ui.checkbox(&mut draft.show_language, loc::t("Мова введення", "Language bar")).changed();
+            changed |= ui.checkbox(&mut draft.clock_24h, loc::t("24-годинний годинник", "24-hour clock")).changed();
+            changed |= ui.checkbox(&mut draft.clock_seconds, loc::t("Показувати секунди", "Show seconds")).changed();
+            changed |= ui.checkbox(&mut draft.show_date, loc::t("Показувати дату", "Show date")).changed();
+            if changed {
+                cmd = BarCmd::ReplaceSettings(draft);
+            }
+            ui.separator();
+            if ui
+                .add(
+                    Button::new(loc::t("Диспетчер завдань", "Task Manager"))
+                        .fill(chrome::elevated())
+                        .sense(Sense::click()),
+                )
+                .clicked()
+            {
+                cmd = BarCmd::OpenTaskMgr;
+            }
+            if ui
+                .add(
+                    Button::new(loc::t("Панель керування", "Control Panel"))
+                        .fill(chrome::elevated())
+                        .sense(Sense::click()),
+                )
+                .clicked()
+            {
+                cmd = BarCmd::OpenControlPanel;
+            }
+            if ui
+                .add(
+                    Button::new(loc::t("Папка LiteShell", "LiteShell folder"))
+                        .fill(chrome::elevated())
+                        .sense(Sense::click()),
+                )
+                .clicked()
+            {
+                cmd = BarCmd::OpenLiteShellDir;
+            }
+            ui.label(
+                RichText::new(loc::t(
+                    "Спливаючі вікна біля бару: Пуск біля launcher, статус — з протилежного боку.",
+                    "Popouts follow the bar: Start on the launcher side, status chips on the opposite side.",
+                ))
+                .color(chrome::muted())
+                .small(),
+            );
+            ui.add_space(16.0);
+        });
+    cmd
+}
+
+fn paint_cpl_panel(ui: &mut egui::Ui) -> BarCmd {
+    let mut cmd = BarCmd::None;
+    ui.colored_label(chrome::text(), loc::t("Панель керування", "Control Panel"));
+    ui.colored_label(
+        chrome::muted(),
+        loc::t(
+            "Відкриває аплети Windows через control.exe /name (канонічні імена Microsoft).",
+            "Opens Windows applets via control.exe /name (Microsoft Learn canonical names).",
+        ),
+    );
+    egui::ScrollArea::vertical()
+        .max_height(420.0)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            for category in cpl::categories() {
+                ui.colored_label(chrome::muted(), category);
+                for item in cpl::ITEMS.iter().filter(|i| i.category == category) {
+                    if ui
+                        .add(
+                            Button::new(item.title)
+                                .fill(chrome::elevated())
+                                .sense(Sense::click())
+                                .min_size(Vec2::new(ui.available_width(), 28.0)),
+                        )
+                        .clicked()
+                    {
+                        cmd = BarCmd::LaunchCpl(item.canonical);
+                    }
+                }
+            }
+        });
+    cmd
+}
+
+fn paint_winx_panel(ui: &mut egui::Ui) -> BarCmd {
+    let mut cmd = BarCmd::None;
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+        for item in winx::ITEMS {
+            if item.separator_before {
+                ui.separator();
+            }
+            if item.id == "shutdown" {
+                ui.menu_button(winx::label(item), |ui| {
+                    if ui.button(loc::t("Завершити роботу", "Shut down")).clicked() {
+                        cmd = BarCmd::WinXLaunch("shutdown_s");
+                        ui.close();
+                    }
+                    if ui.button(loc::t("Перезавантажити", "Restart")).clicked() {
+                        cmd = BarCmd::WinXLaunch("shutdown_r");
+                        ui.close();
+                    }
+                    if ui.button(loc::t("Вийти", "Sign out")).clicked() {
+                        cmd = BarCmd::WinXLaunch("shutdown_l");
+                        ui.close();
+                    }
+                });
+                continue;
+            }
+            if ui
+                .add(
+                    Button::new(winx::label(item))
+                        .fill(chrome::elevated())
+                        .sense(Sense::click())
+                        .min_size(Vec2::new(ui.available_width(), 28.0)),
+                )
+                .clicked()
+            {
+                cmd = BarCmd::WinXLaunch(item.id);
+            }
+        }
+    });
+    cmd
+}
+
+fn windows_of_same_app(tasks: &[TaskEntry], hwnd: isize) -> Vec<(isize, String)> {
+    let Some(anchor) = tasks.iter().position(|task| task.hwnd == hwnd) else {
+        return Vec::new();
+    };
+    let paths: Vec<&str> = tasks.iter().map(|task| task.exe_path.as_str()).collect();
+    bar_logic::same_app_indexes(&paths, anchor)
+        .into_iter()
+        .filter_map(|index| {
+            let task = tasks.get(index)?;
+            Some((
+                task.hwnd,
+                bar_logic::short_task_label(&task.title, &task.exe_path),
+            ))
+        })
+        .collect()
+}
+
+fn paint_task_menu(
+    ui: &mut egui::Ui,
+    hwnd: isize,
+    path: &str,
+    title: &str,
+    pinned: bool,
+    windows: &[(isize, String)],
+    recent: &[jumplist::RecentItem],
+) -> BarCmd {
+    let mut cmd = BarCmd::None;
+    ui.label(
+        RichText::new(title)
+            .color(chrome::text())
+            .size(15.0)
+            .strong(),
+    );
+    if !recent.is_empty() || windows.len() > 1 {
+        egui::ScrollArea::vertical()
+            .id_salt("task-menu-body")
+            .max_height(TASK_MENU_LIST_MAX_DIP)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                cmd = paint_task_menu_lists(ui, hwnd, path, windows, recent);
+            });
+    }
+    ui.add_space(6.0);
+    if let Some(next) = paint_task_menu_actions(ui, hwnd, path, title, pinned, windows) {
+        cmd = next;
+    }
+    cmd
+}
+
+fn paint_task_menu_lists(
+    ui: &mut egui::Ui,
+    hwnd: isize,
+    path: &str,
+    windows: &[(isize, String)],
+    recent: &[jumplist::RecentItem],
+) -> BarCmd {
+    let mut cmd = BarCmd::None;
+    if !recent.is_empty() {
+        ui.add_space(4.0);
+        ui.colored_label(chrome::muted(), loc::t("Недавні", "Recent"));
+        for item in recent {
+            let row = ui
+                .add_sized(
+                    Vec2::new(ui.available_width(), 32.0),
+                    Button::new(RichText::new(&item.label).color(chrome::text()).size(13.0))
+                        .fill(chrome::elevated())
+                        .sense(Sense::click())
+                        .corner_radius(chrome::row_rounding()),
+                )
+                .on_hover_text(&item.target);
+            if row.clicked() {
+                cmd = BarCmd::LaunchExe(item.target.clone());
+            }
+        }
+        ui.add_space(4.0);
+    }
+    if windows.len() > 1 {
+        ui.add_space(4.0);
+        ui.colored_label(chrome::muted(), loc::t("Вікна", "Windows"));
+        let cycle_hwnds: Vec<isize> = windows.iter().map(|(window_hwnd, _)| *window_hwnd).collect();
+        let cycle_paths: Vec<&str> = vec![path; cycle_hwnds.len()];
+        for (window_hwnd, window_title) in windows {
+            let row = ui
+                .add_sized(
+                    Vec2::new(ui.available_width(), 32.0),
+                    Button::new(RichText::new(window_title).color(chrome::text()).size(13.0))
+                        .fill(if *window_hwnd == hwnd {
+                            chrome::selected()
+                        } else {
+                            chrome::elevated()
+                        })
+                        .sense(Sense::click())
+                        .corner_radius(chrome::row_rounding()),
+                )
+                .on_hover_cursor(egui::CursorIcon::Default);
+            let (ctrl, shift) = ui.input(|i| (i.modifiers.ctrl, i.modifiers.shift));
+            if row.middle_clicked() {
+                cmd = BarCmd::CloseWindow(*window_hwnd);
+            } else if let Some(next) = task_primary_cmd(
+                row.clicked(),
+                ctrl,
+                shift,
+                path,
+                &cycle_hwnds,
+                &cycle_paths,
+                *window_hwnd,
+            ) {
+                cmd = next;
+            } else if row.clicked() {
+                cmd = BarCmd::Activate(*window_hwnd);
+            }
+        }
+        ui.add_space(4.0);
+    }
+    cmd
+}
+
+fn paint_task_menu_actions(
+    ui: &mut egui::Ui,
+    hwnd: isize,
+    path: &str,
+    title: &str,
+    pinned: bool,
+    windows: &[(isize, String)],
+) -> Option<BarCmd> {
+    let mut cmd = None;
+    ui.horizontal_wrapped(|ui| {
+        let pin_label = if pinned {
+            loc::t("Відкріпити", "Unpin from taskbar")
+        } else {
+            loc::t("Закріпити", "Pin to taskbar")
+        };
+        if ui
+            .add(
+                Button::new(pin_label)
+                    .fill(chrome::elevated())
+                    .sense(Sense::click()),
+            )
+            .clicked()
+            && !path.is_empty()
+        {
+            cmd = Some(BarCmd::TogglePin {
+                path: path.to_string(),
+                title: title.to_string(),
+            });
+        }
+        if hwnd != 0
+            && ui
+                .add(
+                    Button::new(loc::t("Закрити", "Close"))
+                        .fill(chrome::elevated())
+                        .sense(Sense::click()),
+                )
+                .clicked()
+        {
+            cmd = Some(BarCmd::CloseWindow(hwnd));
+        }
+        if windows.len() > 1
+            && ui
+                .add(
+                    Button::new(loc::t("Закрити всі", "Close all"))
+                        .fill(chrome::elevated())
+                        .sense(Sense::click()),
+                )
+                .clicked()
+        {
+            cmd = Some(BarCmd::CloseWindows(
+                windows.iter().map(|(hwnd, _)| *hwnd).collect(),
+            ));
+        }
+        if ui
+            .add(
+                Button::new(loc::t("Скасувати", "Cancel"))
+                    .fill(chrome::elevated())
+                    .sense(Sense::click()),
+            )
+            .clicked()
+        {
+            cmd = Some(BarCmd::HideTaskMenu);
+        }
+    });
+    cmd
+}
+
+#[derive(Clone)]
+struct BarSlot {
+    title: String,
+    exe: String,
+    hwnd: isize,
+    running: bool,
+    pinned: bool,
+}
+
+fn merge_bar_slots(
+    pins: &[Pin],
+    tasks: &[TaskEntry],
+    hwnd_order: &mut HashMap<isize, u64>,
+    hwnd_order_seq: &mut u64,
+) -> Vec<BarSlot> {
+    for task in tasks {
+        if task.hwnd != 0 {
+            taskbar::remember_hwnd(hwnd_order, hwnd_order_seq, task.hwnd);
+        }
+    }
+    let live: Vec<isize> = tasks.iter().map(|task| task.hwnd).collect();
+    taskbar::prune_hwnd_order(hwnd_order, &live);
+
+    let mut slots = Vec::new();
+    let mut shown: HashSet<isize> = HashSet::new();
+    for pin in pins {
+        let mut matches: Vec<&TaskEntry> = tasks
+            .iter()
+            .filter(|task| pins::pin_matches_task(&pin.path, &pin.title, &task.exe_path, &task.title))
+            .collect();
+        matches.sort_by_key(|task| hwnd_order.get(&task.hwnd).copied().unwrap_or(u64::MAX));
+        if matches.is_empty() {
+            slots.push(BarSlot {
+                title: pin.title.clone(),
+                exe: pin.path.clone(),
+                hwnd: 0,
+                running: false,
+                pinned: true,
+            });
+            continue;
+        }
+        for task in matches {
+            if !shown.insert(task.hwnd) {
+                continue;
+            }
+            slots.push(BarSlot {
+                title: bar_logic::short_task_label(&task.title, &task.exe_path),
+                exe: pin.path.clone(),
+                hwnd: task.hwnd,
+                running: true,
+                pinned: true,
+            });
+        }
+    }
+    let mut unpinned: Vec<&TaskEntry> = tasks
+        .iter()
+        .filter(|task| !shown.contains(&task.hwnd))
+        .collect();
+    unpinned.sort_by_key(|task| hwnd_order.get(&task.hwnd).copied().unwrap_or(u64::MAX));
+    for task in unpinned {
+        slots.push(BarSlot {
+            title: bar_logic::short_task_label(&task.title, &task.exe_path),
+            exe: task.exe_path.clone(),
+            hwnd: task.hwnd,
+            running: true,
+            pinned: false,
+        });
+    }
+    slots
+}
+
+#[cfg(test)]
+mod bar_slot_tests {
+    use super::*;
+
+    fn task(hwnd: isize, exe: &str, title: &str) -> TaskEntry {
+        TaskEntry {
+            hwnd,
+            title: title.into(),
+            exe_path: exe.into(),
+            iconic: false,
+        }
+    }
+
+    #[test]
+    fn bar_slots_keep_pin_order_and_sticky_hwnds() {
+        let pins = vec![Pin {
+            path: r"C:\Windows\notepad.exe".into(),
+            title: "Notepad".into(),
+        }];
+        let z_order = vec![
+            task(30, r"C:\Windows\System32\calc.exe", "Calc"),
+            task(10, r"C:\Windows\notepad.exe", "Untitled"),
+            task(20, r"C:\Windows\System32\cmd.exe", "cmd"),
+        ];
+        let mut map = HashMap::new();
+        let mut seq = 0;
+        let first = merge_bar_slots(&pins, &z_order, &mut map, &mut seq);
+        assert_eq!(first[0].exe, r"C:\Windows\notepad.exe");
+        assert!(first[0].pinned && first[0].running);
+        assert_eq!(first[1].hwnd, 30);
+        assert_eq!(first[2].hwnd, 20);
+
+        let shuffled = vec![
+            task(20, r"C:\Windows\System32\cmd.exe", "cmd"),
+            task(30, r"C:\Windows\System32\calc.exe", "Calc"),
+            task(10, r"C:\Windows\notepad.exe", "Untitled"),
+        ];
+        let second = merge_bar_slots(&pins, &shuffled, &mut map, &mut seq);
+        assert_eq!(second[1].hwnd, 30);
+        assert_eq!(second[2].hwnd, 20);
+    }
+
+    #[test]
+    fn task_tiles_are_compact_icon_only_size() {
+        assert!((32.0..=40.0).contains(&chrome::TILE_SIZE_DIP));
+        assert!(chrome::BAR_ICON_SIZE < chrome::TILE_SIZE_DIP);
+        assert_eq!(chrome::BAR_HEIGHT_DIP, 48.0);
+    }
+
+    #[test]
+    fn same_exe_windows_keep_separate_tiles() {
+        let pins: Vec<Pin> = Vec::new();
+        let tasks = vec![
+            task(1, r"C:\app.exe", "One"),
+            task(2, r"C:\app.exe", "Two"),
+            task(3, r"C:\other.exe", "Other"),
+        ];
+        let mut map = HashMap::new();
+        let mut seq = 0;
+        let slots = merge_bar_slots(&pins, &tasks, &mut map, &mut seq);
+        assert_eq!(slots.len(), 3);
+        assert_eq!(slots[0].hwnd, 1);
+        assert_eq!(slots[1].hwnd, 2);
+        assert_eq!(slots[2].hwnd, 3);
+    }
+
+    #[test]
+    fn pinned_exe_keeps_every_open_window() {
+        let pins = vec![Pin {
+            path: r"C:\Windows\explorer.exe".into(),
+            title: "Explorer".into(),
+        }];
+        let tasks = vec![
+            task(11, r"C:\Windows\explorer.exe", "Downloads"),
+            task(12, r"C:\Windows\explorer.exe", "Desktop"),
+        ];
+        let mut map = HashMap::new();
+        let mut seq = 0;
+        let slots = merge_bar_slots(&pins, &tasks, &mut map, &mut seq);
+        assert_eq!(slots.len(), 2);
+        assert!(slots.iter().all(|slot| slot.pinned && slot.running));
+        assert_eq!(slots[0].hwnd, 11);
+        assert_eq!(slots[1].hwnd, 12);
+    }
+
+    #[test]
+    fn quick_access_pins_show_without_running_tasks() {
+        let pins = vec![
+            Pin {
+                path: r"C:\QuickLaunch\Chrome.lnk".into(),
+                title: "Chrome".into(),
+            },
+            Pin {
+                path: r"C:\QuickLaunch\Edge.lnk".into(),
+                title: "Edge".into(),
+            },
+        ];
+        let mut map = HashMap::new();
+        let mut seq = 0;
+        let slots = merge_bar_slots(&pins, &[], &mut map, &mut seq);
+        assert_eq!(slots.len(), 2);
+        assert!(slots.iter().all(|slot| slot.pinned));
+        assert_eq!(slots[0].title, "Chrome");
+        assert_eq!(slots[1].title, "Edge");
+    }
+
+    #[test]
+    fn open_window_labels_are_not_absolute_paths() {
+        let pins: Vec<Pin> = Vec::new();
+        let tasks = vec![task(
+            1,
+            r"C:\Windows\explorer.exe",
+            r"C:\Users\me\Documents",
+        )];
+        let mut map = HashMap::new();
+        let mut seq = 0;
+        let slots = merge_bar_slots(&pins, &tasks, &mut map, &mut seq);
+        assert_eq!(slots[0].title, "Documents");
+    }
+
+    #[test]
+    fn chromeos_running_indicator_is_not_full_tile() {
+        let (x, y, w, h) = bar_logic::chromeos_running_bar(10.0, 10.0, 36.0, 36.0);
+        assert!(w < 36.0);
+        assert!(h < 6.0);
+        assert!(x >= 10.0);
+        assert!(y > 10.0);
+    }
+}
+
+fn pin_path_for_item(item: &StartItem) -> String {
+    if !item._target_path.is_empty() {
+        item._target_path.clone()
+    } else {
+        item.lnk_path.to_string_lossy().into_owned()
+    }
+}
+
+enum LauncherDropHit {
+    App { path: String, title: String },
+    Folder { id: String },
+}
+
+fn resolve_launcher_drop(
+    ui: &mut egui::Ui,
+    drag_mem: Id,
+    hits: &[(Rect, LauncherDropHit)],
+    filtered: &[&StartItem],
+    folders: &[LauncherFolder],
+    cmd: &mut FlyoutCmd,
+) {
+    if !ui.input(|i| i.pointer.primary_released()) {
+        return;
+    }
+    let src = ui.memory_mut(|m| m.data.get_persisted::<String>(drag_mem));
+    let Some(pos) = ui.input(|i| {
+        i.pointer
+            .latest_pos()
+            .or(i.pointer.interact_pos())
+            .or(i.pointer.hover_pos())
+    }) else {
+        return;
+    };
+    let logic_hits: Vec<(f32, f32, f32, f32, bar_logic::LauncherHit)> = hits
+        .iter()
+        .map(|(rect, hit)| {
+            let kind = match hit {
+                LauncherDropHit::App { path, .. } => bar_logic::LauncherHit::App {
+                    path: path.clone(),
+                },
+                LauncherDropHit::Folder { id } => bar_logic::LauncherHit::Folder { id: id.clone() },
+            };
+            (rect.min.x, rect.min.y, rect.width(), rect.height(), kind)
+        })
+        .collect();
+    let drop = src
+        .as_deref()
+        .and_then(|src| bar_logic::launcher_drop_from_hits(src, pos.x, pos.y, &logic_hits));
+    let Some(src) = src else {
+        return;
+    };
+    match drop {
+        Some(bar_logic::LauncherDrop::MergeFolders { source_id, target_id }) => {
+            *cmd = FlyoutCmd::CombineFolders {
+                source_id,
+                target_id,
+            };
+            ui.memory_mut(|m| m.data.remove::<String>(drag_mem));
+        }
+        Some(bar_logic::LauncherDrop::MergeApps { target_path }) => {
+            if bar_logic::is_launcher_folder_id(&src) {
+                if let Some(item) = folder_item_from_launcher_path(&target_path, folders, filtered) {
+                    *cmd = FlyoutCmd::MergeFolder {
+                        a: item,
+                        b: FolderItem {
+                            path: String::new(),
+                            title: String::new(),
+                        },
+                        into_folder: Some(src),
+                    };
+                    ui.memory_mut(|m| m.data.remove::<String>(drag_mem));
+                }
+                return;
+            }
+            let target_title = hits.iter().find_map(|(_, hit)| match hit {
+                LauncherDropHit::App { path, title } if path.eq_ignore_ascii_case(&target_path) => {
+                    Some(title.clone())
+                }
+                _ => None,
+            }).unwrap_or_else(|| target_path.clone());
+            let src_title = filtered
+                .iter()
+                .find_map(|it| {
+                    launcher_path_for_item(it)
+                        .eq_ignore_ascii_case(&src)
+                        .then(|| it.name.clone())
+                })
+                .unwrap_or_else(|| src.clone());
+            *cmd = FlyoutCmd::MergeFolder {
+                a: FolderItem {
+                    path: target_path,
+                    title: target_title,
+                },
+                b: FolderItem {
+                    path: src,
+                    title: src_title,
+                },
+                into_folder: None,
+            };
+            ui.memory_mut(|m| m.data.remove::<String>(drag_mem));
+        }
+        Some(bar_logic::LauncherDrop::IntoFolder { id }) => {
+            if bar_logic::is_launcher_folder_id(&src) {
+                if src != id {
+                    *cmd = FlyoutCmd::CombineFolders {
+                        source_id: src,
+                        target_id: id,
+                    };
+                    ui.memory_mut(|m| m.data.remove::<String>(drag_mem));
+                }
+                return;
+            }
+            if let Some(item) = folder_item_from_launcher_path(&src, folders, filtered) {
+                *cmd = FlyoutCmd::MergeFolder {
+                    a: item,
+                    b: FolderItem {
+                        path: String::new(),
+                        title: String::new(),
+                    },
+                    into_folder: Some(id),
+                };
+                ui.memory_mut(|m| m.data.remove::<String>(drag_mem));
+            }
+        }
+        None => {}
+    }
+}
+
+fn catalog_folder_id(name: &str) -> String {
+    format!("catalog:{name}")
+}
+
+fn launcher_scroll_menu(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
+    ui.set_max_width(260.0);
+    egui::ScrollArea::vertical()
+        .max_height(chrome::LAUNCHER_MENU_MAX_DIP)
+        .auto_shrink([true, true])
+        .show(ui, add_contents);
+}
+
+fn paint_move_to_folder_menu(
+    ui: &mut egui::Ui,
+    cmd: &mut FlyoutCmd,
+    path: String,
+    title: String,
+    from_id: Option<String>,
+    folders: &[LauncherFolder],
+    groups: &[StartGroup],
+) {
+    ui.menu_button(loc::t("Перемістити в теку", "Move to folder"), |ui| {
+        launcher_scroll_menu(ui, |ui| {
+            for dest in folders {
+                if from_id.as_deref() == Some(dest.id.as_str()) {
+                    continue;
+                }
+                if ui.button(&dest.title).clicked() {
+                    *cmd = FlyoutCmd::MoveToFolder {
+                        path: path.clone(),
+                        title: title.clone(),
+                        from_id: from_id.clone(),
+                        to_id: dest.id.clone(),
+                    };
+                    ui.close();
+                }
+            }
+            for group in groups {
+                let dest_id = catalog_folder_id(&group.name);
+                if from_id.as_deref() == Some(dest_id.as_str()) {
+                    continue;
+                }
+                if ui.button(&group.name).clicked() {
+                    *cmd = FlyoutCmd::MoveToFolder {
+                        path: path.clone(),
+                        title: title.clone(),
+                        from_id: from_id.clone(),
+                        to_id: dest_id,
+                    };
+                    ui.close();
+                }
+            }
+        });
+    });
+}
+
+fn catalog_group_folder(
+    groups: &[StartGroup],
+    id: &str,
+    overrides: &HashMap<String, String>,
+    user_folders: &[LauncherFolder],
+) -> Option<LauncherFolder> {
+    let name = id.strip_prefix("catalog:")?;
+    if !groups.iter().any(|group| group.name == name) {
+        return None;
+    }
+    let mut items = Vec::new();
+    for group in groups {
+        for item in &group.items {
+            let path = launcher_path_for_item(item);
+            if launcher_folders::paths_in_any_folder(user_folders, &path) {
+                continue;
+            }
+            if category_moves::assigned(overrides, &path, group.name.as_str()) != name {
+                continue;
+            }
+            if items
+                .iter()
+                .any(|existing: &FolderItem| existing.path.eq_ignore_ascii_case(&path))
+            {
+                continue;
+            }
+            items.push(FolderItem {
+                path,
+                title: item.name.clone(),
+            });
+        }
+    }
+    Some(LauncherFolder {
+        id: id.to_string(),
+        title: name.to_string(),
+        items,
+    })
+}
+
+/// Prefer .lnk for launcher folders / ShellExecute (stable launch path).
+fn launcher_path_for_item(item: &StartItem) -> String {
+    let lnk = item.lnk_path.to_string_lossy();
+    if !lnk.is_empty() {
+        lnk.into_owned()
+    } else {
+        item._target_path.clone()
+    }
+}
+
+fn normalize_launcher_folder_paths(folders: &mut [LauncherFolder], groups: &[StartGroup]) {
+    for folder in folders.iter_mut() {
+        for item in folder.items.iter_mut() {
+            if let Some(si) = groups.iter().flat_map(|g| &g.items).find(|it| {
+                let lnk = it.lnk_path.to_string_lossy();
+                lnk.eq_ignore_ascii_case(&item.path)
+                    || it._target_path.eq_ignore_ascii_case(&item.path)
+                    || (!item.path.is_empty()
+                        && !it._target_path.is_empty()
+                        && paths_env_equal(&item.path, &it._target_path))
+            }) {
+                item.path = launcher_path_for_item(si);
+                if item.title.is_empty() {
+                    item.title = si.name.clone();
+                }
+            }
+        }
+    }
+}
+
+fn paths_env_equal(a: &str, b: &str) -> bool {
+    let ae = taskbar::expand_env_path(a);
+    let be = taskbar::expand_env_path(b);
+    ae.eq_ignore_ascii_case(&be)
+}
+
+fn texture_for_path<'a>(
+    textures: &'a HashMap<String, TextureHandle>,
+    groups: &[StartGroup],
+    path: &str,
+) -> Option<&'a TextureHandle> {
+    for group in groups {
+        for item in &group.items {
+            let lnk = item.lnk_path.to_string_lossy();
+            if lnk.eq_ignore_ascii_case(path)
+                || item._target_path.eq_ignore_ascii_case(path)
+            {
+                return textures.get(lnk.as_ref());
+            }
+        }
+    }
+    textures.get(path)
+}
+
+fn folder_item_from_launcher_path(
+    path: &str,
+    folders: &[LauncherFolder],
+    filtered: &[&StartItem],
+) -> Option<FolderItem> {
+    if let Some(item) = folders
+        .iter()
+        .flat_map(|f| f.items.iter())
+        .find(|it| it.path.eq_ignore_ascii_case(path))
+    {
+        return Some(item.clone());
+    }
+    filtered.iter().find_map(|it| {
+        let p = launcher_path_for_item(it);
+        (p.eq_ignore_ascii_case(path)).then(|| FolderItem {
+            path: p,
+            title: it.name.clone(),
+        })
+    })
+}
+
+fn paint_launcher_app_cell(
+    ui: &mut egui::Ui,
+    cell_w: f32,
+    icon: f32,
+    tex: Option<&TextureHandle>,
+    title: &str,
+    sense: Sense,
+    fill: Color32,
+) -> egui::Response {
+    let cell_h = bar_logic::launcher_cell_height(icon);
+    let size = Vec2::new(cell_w, cell_h);
+    let (rect, response) = ui.allocate_exact_size(size, sense);
+    if response.hovered() {
+        ui.painter()
+            .rect_filled(rect, chrome::row_rounding(), chrome::hover());
+    }
+    let icon_center = Pos2::new(
+        rect.center().x,
+        rect.top() + bar_logic::LAUNCHER_CELL_PAD_Y + icon * 0.5,
+    );
+    let icon_rect = Rect::from_center_size(icon_center, Vec2::splat(icon));
+    if fill != Color32::TRANSPARENT {
+        ui.painter()
+            .rect_filled(icon_rect.expand(2.0), chrome::row_rounding(), fill);
+    }
+    if let Some(tex) = tex {
+        Image::new((tex.id(), Vec2::splat(icon)))
+            .fit_to_exact_size(Vec2::splat(icon))
+            .paint_at(ui, icon_rect);
+    } else {
+        let letter = title
+            .chars()
+            .next()
+            .map(|c| c.to_uppercase().to_string())
+            .unwrap_or_else(|| "•".into());
+        ui.painter().text(
+            icon_center,
+            egui::Align2::CENTER_CENTER,
+            letter,
+            FontId::proportional(22.0),
+            chrome::text(),
+        );
+    }
+    let mut job = LayoutJob::single_section(
+        title.to_string(),
+        TextFormat {
+            font_id: FontId::proportional(bar_logic::LAUNCHER_LABEL_SIZE_DIP),
+            color: chrome::text(),
+            line_height: Some(bar_logic::LAUNCHER_LABEL_LINE_DIP),
+            ..Default::default()
+        },
+    );
+    job.wrap.max_width = cell_w;
+    job.wrap.max_rows = bar_logic::LAUNCHER_LABEL_MAX_LINES;
+    job.wrap.overflow_character = Some('…');
+    job.halign = Align::Center;
+    let galley = ui.fonts(|fonts| fonts.layout_job(job));
+    let label_top = icon_center.y + icon * 0.5 + 2.0;
+    let label_pos = Pos2::new(rect.center().x, label_top);
+    let painter = ui.painter().with_clip_rect(rect);
+    painter.galley(label_pos, galley, chrome::text());
+    response
+}
+
+fn paint_folder_preview(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    folder: &LauncherFolder,
+    textures: &HashMap<String, TextureHandle>,
+    groups: &[StartGroup],
+    hidden: &[String],
+    show_hidden: bool,
+) {
+    let visible: Vec<&FolderItem> = folder
+        .items
+        .iter()
+        .filter(|item| show_hidden || !hidden_apps::contains(hidden, &item.path))
+        .collect();
+    let side = bar_logic::folder_preview_side(visible.len());
+    let cap = side.saturating_mul(side);
+    for (i, item) in visible.iter().take(cap).enumerate() {
+        let (x, y, cell) = bar_logic::folder_preview_cell_grid(
+            rect.left(),
+            rect.top(),
+            rect.width(),
+            i,
+            side,
+        );
+        let cell_rect = Rect::from_min_size(Pos2::new(x, y), Vec2::splat(cell));
+        if let Some(tex) = texture_for_path(textures, groups, &item.path) {
+            Image::new((tex.id(), Vec2::splat(cell)))
+                .fit_to_exact_size(Vec2::splat(cell))
+                .paint_at(ui, cell_rect);
+        } else {
+            let letter = item
+                .title
+                .chars()
+                .next()
+                .map(|c| c.to_uppercase().to_string())
+                .unwrap_or_else(|| "•".into());
+            ui.painter().text(
+                cell_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                letter,
+                egui::FontId::proportional((cell * 0.55).clamp(10.0, 18.0)),
+                chrome::text(),
+            );
+        }
+    }
+}
+
+fn ensure_bar_icon(
+    ctx: &egui::Context,
+    textures: &mut HashMap<String, TextureHandle>,
+    failed: &mut HashSet<String>,
+    exe: &str,
+    hwnd: isize,
+    px: i32,
+) {
+    let key = icons::texture_key(exe, hwnd);
+    if key.is_empty() || textures.contains_key(&key) || failed.contains(&key) {
+        return;
+    }
+    let hwnd_win = if hwnd == 0 {
+        HWND::default()
+    } else {
+        HWND(hwnd as *mut c_void)
+    };
+    let rgba = if exe.to_lowercase().ends_with(".lnk") {
+        icons::rgba_from_path(Path::new(exe), px)
+            .or_else(|| icons::rgba_from_window(hwnd_win, exe, px))
+    } else {
+        icons::rgba_from_window(hwnd_win, exe, px)
+            .or_else(|| icons::rgba_from_path(Path::new(exe), px))
+    };
+    match rgba.and_then(|pixels| icons::load_texture(ctx, &key, &pixels, px)) {
+        Some(texture) => {
+            textures.insert(key, texture);
+        }
+        None => {
+            failed.insert(key);
+        }
+    }
+}
+
+fn ensure_tray_icon(
+    ctx: &egui::Context,
+    textures: &mut HashMap<String, TextureHandle>,
+    icon: &TrayIcon,
+    px: i32,
+) {
+    let key = icon.texture_key();
+    if key.is_empty() || textures.contains_key(&key) {
+        return;
+    }
+    if let Some(pixels) = icon.rgba.as_ref() {
+        if let Some(texture) = icons::load_texture(ctx, &key, pixels, px) {
+            textures.insert(key, texture);
+            return;
+        }
+    }
+    let hwnd_win = if icon.hwnd == 0 {
+        HWND::default()
+    } else {
+        HWND(icon.hwnd as *mut c_void)
+    };
+    let rgba = icons::rgba_from_window(hwnd_win, &icon.exe, px)
+        .or_else(|| icons::rgba_from_path(Path::new(&icon.exe), px));
+    if let Some(pixels) = rgba {
+        if let Some(texture) = icons::load_texture(ctx, &key, &pixels, px) {
+            textures.insert(key, texture);
+        }
+    }
+}
+
+fn group_starts_with(name: &str, letter: char) -> bool {
+    name.chars()
+        .next()
+        .is_some_and(|first| first.eq_ignore_ascii_case(&letter))
 }
 
 fn load_icon_texture(ctx: &egui::Context, item: &StartItem) -> Option<TextureHandle> {
     let bytes = std::fs::read(&item.icon_path).ok()?;
     let image = image::load_from_memory(&bytes).ok()?.to_rgba8();
+    if !icons::pixels_visible(image.as_raw()) {
+        return None;
+    }
     let size = [image.width() as usize, image.height() as usize];
     let color = ColorImage::from_rgba_unmultiplied(size, image.as_raw());
     Some(ctx.load_texture(item.lnk_path.to_string_lossy(), color, TextureOptions::LINEAR))
 }
 
-fn menu_rect_bottom_left() -> Option<(i32, i32, i32, i32, f32)> {
+struct MonitorGeom {
+    monitor: RECT,
+    scale: f32,
+}
+
+fn monitor_geom(use_cursor: bool) -> Option<MonitorGeom> {
     unsafe {
         let mut cursor = POINT::default();
-        GetCursorPos(&mut cursor).ok()?;
-        let mut monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
+        let cursor_ok = match GetCursorPos(&mut cursor) {
+            Ok(()) => true,
+            Err(err) => {
+                logutil::error(&format!(
+                    "GetCursorPos failed ({err}); placing on the primary monitor"
+                ));
+                false
+            }
+        };
+        let mut monitor = if use_cursor && cursor_ok {
+            MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST)
+        } else {
+            MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY)
+        };
         let mut info = MONITORINFO {
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
             ..Default::default()
@@ -563,14 +6871,241 @@ fn menu_rect_bottom_left() -> Option<(i32, i32, i32, i32, f32)> {
         let mut dpi_y = DEFAULT_DPI;
         let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y);
         let scale = (dpi_x.max(1) as f32) / (DEFAULT_DPI as f32);
-        let width = (MENU_WIDTH_DIP * scale).round() as i32;
-        let height = (MENU_HEIGHT_DIP * scale).round() as i32;
-        if width <= 0 || height <= 0 {
-            logutil::error(&format!("menu size invalid {width}x{height} scale={scale}"));
-            return None;
+        Some(MonitorGeom {
+            monitor: info.rcMonitor,
+            scale,
+        })
+    }
+}
+
+fn apply_bar_region(hwnd: HWND, ppp: f32, edge: BarEdge, icons: &[Rect]) {
+    unsafe {
+        let mut client = RECT::default();
+        if GetClientRect(hwnd, &mut client).is_err() {
+            return;
         }
-        let work = info.rcWork;
-        Some((work.left, work.bottom - height, width, height, scale))
+        let thick = (chrome::BAR_HEIGHT_DIP * ppp).round().max(1.0) as i32;
+        let strip = match edge {
+            BarEdge::Top => RECT {
+                left: 0,
+                top: 0,
+                right: client.right,
+                bottom: thick.min(client.bottom),
+            },
+            BarEdge::Bottom => RECT {
+                left: 0,
+                top: (client.bottom - thick).max(0),
+                right: client.right,
+                bottom: client.bottom,
+            },
+            BarEdge::Left => RECT {
+                left: 0,
+                top: 0,
+                right: thick.min(client.right),
+                bottom: client.bottom,
+            },
+            BarEdge::Right => RECT {
+                left: (client.right - thick).max(0),
+                top: 0,
+                right: client.right,
+                bottom: client.bottom,
+            },
+        };
+        let mut parts = vec![(strip.left, strip.top, strip.right, strip.bottom)];
+        for icon in icons {
+            let rect = points_to_client(*icon, ppp);
+            if rect.right > rect.left && rect.bottom > rect.top {
+                parts.push((rect.left, rect.top, rect.right, rect.bottom));
+            }
+        }
+        static LAST: std::sync::Mutex<Vec<(i32, i32, i32, i32)>> =
+            std::sync::Mutex::new(Vec::new());
+        if let Ok(last) = LAST.lock() {
+            if *last == parts {
+                return;
+            }
+        }
+        let region = CreateRectRgn(strip.left, strip.top, strip.right, strip.bottom);
+        let corner = (chrome::RADIUS_ROW as f32 * ppp * 2.0).round().max(2.0) as i32;
+        for (left, top, right, bottom) in parts.iter().skip(1) {
+            let piece = CreateRoundRectRgn(*left, *top, *right, *bottom, corner, corner);
+            let _ = CombineRgn(Some(region), Some(region), Some(piece), RGN_OR);
+            let _ = DeleteObject(piece.into());
+        }
+        if SetWindowRgn(hwnd, Some(region), false) == 0 {
+            let _ = DeleteObject(region.into());
+            crate::logutil::error("SetWindowRgn failed; magnified icons stay clipped");
+            return;
+        }
+        if let Ok(mut last) = LAST.lock() {
+            *last = parts;
+        }
+    }
+}
+
+fn points_to_client(rect: Rect, ppp: f32) -> RECT {
+    let pad = 2.0;
+    RECT {
+        left: ((rect.min.x - pad) * ppp).floor() as i32,
+        top: ((rect.min.y - pad) * ppp).floor() as i32,
+        right: ((rect.max.x + pad) * ppp).ceil() as i32,
+        bottom: ((rect.max.y + pad) * ppp).ceil() as i32,
+    }
+}
+
+fn bar_geom(settings: &Settings) -> Option<(i32, i32, i32, i32, f32, RECT, RECT)> {
+    let geom = monitor_geom(settings.bar_on_cursor_monitor)?;
+    let mut bar = taskbar::bar_rect_edge(geom.monitor, geom.scale, 0.0, settings.edge);
+    bar = work_area::clip_bar_away_from_native(bar, work_area::native_taskbar_rect());
+    let width = bar.right - bar.left;
+    let height = bar.bottom - bar.top;
+    if width <= 0 || height <= 0 {
+        logutil::error(&format!("bar size invalid {width}x{height}"));
+        return None;
+    }
+    Some((
+        bar.left,
+        bar.top,
+        width,
+        height,
+        geom.scale,
+        geom.monitor,
+        bar,
+    ))
+}
+
+fn popout_rect_on_bar(
+    width_dip: f32,
+    height_dip: f32,
+    edge: BarEdge,
+    cursor_monitor: bool,
+    follow_cursor: bool,
+) -> Option<(i32, i32, i32, i32, f32)> {
+    let geom = monitor_geom(cursor_monitor)?;
+    let bar = taskbar::bar_rect_edge(geom.monitor, geom.scale, 0.0, edge);
+    let mut cursor = POINT {
+        x: (bar.left + bar.right) / 2,
+        y: (bar.top + bar.bottom) / 2,
+    };
+    if follow_cursor {
+        unsafe {
+            let _ = GetCursorPos(&mut cursor);
+        }
+    }
+    let width = (width_dip * geom.scale).round() as i32;
+    let height = (height_dip * geom.scale).round() as i32;
+    let pad = (8.0 * geom.scale).round() as i32;
+    let dock = match edge {
+        BarEdge::Bottom => bar_logic::DockEdge::Bottom,
+        BarEdge::Top => bar_logic::DockEdge::Top,
+        BarEdge::Left => bar_logic::DockEdge::Left,
+        BarEdge::Right => bar_logic::DockEdge::Right,
+    };
+    let (x, y) = bar_logic::popout_against_bar(
+        (bar.left, bar.top, bar.right, bar.bottom),
+        (
+            geom.monitor.left,
+            geom.monitor.top,
+            geom.monitor.right,
+            geom.monitor.bottom,
+        ),
+        dock,
+        (cursor.x, cursor.y),
+        width.max(1),
+        height.max(1),
+        pad,
+    );
+    Some((x, y, width, height, geom.scale))
+}
+
+fn popout_rect(
+    width_dip: f32,
+    height_dip: f32,
+    anchor: PopoutAnchor,
+    edge: BarEdge,
+    cursor_monitor: bool,
+) -> Option<(i32, i32, i32, i32, f32)> {
+    let geom = monitor_geom(cursor_monitor)?;
+    let bar = taskbar::bar_rect_edge(geom.monitor, geom.scale, 0.0, edge);
+    let width = (width_dip * geom.scale).round() as i32;
+    let height = (height_dip * geom.scale).round() as i32;
+    if width <= 0 || height <= 0 {
+        return None;
+    }
+    let pad = (12.0 * geom.scale).round() as i32;
+    let start_side = matches!(anchor, PopoutAnchor::StartLeft);
+    let (mut x, mut y) = match edge {
+        BarEdge::Bottom => {
+            let x = if start_side {
+                geom.monitor.left + pad
+            } else {
+                geom.monitor.right - width - pad
+            };
+            (x, bar.top - height)
+        }
+        BarEdge::Top => {
+            let x = if start_side {
+                geom.monitor.left + pad
+            } else {
+                geom.monitor.right - width - pad
+            };
+            (x, bar.bottom)
+        }
+        BarEdge::Left => {
+            let y = if start_side {
+                geom.monitor.top + pad
+            } else {
+                geom.monitor.bottom - height - pad
+            };
+            (bar.right, y)
+        }
+        BarEdge::Right => {
+            let y = if start_side {
+                geom.monitor.top + pad
+            } else {
+                geom.monitor.bottom - height - pad
+            };
+            (bar.left - width, y)
+        }
+    };
+    x = x.max(geom.monitor.left).min(geom.monitor.right - width);
+    y = y.max(geom.monitor.top).min(geom.monitor.bottom - height);
+    Some((x, y, width, height, geom.scale))
+}
+
+fn place_popout_hidden(pop: Option<&PopoutWin>) {
+    let Some(pop) = pop else {
+        return;
+    };
+    let (Some(hwnd), Some(pos), Some(size)) = (
+        pop.surface.hwnd(),
+        pop.surface.locked_pos,
+        pop.surface.locked_size,
+    ) else {
+        return;
+    };
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            pos.x,
+            pos.y,
+            size.width as i32,
+            size.height as i32,
+            SWP_NOACTIVATE | SWP_NOREDRAW,
+        );
+    }
+}
+
+fn suppress_window_flash(hwnd: HWND) {
+    unsafe {
+        let disabled: i32 = 1;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_TRANSITIONS_FORCEDISABLED,
+            &disabled as *const i32 as *const c_void,
+            std::mem::size_of::<i32>() as u32,
+        );
     }
 }
 
@@ -589,21 +7124,11 @@ struct GlutinWindowContext {
 }
 
 impl GlutinWindowContext {
-    unsafe fn new(event_loop: &ActiveEventLoop) -> Result<Self, String> {
+    unsafe fn new(event_loop: &ActiveEventLoop, winit_window_builder: WindowAttributes) -> Result<Self, String> {
         use glutin::context::NotCurrentGlContext as _;
         use glutin::display::GetGlDisplay as _;
         use glutin::display::GlDisplay as _;
         use glutin::prelude::GlSurface as _;
-
-        let winit_window_builder = WindowAttributes::default()
-            .with_title("LiteShell")
-            .with_inner_size(LogicalSize::new(MENU_WIDTH_DIP, MENU_HEIGHT_DIP))
-            .with_resizable(false)
-            .with_decorations(false)
-            .with_visible(false)
-            .with_window_level(WindowLevel::AlwaysOnTop)
-            .with_skip_taskbar(true)
-            .with_corner_preference(CornerPreference::Round);
 
         let config_template_builder = glutin::config::ConfigTemplateBuilder::new()
             .prefer_hardware_accelerated(None)
@@ -684,6 +7209,13 @@ impl GlutinWindowContext {
         &self.window
     }
 
+    fn make_current(&self) -> Result<(), String> {
+        use glutin::context::PossiblyCurrentGlContext as _;
+        self.gl_context
+            .make_current(&self.gl_surface)
+            .map_err(|err| format!("make_current: {err}"))
+    }
+
     fn resize(&self, physical_size: PhysicalSize<u32>) {
         let Some(width) = NonZeroU32::new(physical_size.width) else {
             return;
@@ -704,19 +7236,4 @@ impl GlutinWindowContext {
         use glutin::display::GlDisplay as _;
         self.gl_display.get_proc_address(addr)
     }
-}
-
-fn create_display(
-    event_loop: &ActiveEventLoop,
-) -> Result<(GlutinWindowContext, glow::Context), String> {
-    let glutin_window = unsafe { GlutinWindowContext::new(event_loop)? };
-    let gl = unsafe {
-        glow::Context::from_loader_function(|symbol| {
-            let Ok(cstr) = std::ffi::CString::new(symbol) else {
-                return std::ptr::null();
-            };
-            glutin_window.get_proc_address(&cstr)
-        })
-    };
-    Ok((glutin_window, gl))
 }
