@@ -10,6 +10,7 @@
 | `IShellLinkW`, іконки, `ShellExecuteW`, mutex, COM STA, DPI, `WH_KEYBOARD_LL`, steal Win, HWND 32/64 | [win32-start-menu.md](./win32-start-menu.md) |
 | Edition 2024, crate `windows` 0.61, `unsafe` межі, `HWND` як pointer | [rust-windows-rs.md](./rust-windows-rs.md) |
 | Канонічний UI: бар + окремі popout HWND (Start / Wi-Fi / Vol / BT / overflow), UserEvent, hide без #5229 | [egui-winit-menu.md](./egui-winit-menu.md) |
+| Win32 non-client paint, white caption/frame flash, `WM_NCACTIVATE`, `WM_NCPAINT`, frameless WndProc subclass | [egui-winit-menu.md](./egui-winit-menu.md) |
 | Mac Studio / Chrome OS chrome tokens | [shell-chrome.md](./shell-chrome.md) |
 | Макет тем, launcher, overflow-сітка, годинник+дата | [ui-appearance.md](./ui-appearance.md) |
 | Паритет нативного таскбару Win11 (матриця gap) | [native-taskbar-parity.md](./native-taskbar-parity.md) |
@@ -38,6 +39,7 @@ Win32 `LISTBOX`/`EDIT` попап — **невдалий обхід**, не ка
 | `IShellLinkW`, `IPersistFile`, `SHGetFileInfoW`, `DestroyIcon`, `ShellExecuteW` | win32-start-menu, rust-windows-rs |
 | `CreateMutexW`, `ERROR_ALREADY_EXISTS`, `COINIT_APARTMENTTHREADED` | win32-start-menu, rust-windows-rs |
 | `HWND_TOPMOST`, `rcMonitor` overlay, `SPI_SETWORKAREA` (наступний крок), `GetDpiForMonitor`, `set_visible`, `ControlFlow::WaitUntil`, egui `#5229` | egui-winit-menu |
+| `WM_NCACTIVATE`, `WM_NCPAINT`, caption flash, non-client frame, `install_frameless_wnd_proc`, `CallWindowProcW` | egui-winit-menu |
 | `win_key_state`, solo vs chord, `cargo test` | liteshell-plan, rust-windows-rs |
 | `IAppVisibility`, `StartMenuExperienceHost`, `Windows.UI.Core.CoreWindow` (лише start hosts), `SC_CLOSE` (не `SC_TASKLIST`, не Esc, skip LiteShell HWND) | liteshell-plan, win32-start-menu |
 | `StartGroup`, first-level Start Menu folders, A–Z jump | liteshell-plan |

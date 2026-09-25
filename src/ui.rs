@@ -1266,7 +1266,7 @@ impl ShellApp {
     fn popout_fit_limits(id: PopoutId) -> (f32, f32, f32, f32) {
         match id {
             PopoutId::Volume => (220.0, 64.0, VOLUME_WIDTH_DIP, VOLUME_HEIGHT_DIP),
-            PopoutId::TaskMenu => (220.0, 96.0, 360.0, 560.0),
+            PopoutId::TaskMenu => (220.0, 96.0, 480.0, 560.0),
             PopoutId::Wifi => (280.0, 160.0, WIFI_WIDTH_DIP, WIFI_HEIGHT_DIP),
             PopoutId::Bluetooth => (280.0, 120.0, BT_WIDTH_DIP, BT_HEIGHT_DIP),
             PopoutId::Overflow => (220.0, 80.0, OVERFLOW_WIDTH_DIP, OVERFLOW_POPOUT_HEIGHT_DIP),
@@ -6088,7 +6088,7 @@ fn paint_task_menu_actions(
     windows: &[(isize, String)],
 ) -> Option<BarCmd> {
     let mut cmd = None;
-    ui.horizontal_wrapped(|ui| {
+    ui.horizontal(|ui| {
         let pin_label = if pinned {
             loc::t("Відкріпити", "Unpin from taskbar")
         } else {

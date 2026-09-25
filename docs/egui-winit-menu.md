@@ -19,6 +19,18 @@
 - Зовнішній розмір: **ігнорувати** egui `ViewportCommand::InnerSize` / Min/Max / OuterPosition. Після `egui_glow.run` snap `min=max` до locked geom. `set_inner_size` лише при DPI/моніторі.
 - Win-клавіша: хук-потік робить `EventLoopProxy::send_event(UserEvent::ToggleMenu)`. Callback хука не логіть і не робить `SendInput`.
 
+## Win32 non-client paint і білий спалах
+
+Для запобігання caption/frame flash при активації встановлювати власний subclass WndProc **і на HWND бара, і на кожен popout HWND** одразу після створення:
+
+- Зберігати попередню процедуру вікна окремо для кожного HWND; для всіх інших повідомлень передавати керування через `CallWindowProcW`.
+- `WM_NCACTIVATE` обробляти локально й повертати `LRESULT(1)`, не передаючи повідомлення попередній процедурі.
+- `WM_NCPAINT` обробляти локально й повертати `LRESULT(0)`, не малюючи неклієнтську область.
+- Не змінювати `GWL_STYLE`/`WS_CAPTION` та інші frame bits, не викликати `SetWindowPos(..., SWP_FRAMECHANGED)` для виправлення спалаху. Така зміна стилів створює видиму рамку й не є допустимою реалізацією.
+- Залишати frameless-конфігурацію winit (`decorations(false)`) та встановлення subclass під час створення вікон; не встановлювати його повторно при кожному show.
+
+Канонічна реалізація: `install_frameless_wnd_proc` / `frameless_wnd_proc` у `src/ui.rs`. Будь-які зміни цього контракту перевіряти на барі й popout окремо: біла рамка не повинна з'являтися ні при відкритті меню, ні при втраті/поверненні активації бару.
+
 ## Вигляд (Start + taskbar v1)
 
 Темний flyout ~480×640 DIP, низ-ліво **над баром** (не поверх нього). DPI `GetDpiForMonitor` / 96. Без OS chrome (`decorations(false)`, `skip_taskbar`, rounded corners). Пошук, A–Z jump, групи `CollapsingHeader`. Escape / втрата фокусу flyout після `saw_focus` / повторна Win — hide flyout.
