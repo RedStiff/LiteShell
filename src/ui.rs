@@ -19,7 +19,7 @@ use egui::{
 use glow::HasContext as _;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::core::{GUID, PCWSTR};
-use windows::Win32::Foundation::{HWND, POINT, RECT};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_TRANSITIONS_FORCEDISABLED};
 use windows::Win32::Graphics::Gdi::{
     CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, GetMonitorInfoW, MonitorFromPoint,
@@ -28,9 +28,10 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClientRect, GetCursorPos, GetForegroundWindow, SetForegroundWindow, SetWindowPos,
-    HWND_TOPMOST,
-    SWP_NOACTIVATE, SWP_NOREDRAW, SWP_SHOWWINDOW, SW_SHOWNORMAL,
+    CallWindowProcW, DefWindowProcW, GetClientRect, GetCursorPos, GetForegroundWindow,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, HWND_TOPMOST, GWLP_WNDPROC,
+    SWP_NOACTIVATE, SWP_NOREDRAW, SWP_SHOWWINDOW, SW_SHOWNORMAL, WM_NCACTIVATE, WM_NCPAINT,
+    WNDPROC,
 };
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
@@ -595,6 +596,7 @@ impl ShellApp {
                 match bar.hwnd() {
                     Some(hwnd) => {
                         suppress_window_flash(hwnd);
+                        install_frameless_wnd_proc(hwnd);
                         logutil::info(&format!("ui bar hwnd={:?}", hwnd.0));
                     }
                     None => logutil::error("ui bar window has no Win32 HWND"),
@@ -727,6 +729,7 @@ impl ShellApp {
                 match surface.hwnd() {
                     Some(hwnd) => {
                         suppress_window_flash(hwnd);
+                        install_frameless_wnd_proc(hwnd);
                         logutil::info(&format!("ui {title} hwnd={:?}", hwnd.0));
                     }
                     None => logutil::error(&format!("ui {title} has no Win32 HWND")),
@@ -7106,6 +7109,63 @@ fn suppress_window_flash(hwnd: HWND) {
             &disabled as *const i32 as *const c_void,
             std::mem::size_of::<i32>() as u32,
         );
+    }
+}
+
+static FRAMELESS_WNDPROC_ORIG: std::sync::Mutex<Vec<(isize, isize)>> =
+    std::sync::Mutex::new(Vec::new());
+
+unsafe extern "system" fn frameless_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let original = FRAMELESS_WNDPROC_ORIG
+        .lock()
+        .ok()
+        .and_then(|entries| {
+            entries
+                .iter()
+                .find(|(window, _)| *window == hwnd.0 as isize)
+                .map(|(_, proc)| *proc)
+        });
+    let Some(original) = original else {
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    };
+
+    if msg == WM_NCACTIVATE {
+        return LRESULT(1);
+    }
+    if msg == WM_NCPAINT {
+        return LRESULT(0);
+    }
+
+    let original: WNDPROC = unsafe { std::mem::transmute(original) };
+    unsafe { CallWindowProcW(original, hwnd, msg, wparam, lparam) }
+}
+
+fn install_frameless_wnd_proc(hwnd: HWND) {
+    let key = hwnd.0 as isize;
+    if FRAMELESS_WNDPROC_ORIG
+        .lock()
+        .map(|entries| entries.iter().any(|(window, _)| *window == key))
+        .unwrap_or(true)
+    {
+        return;
+    }
+
+    unsafe {
+        let previous = SetWindowLongPtrW(
+            hwnd,
+            GWLP_WNDPROC,
+            frameless_wnd_proc as *const () as isize,
+        );
+        if previous != 0 {
+            if let Ok(mut entries) = FRAMELESS_WNDPROC_ORIG.lock() {
+                entries.push((key, previous));
+            }
+        }
     }
 }
 

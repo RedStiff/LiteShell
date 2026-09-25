@@ -1,0 +1,32 @@
+[2026-09-25 21:43:00] === LiteShell Popout White Flash Autotest Started ===
+[2026-09-25 21:43:00] TEST 1: Build verification
+[2026-09-25 21:43:01] PASS: Build succeeded
+[2026-09-25 21:43:01] TEST 2: Verify strip_window_caption in source
+[2026-09-25 21:43:01] PASS: strip_window_caption function exists
+[2026-09-25 21:43:01] TEST 3: Verify set_client_region in source
+[2026-09-25 21:43:01] PASS: set_client_region function exists
+[2026-09-25 21:43:01] TEST 4: Verify SetWindowPos with SWP_NOREDRAW
+[2026-09-25 21:43:01] PASS: SetWindowPos with SWP_NOREDRAW found
+[2026-09-25 21:43:01] TEST 5: Verify make_popout calls set_client_region
+[2026-09-25 21:43:01] PASS: set_client_region called in make_popout
+[2026-09-25 21:43:01] TEST 6: Verify present_popout calls set_client_region
+[2026-09-25 21:43:01] FAIL: set_client_region not called in present_popout
+[2026-09-25 21:43:01] === Autotest Summary ===
+[2026-09-25 21:43:01] Results: 5/6 tests passed
+[2026-09-25 21:43:01] === Autotest Completed ===
+[2026-09-25 21:43:11] === LiteShell Popout White Flash Autotest Started ===
+[2026-09-25 21:43:11] TEST 1: Build verification
+[2026-09-25 21:43:11] PASS: Build succeeded
+[2026-09-25 21:43:11] TEST 2: Verify strip_window_caption in source
+[2026-09-25 21:43:11] PASS: strip_window_caption function exists
+[2026-09-25 21:43:11] TEST 3: Verify set_client_region in source
+[2026-09-25 21:43:11] PASS: set_client_region function exists
+[2026-09-25 21:43:11] TEST 4: Verify SetWindowPos with SWP_NOREDRAW
+[2026-09-25 21:43:11] PASS: SetWindowPos with SWP_NOREDRAW found
+[2026-09-25 21:43:11] TEST 5: Verify make_popout calls set_client_region
+[2026-09-25 21:43:11] PASS: set_client_region called in make_popout
+[2026-09-25 21:43:11] TEST 6: Verify present_popout calls set_client_region
+[2026-09-25 21:43:11] PASS: set_client_region called in present_popout (line 1188)
+[2026-09-25 21:43:11] === Autotest Summary ===
+[2026-09-25 21:43:11] Results: 6/6 tests passed
+[2026-09-25 21:43:11] === Autotest Completed ===
