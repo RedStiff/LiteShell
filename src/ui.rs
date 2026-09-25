@@ -30,8 +30,8 @@ use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, DefWindowProcW, GetClientRect, GetCursorPos, GetForegroundWindow,
     SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, HWND_TOPMOST, GWLP_WNDPROC,
-    SWP_NOACTIVATE, SWP_NOREDRAW, SWP_SHOWWINDOW, SW_SHOWNORMAL, WM_NCACTIVATE, WM_NCPAINT,
-    WNDPROC,
+    SWP_NOACTIVATE, SWP_NOREDRAW, SWP_SHOWWINDOW, SW_SHOWNORMAL, WM_ERASEBKGND, WM_NCACTIVATE,
+    WM_NCPAINT, WNDPROC,
 };
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
@@ -1140,6 +1140,7 @@ impl ShellApp {
         }
         let locked = self.lock_popout_geom(id);
         place_popout_hidden(self.popout(id));
+        self.sync_popout_surface(id);
         let before = self
             .popout(id)
             .map(|pop| (pop.width_dip, pop.height_dip));
@@ -1148,6 +1149,9 @@ impl ShellApp {
             .popout(id)
             .map(|pop| (pop.width_dip, pop.height_dip));
         if before != after {
+            self.lock_popout_geom(id);
+            place_popout_hidden(self.popout(id));
+            self.sync_popout_surface(id);
             self.redraw_popout(id, event_loop);
         }
         place_popout_hidden(self.popout(id));
@@ -1155,7 +1159,12 @@ impl ShellApp {
             let window = pop.surface.window();
             window.set_window_level(WindowLevel::AlwaysOnTop);
             window.set_visible(true);
-            if take_focus {
+        }
+        self.sync_popout_surface(id);
+        self.redraw_popout(id, event_loop);
+        if take_focus {
+            if let Some(pop) = self.popout(id) {
+                let window = pop.surface.window();
                 if let Some(hwnd) = pop.surface.hwnd() {
                     unsafe {
                         let _ = SetForegroundWindow(hwnd);
@@ -2076,6 +2085,15 @@ impl ShellApp {
             PopoutId::Start => self.redraw_start(event_loop),
             PopoutId::Overflow => self.redraw_status_popout(id, event_loop),
             _ => self.redraw_status_popout(id, event_loop),
+        }
+    }
+
+    fn sync_popout_surface(&mut self, id: PopoutId) {
+        let Some(size) = self.popout(id).and_then(|pop| pop.surface.locked_size) else {
+            return;
+        };
+        if let Some(pop) = self.popout_mut(id) {
+            pop.surface.resize(size);
         }
     }
 
@@ -7177,6 +7195,9 @@ unsafe extern "system" fn frameless_wnd_proc(
     }
     if msg == WM_NCPAINT {
         return LRESULT(0);
+    }
+    if msg == WM_ERASEBKGND {
+        return LRESULT(1);
     }
 
     let original: WNDPROC = unsafe { std::mem::transmute(original) };
