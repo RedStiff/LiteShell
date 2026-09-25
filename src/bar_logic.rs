@@ -23,7 +23,7 @@ pub const HOVER_SCALE_EXTRA: f32 = 0.12;
 pub const WAVE_FOCUS_SCALE: f32 = 2.0;
 pub const WAVE_SIDE_SCALE: f32 = 1.5;
 pub const WAVE_SIDE_SPAN: i32 = 2;
-pub const WAVE_ANIM_SECS: f32 = 0.16;
+pub const WAVE_ANIM_SECS: f32 = 0.22;
 /// Room past the 2× tile for the name drawn outside the bar.
 pub const WAVE_CAPTION_DIP: f32 = 200.0;
 pub const CHROMEOS_RUNNING_BAR_W: f32 = 16.0;
@@ -742,6 +742,12 @@ pub fn wave_target(index: usize, center: Option<usize>) -> f32 {
         Some(center) => wave_scale(index as i32 - center as i32),
         None => 1.0,
     }
+}
+
+pub fn wave_eased_value(from: f32, to: f32, progress: f32) -> f32 {
+    let t = progress.clamp(0.0, 1.0);
+    let eased = t * t * (3.0 - 2.0 * t);
+    from + (to - from) * eased
 }
 
 /// Along-bar and cross-bar both follow the scale, so a 2× icon can leave the bar strip.
@@ -1529,6 +1535,14 @@ mod tests {
             expand_bar_inward(0, 900, 100, 48, 24, DockEdge::Bottom),
             (0, 876, 100, 72)
         );
+    }
+
+    #[test]
+    fn wave_easing_has_soft_start_and_end() {
+        assert_eq!(wave_eased_value(1.0, 2.0, 0.0), 1.0);
+        assert!((wave_eased_value(1.0, 2.0, 0.25) - 1.15625).abs() < 0.001);
+        assert_eq!(wave_eased_value(1.0, 2.0, 1.0), 2.0);
+        assert!((wave_eased_value(2.0, 1.0, 0.25) - 1.84375).abs() < 0.001);
     }
 
     #[test]

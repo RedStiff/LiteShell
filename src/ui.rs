@@ -3917,6 +3917,45 @@ fn paint_bar_horizontal(
     }
 }
 
+#[derive(Clone, Copy)]
+struct WaveAnimation {
+    from: f32,
+    to: f32,
+    started_at: f64,
+}
+
+impl WaveAnimation {
+    fn value_at(self, now: f64) -> f32 {
+        let progress = ((now - self.started_at) / f64::from(bar_logic::WAVE_ANIM_SECS)) as f32;
+        bar_logic::wave_eased_value(self.from, self.to, progress)
+    }
+}
+
+fn animate_wave_scale(ui: &egui::Ui, id: Id, target: f32) -> f32 {
+    let now = ui.ctx().input(|input| input.time);
+    let mut animation = ui
+        .memory(|memory| memory.data.get_temp::<WaveAnimation>(id))
+        .unwrap_or(WaveAnimation {
+            from: 1.0,
+            to: target,
+            started_at: now,
+        });
+    let current = animation.value_at(now);
+    if animation.to != target {
+        animation = WaveAnimation {
+            from: current,
+            to: target,
+            started_at: now,
+        };
+    }
+    let value = animation.value_at(now);
+    if value != target {
+        ui.ctx().request_repaint();
+    }
+    ui.memory_mut(|memory| memory.data.insert_temp(id, animation));
+    value
+}
+
 fn paint_slot_strip(
     ui: &mut egui::Ui,
     slots: &[BarSlot],
@@ -3951,10 +3990,10 @@ fn paint_slot_strip(
             for (index, slot) in slots.iter().enumerate() {
                 let icon_only = slot.pinned || !settings.show_labels;
                 let target = bar_logic::wave_target(index, center);
-                let scale = ui.ctx().animate_value_with_time(
+                let scale = animate_wave_scale(
+                    ui,
                     Id::new(("task-wave", slot.hwnd, slot.exe.as_str())),
                     target,
-                    bar_logic::WAVE_ANIM_SECS,
                 );
                 if let Some(next) =
                     paint_task_button(
@@ -3988,10 +4027,10 @@ fn paint_slot_strip(
             for (index, slot) in slots.iter().enumerate() {
                 let icon_only = slot.pinned || !settings.show_labels;
                 let target = bar_logic::wave_target(index, center);
-                let scale = ui.ctx().animate_value_with_time(
+                let scale = animate_wave_scale(
+                    ui,
                     Id::new(("task-wave", slot.hwnd, slot.exe.as_str())),
                     target,
-                    bar_logic::WAVE_ANIM_SECS,
                 );
                 if let Some(next) =
                     paint_task_button(
@@ -4019,11 +4058,10 @@ fn paint_slot_strip(
         });
     }
     let hovered_now = ui.memory(|m| m.data.get_temp::<usize>(Id::new("task-wave-hover-now")));
-    let pointer_here = ui.rect_contains_pointer(ui.max_rect());
     ui.memory_mut(|m| {
         if let Some(index) = hovered_now {
             m.data.insert_temp(Id::new("task-wave-hover"), index);
-        } else if !pointer_here {
+        } else {
             m.data.remove::<usize>(Id::new("task-wave-hover"));
         }
     });
