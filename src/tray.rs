@@ -7,7 +7,7 @@ use std::sync::{Mutex, OnceLock};
 
 use windows::core::{w, GUID, HRESULT, Interface, IUnknown, PWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
+use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL};
 use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{
@@ -17,13 +17,25 @@ use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_VM_OPERATION, PROCESS_VM_READ,
 };
 use windows::Win32::UI::Controls::{TBBUTTON, TB_BUTTONCOUNT, TB_GETBUTTON, TB_GETBUTTONTEXTW, TB_GETITEMRECT};
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW, HKEY_CURRENT_USER, KEY_READ,
+    RRF_RT_REG_BINARY, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, HKEY,
+};
+use windows::Win32::UI::Shell::{
+    Shell_NotifyIconGetRect, SHGetKnownFolderPath, KF_FLAG_DEFAULT, NOTIFYICONIDENTIFIER,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN,
+    MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE, MOUSEINPUT,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CopyIcon, CreateWindowExW, DefWindowProcW, DestroyIcon, FindWindowExW, FindWindowW,
-    GetCursorPos, GetWindowRect, GetWindowThreadProcessId, PostMessageW, RegisterClassW,
-    RegisterWindowMessageW, SendMessageW, SendNotifyMessageW, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, CW_USEDEFAULT, GWLP_USERDATA, HICON, HMENU, HWND_BROADCAST,
-    HWND_TOPMOST, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_SHOWNOACTIVATE, WINDOW_EX_STYLE, WM_COPYDATA,
-    WM_CREATE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_NCCREATE, WM_USER, WNDCLASSW, WS_POPUP,
+    GetCursorPos, GetSystemMetrics, GetWindowRect, GetWindowThreadProcessId, PostMessageW,
+    RegisterClassW, RegisterWindowMessageW, SendMessageW, SendNotifyMessageW, SetCursorPos,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, CW_USEDEFAULT, GWLP_USERDATA, HICON, HMENU,
+    HWND_BROADCAST, HWND_TOPMOST, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_SHOWWINDOW,
+    SW_SHOWNOACTIVATE, WINDOW_EX_STYLE, WM_COPYDATA, WM_CREATE, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_NCCREATE, WM_USER, WNDCLASSW, WS_POPUP,
 };
 
 use crate::icons;
@@ -39,8 +51,17 @@ const NIF_TIP: u32 = 4;
 const COPYDATA_TRAY: usize = 1;
 const TRAY_MAGIC: u32 = 0x3475_3423;
 const CLSID_TRAY_NOTIFY: GUID = GUID::from_u128(0x25DEAD04_1EAC_4911_9E3A_AD0A4AB560FD);
-const IID_ITRAY_NOTIFY: GUID = GUID::from_u128(0xD782CCBA_AFB0_43F1_94DB_FDA3779EACCB);
-const IID_INOTIFICATION_CB: GUID = GUID::from_u128(0xFB852B2C_6BAD_4605_9551_F15F87830935);
+/// Legacy ITrayNotify (pre-Win8). Unused on Win11 but kept as fallback.
+const IID_ITRAY_NOTIFY_LEGACY: GUID = GUID::from_u128(0xFB852B2C_6BAD_4605_9551_F15F87830935);
+/// ITrayNotify since Windows 8 (RegisterCallback + cookie).
+const IID_ITRAY_NOTIFY_WIN8: GUID = GUID::from_u128(0xD133CE13_3537_48BA_93A7_AFCD5D2053B4);
+/// Callback interface Explorer invokes with each NOTIFYITEM.
+const IID_INOTIFICATION_CB: GUID = GUID::from_u128(0xD782CCBA_AFB0_43F1_94DB_FDA3779EACCB);
+
+const PREFERENCE_SHOW_WHEN_ACTIVE: u32 = 0;
+#[allow(dead_code)]
+const PREFERENCE_SHOW_NEVER: u32 = 1;
+const PREFERENCE_SHOW_ALWAYS: u32 = 2;
 
 fn com_icons() -> &'static Mutex<HashMap<(isize, u32), TrayIcon>> {
     static MAP: OnceLock<Mutex<HashMap<(isize, u32), TrayIcon>>> = OnceLock::new();
@@ -52,6 +73,9 @@ fn host_icons() -> &'static Mutex<HashMap<(isize, u32), TrayIcon>> {
     MAP.get_or_init(|| Mutex::new(HashMap::new()))
 }
 static HOST_HWND: AtomicIsize = AtomicIsize::new(0);
+static TRAY_OBJ: AtomicIsize = AtomicIsize::new(0);
+static TRAY_COOKIE: AtomicU32 = AtomicU32::new(0);
+static LAST_LIST_LOG: AtomicU32 = AtomicU32::new(u32::MAX);
 
 pub fn host_hwnd() -> isize {
     HOST_HWND.load(Ordering::Relaxed)
@@ -74,6 +98,11 @@ pub struct TrayIcon {
     pub uid: u32,
     pub callback: u32,
     pub rgba: Option<Vec<u8>>,
+    /// Explorer NOTIFYITEM.dwPreference (0 when inactive, 1 never, 2 always).
+    pub preference: u32,
+    pub guid: GUID,
+    /// Screen rect from Shell_NotifyIconGetRect when available.
+    pub click_rect: Option<(i32, i32, i32, i32)>,
     #[allow(dead_code)]
     pub source: &'static str,
 }
@@ -88,6 +117,41 @@ impl TrayIcon {
             format!("tray-i:{}:{}", self.toolbar, self.index)
         }
     }
+
+    /// Stable id for "show on taskbar corner" preference.
+    pub fn pin_key(&self) -> String {
+        if self.guid != GUID::default() {
+            let g = self.guid;
+            return format!(
+                "guid:{:08x}-{:04x}-{:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+                g.data1,
+                g.data2,
+                g.data3,
+                g.data4[0],
+                g.data4[1],
+                g.data4[2],
+                g.data4[3],
+                g.data4[4],
+                g.data4[5],
+                g.data4[6],
+                g.data4[7]
+            );
+        }
+        if !self.exe.is_empty() {
+            return self.exe.to_ascii_lowercase();
+        }
+        if self.hwnd != 0 {
+            return format!("hwnd:{}:{}", self.hwnd, self.uid);
+        }
+        if !self.title.is_empty() {
+            return format!("title:{}", self.title.to_ascii_lowercase());
+        }
+        self.texture_key()
+    }
+
+    pub fn shown_on_taskbar(&self) -> bool {
+        self.preference == PREFERENCE_SHOW_ALWAYS
+    }
 }
 
 pub fn start() {
@@ -99,14 +163,14 @@ pub fn start() {
 
 pub fn list_notify_icons() -> Vec<TrayIcon> {
     start();
-    let mut merged: HashMap<(isize, u32), TrayIcon> = HashMap::new();
+    let mut by_key: HashMap<(isize, u32), TrayIcon> = HashMap::new();
     let mut toolbar_count = 0usize;
     for toolbar in find_tray_toolbars() {
         match read_toolbar_icons(toolbar) {
             Ok(found) => {
                 toolbar_count += found.len();
                 for icon in found {
-                    merged.insert(icon_key(&icon), icon);
+                    by_key.insert(icon_key(&icon), icon);
                 }
             }
             Err(err) => logutil::info(&format!(
@@ -118,17 +182,129 @@ pub fn list_notify_icons() -> Vec<TrayIcon> {
     let com = com_icons().lock().map(|m| m.clone()).unwrap_or_default();
     let host = host_icons().lock().map(|m| m.clone()).unwrap_or_default();
     for (key, icon) in com.iter().chain(host.iter()) {
-        merged.entry(*key).or_insert_with(|| icon.clone());
+        by_key.entry(*key).or_insert_with(|| icon.clone());
     }
-    let icons: Vec<TrayIcon> = merged.into_values().collect();
-    logutil::info(&format!(
-        "tray icons total={} toolbar={} com={} host={}",
-        icons.len(),
-        toolbar_count,
-        com.len(),
-        host.len()
-    ));
+    let registry = list_from_notify_settings();
+    let registry_count = registry.len();
+    // Stable order: UIOrderList (registry), then remaining live sources sorted by title.
+    let mut icons = Vec::with_capacity(by_key.len().max(registry_count));
+    let mut seen = HashMap::<(isize, u32), ()>::new();
+    for mut icon in registry {
+        let key = icon_key(&icon);
+        if let Some(existing) = by_key.remove(&key) {
+            if icon.rgba.is_none() {
+                icon.rgba = existing.rgba;
+            }
+            if icon.hwnd == 0 {
+                icon.hwnd = existing.hwnd;
+            }
+            if icon.callback == 0 {
+                icon.callback = existing.callback;
+            }
+            if icon.toolbar == 0 {
+                icon.toolbar = existing.toolbar;
+                icon.index = existing.index;
+            }
+        }
+        seen.insert(key, ());
+        icons.push(icon);
+    }
+    let mut rest: Vec<TrayIcon> = by_key
+        .into_values()
+        .filter(|icon| {
+            let key = icon_key(icon);
+            !seen.contains_key(&key)
+                && (icon.hwnd != 0
+                    || icon.toolbar != 0
+                    || icon.click_rect.is_some()
+                    || icon.guid != GUID::default()
+                    || icon.rgba.is_some())
+        })
+        .collect();
+    rest.sort_by(|a, b| {
+        a.title
+            .to_ascii_lowercase()
+            .cmp(&b.title.to_ascii_lowercase())
+            .then_with(|| a.pin_key().cmp(&b.pin_key()))
+    });
+    icons.extend(rest);
+    let fingerprint = (icons.len() as u32)
+        .wrapping_mul(1009)
+        .wrapping_add(toolbar_count as u32)
+        .wrapping_mul(17)
+        .wrapping_add(com.len() as u32)
+        .wrapping_mul(13)
+        .wrapping_add(host.len() as u32)
+        .wrapping_mul(11)
+        .wrapping_add(registry_count as u32);
+    if LAST_LIST_LOG.swap(fingerprint, Ordering::Relaxed) != fingerprint {
+        logutil::info(&format!(
+            "tray icons total={} toolbar={} com={} host={} registry={}",
+            icons.len(),
+            toolbar_count,
+            com.len(),
+            host.len(),
+            registry_count
+        ));
+    }
     icons
+}
+
+/// Toggle Explorer "show on taskbar" preference for a NotifyIcon.
+pub fn set_corner_preference(icon: &TrayIcon, show_always: bool) -> bool {
+    start();
+    let obj = TRAY_OBJ.load(Ordering::Relaxed);
+    if obj == 0 {
+        return false;
+    }
+    let preference = if show_always {
+        PREFERENCE_SHOW_ALWAYS
+    } else {
+        PREFERENCE_SHOW_WHEN_ACTIVE
+    };
+    let mut item = NotifyItem {
+        psz_exe: PWSTR::null(),
+        psz_tip: PWSTR::null(),
+        hicon: HICON::default(),
+        hwnd: HWND(icon.hwnd as *mut core::ffi::c_void),
+        dw_preference: preference,
+        uid: icon.uid,
+        guid: icon.guid,
+    };
+    let exe_wide: Vec<u16> = if icon.exe.is_empty() {
+        Vec::new()
+    } else {
+        icon.exe.encode_utf16().chain(std::iter::once(0)).collect()
+    };
+    if !exe_wide.is_empty() {
+        item.psz_exe = PWSTR(exe_wide.as_ptr() as *mut u16);
+    }
+    unsafe {
+        let vtbl = *(obj as *mut *mut usize);
+        // Win8: RegisterCallback=3, UnregisterCallback=4, SetPreference=5
+        type SetPreference =
+            unsafe extern "system" fn(*mut core::ffi::c_void, *const NotifyItem) -> HRESULT;
+        let set_pref: SetPreference = std::mem::transmute(*vtbl.add(5));
+        let hr = set_pref(obj as *mut core::ffi::c_void, &item);
+        if hr.is_err() {
+            // Legacy: RegisterCallback=3, SetPreference=4
+            let set_legacy: SetPreference = std::mem::transmute(*vtbl.add(4));
+            let hr2 = set_legacy(obj as *mut core::ffi::c_void, &item);
+            if hr2.is_err() {
+                logutil::info(&format!(
+                    "tray SetPreference failed hr={hr:?} hr2={hr2:?} title={}",
+                    icon.title
+                ));
+                return false;
+            }
+        }
+    }
+    if let Ok(mut guard) = com_icons().lock() {
+        if let Some(entry) = guard.get_mut(&icon_key(icon)) {
+            entry.preference = preference;
+        }
+    }
+    true
 }
 
 /// Optional: show Explorer overflow when present. Not used by default — Win11 XAML
@@ -176,6 +352,19 @@ pub fn click_notify_icon(icon: &TrayIcon) {
         click_toolbar(icon);
         return;
     }
+    // Prefer clicking Explorer's live icon at its screen rect (Win11 XAML tray).
+    let rect = icon.click_rect.or_else(|| {
+        let (_, rect, _) = probe_notify_icon(&icon.guid, icon.uid, &icon.exe);
+        rect
+    });
+    if let Some(rect) = rect {
+        click_screen_rect(rect);
+        logutil::info(&format!(
+            "tray click rect {:?} title={}",
+            rect, icon.title
+        ));
+        return;
+    }
     if icon.hwnd == 0 {
         return;
     }
@@ -185,16 +374,31 @@ pub fn click_notify_icon(icon: &TrayIcon) {
     } else {
         WM_USER
     };
+    const NIN_SELECT: u32 = WM_USER + 0;
     unsafe {
-        let _ = PostMessageW(Some(hwnd), msg, WPARAM(icon.uid as usize), LPARAM(WM_LBUTTONUP as isize));
         let _ = PostMessageW(
             Some(hwnd),
             msg,
             WPARAM(icon.uid as usize),
-            LPARAM((WM_USER + 0) as isize),
+            LPARAM(WM_LBUTTONDOWN as isize),
+        );
+        let _ = PostMessageW(
+            Some(hwnd),
+            msg,
+            WPARAM(icon.uid as usize),
+            LPARAM(WM_LBUTTONUP as isize),
+        );
+        let _ = PostMessageW(
+            Some(hwnd),
+            msg,
+            WPARAM(icon.uid as usize),
+            LPARAM(NIN_SELECT as isize),
         );
     }
-    logutil::info(&format!("tray click hwnd={} uid={} title={}", icon.hwnd, icon.uid, icon.title));
+    logutil::info(&format!(
+        "tray click hwnd={} uid={} title={}",
+        icon.hwnd, icon.uid, icon.title
+    ));
 }
 
 fn click_toolbar(icon: &TrayIcon) {
@@ -333,6 +537,9 @@ fn read_toolbar_icons(toolbar: HWND) -> Result<Vec<TrayIcon>, String> {
                 uid: tray.uid,
                 callback: tray.callback,
                 rgba: None,
+                preference: PREFERENCE_SHOW_WHEN_ACTIVE,
+                guid: GUID::default(),
+                click_rect: None,
                 source: "toolbar",
             });
         }
@@ -440,8 +647,425 @@ struct TrayData {
 fn icon_key(icon: &TrayIcon) -> (isize, u32) {
     if icon.hwnd != 0 {
         (icon.hwnd, icon.uid)
+    } else if icon.guid != GUID::default() {
+        (guid_to_key(&icon.guid), 1)
+    } else if !icon.exe.is_empty() && icon.uid != 0 {
+        (exe_to_key(&icon.exe), icon.uid)
     } else {
         (icon.toolbar, icon.index as u32)
+    }
+}
+
+fn guid_to_key(guid: &GUID) -> isize {
+    let mut h = guid.data1 as u64;
+    h = h.wrapping_mul(0x1000_0001).wrapping_add(guid.data2 as u64);
+    h = h.wrapping_mul(0x1000_0001).wrapping_add(guid.data3 as u64);
+    for b in guid.data4 {
+        h = h.wrapping_mul(31).wrapping_add(b as u64);
+    }
+    h as isize
+}
+
+fn exe_to_key(exe: &str) -> isize {
+    let mut h = 0u64;
+    for b in exe.to_ascii_lowercase().bytes() {
+        h = h.wrapping_mul(31).wrapping_add(b as u64);
+    }
+    h as isize
+}
+
+fn list_from_notify_settings() -> Vec<TrayIcon> {
+    unsafe {
+        let mut root = HKEY::default();
+        let path = w!("Control Panel\\NotifyIconSettings");
+        if RegOpenKeyExW(HKEY_CURRENT_USER, path, Some(0), KEY_READ, &mut root).is_err() {
+            return Vec::new();
+        }
+        let order = read_ui_order_list(root);
+        let mut by_key: HashMap<String, TrayIcon> = HashMap::new();
+        let mut index = 0u32;
+        loop {
+            let mut name_buf = [0u16; 64];
+            let mut name_len = name_buf.len() as u32;
+            let status = RegEnumKeyExW(
+                root,
+                index,
+                Some(windows::core::PWSTR(name_buf.as_mut_ptr())),
+                &mut name_len,
+                None,
+                None,
+                None,
+                None,
+            );
+            if status.is_err() {
+                break;
+            }
+            index += 1;
+            let key_name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
+            let mut sub = HKEY::default();
+            if RegOpenKeyExW(
+                root,
+                windows::core::PCWSTR(name_buf.as_ptr()),
+                Some(0),
+                KEY_READ,
+                &mut sub,
+            )
+            .is_err()
+            {
+                continue;
+            }
+            let exe_raw = reg_sz(sub, w!("ExecutablePath")).unwrap_or_default();
+            let exe = resolve_notify_exe_path(&exe_raw);
+            let tip = reg_sz(sub, w!("InitialTooltip")).unwrap_or_default();
+            let guid = reg_sz(sub, w!("IconGuid"))
+                .and_then(|s| parse_guid(&s))
+                .unwrap_or_default();
+            let uid = reg_dword(sub, w!("UID")).unwrap_or(0);
+            let promoted = reg_dword(sub, w!("IsPromoted")).unwrap_or(0) == 1;
+            let snapshot = reg_binary(sub, w!("IconSnapshot"));
+            let _ = RegCloseKey(sub);
+
+            let (running, click_rect, hwnd) = probe_notify_icon(&guid, uid, &exe);
+            // Skip stale history entries that are not live and not promoted.
+            if !running && !promoted {
+                continue;
+            }
+
+            let rgba = snapshot.as_deref().and_then(png_bytes_to_rgba);
+            let title = if !tip.is_empty() {
+                tip
+            } else {
+                std::path::Path::new(&exe)
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| format!("Tray {key_name}"))
+            };
+            by_key.insert(
+                key_name,
+                TrayIcon {
+                    title,
+                    exe,
+                    toolbar: 0,
+                    index: 0,
+                    hwnd,
+                    uid,
+                    callback: 0,
+                    rgba,
+                    preference: if promoted {
+                        PREFERENCE_SHOW_ALWAYS
+                    } else {
+                        PREFERENCE_SHOW_WHEN_ACTIVE
+                    },
+                    guid,
+                    click_rect,
+                    source: "registry",
+                },
+            );
+        }
+        let _ = RegCloseKey(root);
+        let mut icons = Vec::with_capacity(by_key.len());
+        if !order.is_empty() {
+            for key in &order {
+                if let Some(icon) = by_key.remove(key) {
+                    icons.push(icon);
+                }
+            }
+        }
+        let mut rest: Vec<_> = by_key.into_values().collect();
+        rest.sort_by(|a, b| {
+            a.title
+                .to_ascii_lowercase()
+                .cmp(&b.title.to_ascii_lowercase())
+                .then_with(|| a.pin_key().cmp(&b.pin_key()))
+        });
+        icons.extend(rest);
+        icons
+    }
+}
+
+fn read_ui_order_list(root: HKEY) -> Vec<String> {
+    let Some(bytes) = reg_binary(root, w!("UIOrderList")) else {
+        return Vec::new();
+    };
+    bytes
+        .chunks_exact(8)
+        .map(|chunk| {
+            let mut arr = [0u8; 8];
+            arr.copy_from_slice(chunk);
+            u64::from_le_bytes(arr).to_string()
+        })
+        .collect()
+}
+
+fn reg_sz(key: HKEY, name: windows::core::PCWSTR) -> Option<String> {
+    unsafe {
+        let mut size = 0u32;
+        let mut kind = windows::Win32::System::Registry::REG_VALUE_TYPE::default();
+        if RegGetValueW(
+            key,
+            None,
+            name,
+            RRF_RT_REG_SZ,
+            Some(&mut kind),
+            None,
+            Some(&mut size),
+        )
+        .is_err()
+            || size < 2
+        {
+            return None;
+        }
+        let mut buf = vec![0u16; (size as usize / 2).max(1)];
+        let mut byte_size = (buf.len() * 2) as u32;
+        if RegGetValueW(
+            key,
+            None,
+            name,
+            RRF_RT_REG_SZ,
+            Some(&mut kind),
+            Some(buf.as_mut_ptr() as *mut core::ffi::c_void),
+            Some(&mut byte_size),
+        )
+        .is_err()
+        {
+            return None;
+        }
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        let text = String::from_utf16_lossy(&buf[..end]).trim().to_string();
+        if text.is_empty() {
+            None
+        } else {
+            Some(text)
+        }
+    }
+}
+
+fn reg_dword(key: HKEY, name: windows::core::PCWSTR) -> Option<u32> {
+    unsafe {
+        let mut value = 0u32;
+        let mut size = 4u32;
+        let mut kind = windows::Win32::System::Registry::REG_VALUE_TYPE::default();
+        if RegGetValueW(
+            key,
+            None,
+            name,
+            RRF_RT_REG_DWORD,
+            Some(&mut kind),
+            Some(&mut value as *mut u32 as *mut core::ffi::c_void),
+            Some(&mut size),
+        )
+        .is_err()
+        {
+            return None;
+        }
+        Some(value)
+    }
+}
+
+fn reg_binary(key: HKEY, name: windows::core::PCWSTR) -> Option<Vec<u8>> {
+    unsafe {
+        let mut size = 0u32;
+        let mut kind = windows::Win32::System::Registry::REG_VALUE_TYPE::default();
+        if RegGetValueW(
+            key,
+            None,
+            name,
+            RRF_RT_REG_BINARY,
+            Some(&mut kind),
+            None,
+            Some(&mut size),
+        )
+        .is_err()
+            || size == 0
+        {
+            return None;
+        }
+        let mut buf = vec![0u8; size as usize];
+        let mut byte_size = size;
+        if RegGetValueW(
+            key,
+            None,
+            name,
+            RRF_RT_REG_BINARY,
+            Some(&mut kind),
+            Some(buf.as_mut_ptr() as *mut core::ffi::c_void),
+            Some(&mut byte_size),
+        )
+        .is_err()
+        {
+            return None;
+        }
+        buf.truncate(byte_size as usize);
+        Some(buf)
+    }
+}
+
+fn parse_guid(text: &str) -> Option<GUID> {
+    let trimmed = text.trim().trim_start_matches('{').trim_end_matches('}');
+    GUID::try_from(trimmed).ok()
+}
+
+fn resolve_notify_exe_path(raw: &str) -> String {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return String::new();
+    }
+    if let Some(rest) = raw.strip_prefix('{') {
+        if let Some((guid_part, path_part)) = rest.split_once('}') {
+            if let Ok(guid) = GUID::try_from(guid_part) {
+                if let Some(folder) = known_folder_path(&guid) {
+                    let joined = folder.join(path_part.trim_start_matches('\\'));
+                    return joined.to_string_lossy().into_owned();
+                }
+            }
+        }
+    }
+    raw.to_string()
+}
+
+fn known_folder_path(id: &GUID) -> Option<std::path::PathBuf> {
+    unsafe {
+        let pw = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None).ok()?;
+        let ptr = pw.0;
+        if ptr.is_null() {
+            return None;
+        }
+        let mut len = 0usize;
+        while *ptr.add(len) != 0 {
+            len += 1;
+        }
+        let path = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));
+        CoTaskMemFree(Some(ptr.cast()));
+        Some(std::path::PathBuf::from(path))
+    }
+}
+
+fn png_bytes_to_rgba(bytes: &[u8]) -> Option<Vec<u8>> {
+    let px = crate::chrome::BAR_ICON_SIZE as u32;
+    let img = image::load_from_memory(bytes)
+        .ok()?
+        .resize_exact(px, px, image::imageops::FilterType::Lanczos3)
+        .into_rgba8();
+    Some(img.into_raw())
+}
+
+fn probe_notify_icon(
+    guid: &GUID,
+    uid: u32,
+    exe: &str,
+) -> (bool, Option<(i32, i32, i32, i32)>, isize) {
+    if *guid != GUID::default() {
+        let id = NOTIFYICONIDENTIFIER {
+            cbSize: std::mem::size_of::<NOTIFYICONIDENTIFIER>() as u32,
+            hWnd: HWND::default(),
+            uID: 0,
+            guidItem: *guid,
+        };
+        if let Ok(rect) = unsafe { Shell_NotifyIconGetRect(&id) } {
+            return (
+                true,
+                Some((rect.left, rect.top, rect.right, rect.bottom)),
+                0,
+            );
+        }
+    }
+    if uid != 0 && !exe.is_empty() {
+        for hwnd in windows_for_exe(exe) {
+            let id = NOTIFYICONIDENTIFIER {
+                cbSize: std::mem::size_of::<NOTIFYICONIDENTIFIER>() as u32,
+                hWnd: HWND(hwnd as *mut core::ffi::c_void),
+                uID: uid,
+                guidItem: GUID::default(),
+            };
+            if let Ok(rect) = unsafe { Shell_NotifyIconGetRect(&id) } {
+                return (
+                    true,
+                    Some((rect.left, rect.top, rect.right, rect.bottom)),
+                    hwnd,
+                );
+            }
+        }
+    }
+    (false, None, 0)
+}
+
+fn windows_for_exe(exe: &str) -> Vec<isize> {
+    use windows::Win32::UI::WindowsAndMessaging::EnumWindows;
+    let target = exe.to_ascii_lowercase();
+    let mut out = Vec::new();
+    let mut state = (&target, &mut out);
+    unsafe {
+        let _ = EnumWindows(
+            Some(enum_exe_windows),
+            LPARAM(&mut state as *mut _ as isize),
+        );
+    }
+    out
+}
+
+unsafe extern "system" fn enum_exe_windows(hwnd: HWND, lparam: LPARAM) -> windows::core::BOOL {
+    let state = unsafe { &mut *(lparam.0 as *mut (&String, &mut Vec<isize>)) };
+    let path = icons::exe_path_for_window(hwnd).to_ascii_lowercase();
+    if !path.is_empty() && path == *state.0 {
+        state.1.push(hwnd.0 as isize);
+    }
+    windows::core::BOOL(1)
+}
+
+fn click_screen_rect(rect: (i32, i32, i32, i32)) {
+    let (left, top, right, bottom) = rect;
+    let x = (left + right) / 2;
+    let y = (top + bottom) / 2;
+    unsafe {
+        let mut prev = windows::Win32::Foundation::POINT::default();
+        let _ = GetCursorPos(&mut prev);
+        let screen_w = GetSystemMetrics(SM_CXSCREEN).max(1) as i64;
+        let screen_h = GetSystemMetrics(SM_CYSCREEN).max(1) as i64;
+        let abs_x = ((x as i64) * 65535 / (screen_w - 1)).clamp(0, 65535) as i32;
+        let abs_y = ((y as i64) * 65535 / (screen_h - 1)).clamp(0, 65535) as i32;
+        let mut inputs = [
+            INPUT {
+                r#type: INPUT_MOUSE,
+                Anonymous: INPUT_0 {
+                    mi: MOUSEINPUT {
+                        dx: abs_x,
+                        dy: abs_y,
+                        mouseData: 0,
+                        dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            },
+            INPUT {
+                r#type: INPUT_MOUSE,
+                Anonymous: INPUT_0 {
+                    mi: MOUSEINPUT {
+                        dx: abs_x,
+                        dy: abs_y,
+                        mouseData: 0,
+                        dwFlags: MOUSEEVENTF_LEFTDOWN | MOUSEEVENTF_ABSOLUTE,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            },
+            INPUT {
+                r#type: INPUT_MOUSE,
+                Anonymous: INPUT_0 {
+                    mi: MOUSEINPUT {
+                        dx: abs_x,
+                        dy: abs_y,
+                        mouseData: 0,
+                        dwFlags: MOUSEEVENTF_LEFTUP | MOUSEEVENTF_ABSOLUTE,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            },
+        ];
+        let _ = SendInput(&mut inputs, std::mem::size_of::<INPUT>() as i32);
+        let _ = SetCursorPos(prev.x, prev.y);
     }
 }
 
@@ -515,12 +1139,17 @@ unsafe extern "system" fn cb_query_interface(
     }
     let iid = unsafe { *iid };
     if iid == IUnknown::IID || iid == IID_INOTIFICATION_CB {
-            unsafe {
-                *out = this as *mut core::ffi::c_void;
-            }
-            unsafe { cb_add_ref(this); }
+        unsafe {
+            *out = this as *mut core::ffi::c_void;
+            cb_add_ref(this);
+        }
         HRESULT(0)
     } else {
+        logutil::info(&format!(
+            "tray cb QI rejected {:08x}-{:04x}-{:04x}",
+            iid.data1, iid.data2, iid.data3
+        ));
+        // Keep quiet after first few — Explorer probes many optional IIDs.
         unsafe {
             *out = std::ptr::null_mut();
         }
@@ -548,11 +1177,16 @@ unsafe extern "system" fn cb_notify(
     item: *const NotifyItem,
 ) -> HRESULT {
     if item.is_null() {
+        logutil::info(&format!("tray cb Notify event={event} item=null"));
         return HRESULT(0);
     }
     let item = unsafe { &*item };
     let hwnd = item.hwnd.0 as isize;
     let uid = item.uid;
+    logutil::info(&format!(
+        "tray cb Notify event={event} hwnd={hwnd} uid={uid} pref={}",
+        item.dw_preference
+    ));
     if event == NIM_DELETE {
         remove_icon(com_icons(), hwnd, uid);
         return HRESULT(0);
@@ -583,6 +1217,9 @@ unsafe extern "system" fn cb_notify(
             uid,
             callback: 0,
             rgba: rgba_from_hicon(item.hicon),
+            preference: item.dw_preference,
+            guid: item.guid,
+            click_rect: None,
             source: "itraynotify",
         },
     );
@@ -598,30 +1235,57 @@ fn register_tray_notify() {
                 return;
             }
         };
-        let mut obj: *mut core::ffi::c_void = std::ptr::null_mut();
-        if unk.query(&IID_ITRAY_NOTIFY, &mut obj).is_err() || obj.is_null() {
-            logutil::info("tray ITrayNotify QueryInterface failed");
-            return;
-        }
         let cb = Box::new(NotificationCb {
             vtbl: &CB_VTBL,
             refs: AtomicU32::new(1),
         });
         let cb_ptr = Box::into_raw(cb);
-        let vtbl = *(obj as *mut *mut usize);
-        type Register2 = unsafe extern "system" fn(*mut core::ffi::c_void, *mut core::ffi::c_void, *mut u32) -> HRESULT;
-        let register: Register2 = std::mem::transmute(*vtbl.add(3));
-        let mut cookie = 0u32;
-        let hr = register(obj, cb_ptr as *mut core::ffi::c_void, &mut cookie);
-        if hr.is_err() {
-            type Register1 = unsafe extern "system" fn(*mut core::ffi::c_void, *mut core::ffi::c_void) -> HRESULT;
-            let register1: Register1 = std::mem::transmute(*vtbl.add(3));
-            let hr1 = register1(obj, cb_ptr as *mut core::ffi::c_void);
-            logutil::info(&format!("tray ITrayNotify RegisterCallback hr={hr:?} hr1={hr1:?}"));
-        } else {
-            logutil::info(&format!("tray ITrayNotify RegisterCallback ok cookie={cookie}"));
+
+        // Prefer Win8+ ITrayNotify (cookie-based RegisterCallback).
+        let mut obj: *mut core::ffi::c_void = std::ptr::null_mut();
+        let win8 = unk.query(&IID_ITRAY_NOTIFY_WIN8, &mut obj).is_ok() && !obj.is_null();
+        if win8 {
+            let vtbl = *(obj as *mut *mut usize);
+            type Register2 = unsafe extern "system" fn(
+                *mut core::ffi::c_void,
+                *mut core::ffi::c_void,
+                *mut u32,
+            ) -> HRESULT;
+            let register: Register2 = std::mem::transmute(*vtbl.add(3));
+            let mut cookie = 0u32;
+            let hr = register(obj, cb_ptr as *mut core::ffi::c_void, &mut cookie);
+            if hr.is_ok() {
+                TRAY_OBJ.store(obj as isize, Ordering::Relaxed);
+                TRAY_COOKIE.store(cookie, Ordering::Relaxed);
+                logutil::info(&format!(
+                    "tray ITrayNotifyWin8 RegisterCallback ok cookie={cookie}"
+                ));
+                std::mem::forget(unk);
+                return;
+            }
+            logutil::info(&format!("tray ITrayNotifyWin8 RegisterCallback hr={hr:?}"));
         }
-        std::mem::forget(unk);
+
+        // Legacy pre-Win8 fallback.
+        obj = std::ptr::null_mut();
+        if unk.query(&IID_ITRAY_NOTIFY_LEGACY, &mut obj).is_err() || obj.is_null() {
+            logutil::info("tray ITrayNotify QueryInterface failed (win8+legacy)");
+            let _ = Box::from_raw(cb_ptr);
+            return;
+        }
+        let vtbl = *(obj as *mut *mut usize);
+        type Register1 =
+            unsafe extern "system" fn(*mut core::ffi::c_void, *mut core::ffi::c_void) -> HRESULT;
+        let register1: Register1 = std::mem::transmute(*vtbl.add(3));
+        let hr1 = register1(obj, cb_ptr as *mut core::ffi::c_void);
+        if hr1.is_ok() {
+            TRAY_OBJ.store(obj as isize, Ordering::Relaxed);
+            logutil::info("tray ITrayNotify legacy RegisterCallback ok");
+            std::mem::forget(unk);
+        } else {
+            logutil::info(&format!("tray ITrayNotify legacy RegisterCallback hr={hr1:?}"));
+            let _ = Box::from_raw(cb_ptr);
+        }
     }
 }
 
@@ -759,6 +1423,9 @@ fn handle_copydata(lparam: LPARAM) {
             uid,
             callback,
             rgba,
+            preference: PREFERENCE_SHOW_WHEN_ACTIVE,
+            guid: GUID::default(),
+            click_rect: None,
             source: "host",
         },
     );

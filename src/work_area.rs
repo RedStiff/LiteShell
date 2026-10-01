@@ -3,7 +3,10 @@
 
 use std::sync::Mutex;
 
-use windows::Win32::Foundation::{HWND, LPARAM, RECT};
+use windows::Win32::Foundation::{HWND, LPARAM, RECT, TRUE};
+use windows::Win32::Graphics::Gdi::{
+    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
+};
 use windows::Win32::UI::Shell::{
     SHAppBarMessage, ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP, ABM_GETTASKBARPOS, ABM_NEW,
     ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS, APPBARDATA,
@@ -18,8 +21,8 @@ use crate::settings::BarEdge;
 const APPBAR_CALLBACK: u32 = WM_APP + 32;
 
 static SAVED: Mutex<Option<RECT>> = Mutex::new(None);
-static APPBAR_HWND: Mutex<Option<isize>> = Mutex::new(None);
-static LAST_APPBAR: Mutex<Option<(isize, RECT, BarEdge)>> = Mutex::new(None);
+static APPBAR_HWNDS: Mutex<Vec<isize>> = Mutex::new(Vec::new());
+static LAST_APPBARS: Mutex<Vec<(isize, RECT, BarEdge)>> = Mutex::new(Vec::new());
 
 pub fn save_current() {
     let Ok(mut guard) = SAVED.lock() else {
@@ -57,8 +60,42 @@ pub fn work_rect_for_bar(monitor: RECT, bar: RECT, edge: BarEdge) -> RECT {
     work
 }
 
+pub fn list_monitor_rects() -> Vec<RECT> {
+    let mut monitors = Vec::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            None,
+            None,
+            Some(enum_monitor_callback),
+            LPARAM(&mut monitors as *mut Vec<RECT> as isize),
+        );
+    }
+    monitors
+}
+
+unsafe extern "system" fn enum_monitor_callback(
+    monitor: HMONITOR,
+    _: HDC,
+    _: *mut RECT,
+    data: LPARAM,
+) -> windows::core::BOOL {
+    let list = unsafe { &mut *(data.0 as *mut Vec<RECT>) };
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
+        list.push(info.rcMonitor);
+    }
+    TRUE
+}
+
 fn rects_eq(a: RECT, b: RECT) -> bool {
     a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom
+}
+
+pub fn same_monitor_rect(a: RECT, b: RECT) -> bool {
+    rects_eq(a, b)
 }
 
 /// Keep Explorer's taskbar inset so SPI_SETWORKAREA does not steal it back.
@@ -118,18 +155,33 @@ pub fn native_taskbar_rect() -> RECT {
     native_taskbar_pos().1
 }
 
-pub fn apply_for_bar(hwnd: Option<HWND>, monitor: RECT, bar: RECT, edge: BarEdge) {
+pub fn apply_for_bar_mode(
+    hwnd: Option<HWND>,
+    monitor: RECT,
+    bar: RECT,
+    edge: BarEdge,
+    auto_hide: bool,
+) {
     save_current();
     let native = native_taskbar_rect();
-    let mut work = work_rect_for_bar(monitor, bar, edge);
-    work = inset_occupied_edge(work, monitor, native);
+    let work = if auto_hide {
+        // Full monitor (minus Explorer tray) — the LiteShell bar is not reserved.
+        inset_occupied_edge(monitor, monitor, native)
+    } else {
+        let work = work_rect_for_bar(monitor, bar, edge);
+        inset_occupied_edge(work, monitor, native)
+    };
     if work.right - work.left < 200 || work.bottom - work.top < 200 {
         logutil::info("work area skip: rect too small");
         return;
     }
     let before = get_work_area().unwrap_or_default();
     if let Some(hwnd) = hwnd {
-        set_appbar(hwnd, bar, edge);
+        if auto_hide {
+            remove_appbar();
+        } else {
+            set_appbar(hwnd, bar, edge);
+        }
     }
     if rects_eq(before, work) {
         return;
@@ -160,13 +212,12 @@ fn abe_for_edge(edge: BarEdge) -> u32 {
 fn set_appbar(hwnd: HWND, bar: RECT, edge: BarEdge) {
     let raw = hwnd.0 as isize;
     let unchanged = {
-        let Ok(guard) = LAST_APPBAR.lock() else {
+        let Ok(guard) = LAST_APPBARS.lock() else {
             return;
         };
-        match *guard {
-            Some((h, rc, e)) => h == raw && rects_eq(rc, bar) && e == edge,
-            None => false,
-        }
+        guard
+            .iter()
+            .any(|(h, rc, e)| *h == raw && rects_eq(*rc, bar) && *e == edge)
     };
     if unchanged {
         return;
@@ -180,16 +231,18 @@ fn set_appbar(hwnd: HWND, bar: RECT, edge: BarEdge) {
         lParam: LPARAM(0),
     };
     let registered = {
-        let Ok(guard) = APPBAR_HWND.lock() else {
+        let Ok(guard) = APPBAR_HWNDS.lock() else {
             return;
         };
-        *guard == Some(raw)
+        guard.contains(&raw)
     };
     unsafe {
         if !registered {
             let _ = SHAppBarMessage(ABM_NEW, &mut data);
-            if let Ok(mut guard) = APPBAR_HWND.lock() {
-                *guard = Some(raw);
+            if let Ok(mut guard) = APPBAR_HWNDS.lock() {
+                if !guard.contains(&raw) {
+                    guard.push(raw);
+                }
             }
         }
         let _ = SHAppBarMessage(ABM_QUERYPOS, &mut data);
@@ -197,9 +250,62 @@ fn set_appbar(hwnd: HWND, bar: RECT, edge: BarEdge) {
         data.uEdge = abe_for_edge(edge);
         let _ = SHAppBarMessage(ABM_SETPOS, &mut data);
     }
-    if let Ok(mut guard) = LAST_APPBAR.lock() {
-        *guard = Some((raw, bar, edge));
+    if let Ok(mut guard) = LAST_APPBARS.lock() {
+        if let Some(entry) = guard.iter_mut().find(|(h, _, _)| *h == raw) {
+            *entry = (raw, bar, edge);
+        } else {
+            guard.push((raw, bar, edge));
+        }
     }
+}
+
+fn remove_appbar_hwnd(raw: isize) {
+    if let Ok(mut guard) = APPBAR_HWNDS.lock() {
+        guard.retain(|h| *h != raw);
+    }
+    if let Ok(mut last) = LAST_APPBARS.lock() {
+        last.retain(|(h, _, _)| *h != raw);
+    }
+    let mut data = APPBARDATA {
+        cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+        hWnd: HWND(raw as *mut std::ffi::c_void),
+        uCallbackMessage: APPBAR_CALLBACK,
+        uEdge: ABE_BOTTOM,
+        rc: RECT::default(),
+        lParam: LPARAM(0),
+    };
+    unsafe {
+        let _ = SHAppBarMessage(ABM_REMOVE, &mut data);
+    }
+}
+
+fn remove_appbar() {
+    let hwnds = {
+        let Ok(mut guard) = APPBAR_HWNDS.lock() else {
+            return;
+        };
+        std::mem::take(&mut *guard)
+    };
+    if let Ok(mut last) = LAST_APPBARS.lock() {
+        last.clear();
+    }
+    for raw in hwnds {
+        let mut data = APPBARDATA {
+            cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+            hWnd: HWND(raw as *mut std::ffi::c_void),
+            uCallbackMessage: APPBAR_CALLBACK,
+            uEdge: ABE_BOTTOM,
+            rc: RECT::default(),
+            lParam: LPARAM(0),
+        };
+        unsafe {
+            let _ = SHAppBarMessage(ABM_REMOVE, &mut data);
+        }
+    }
+}
+
+pub fn unregister_appbar(hwnd: HWND) {
+    remove_appbar_hwnd(hwnd.0 as isize);
 }
 
 fn get_work_area() -> Option<RECT> {
@@ -228,32 +334,6 @@ fn native_taskbar_pos() -> (isize, RECT) {
         let _ = SHAppBarMessage(ABM_GETTASKBARPOS, &mut data);
     }
     (data.hWnd.0 as isize, data.rc)
-}
-
-fn remove_appbar() {
-    let raw = {
-        let Ok(mut guard) = APPBAR_HWND.lock() else {
-            return;
-        };
-        guard.take()
-    };
-    if let Ok(mut last) = LAST_APPBAR.lock() {
-        *last = None;
-    }
-    let Some(raw) = raw else {
-        return;
-    };
-    let mut data = APPBARDATA {
-        cbSize: std::mem::size_of::<APPBARDATA>() as u32,
-        hWnd: HWND(raw as *mut core::ffi::c_void),
-        uCallbackMessage: APPBAR_CALLBACK,
-        uEdge: ABE_BOTTOM,
-        rc: RECT::default(),
-        lParam: LPARAM(0),
-    };
-    unsafe {
-        let _ = SHAppBarMessage(ABM_REMOVE, &mut data);
-    }
 }
 
 fn set_work_area(rect: RECT) {

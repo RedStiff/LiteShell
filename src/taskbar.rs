@@ -7,15 +7,18 @@ use std::collections::HashMap;
 use std::os::windows::ffi::OsStrExt;
 
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HWND, LPARAM, RECT, TRUE, WPARAM};
+use windows::Win32::Foundation::{GetLastError, HWND, LPARAM, RECT, TRUE, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONULL,
+};
 use windows::Win32::Globalization::{GetLocaleInfoW, LOCALE_SISO639LANGNAME};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     ActivateKeyboardLayout, GetKeyboardLayout, GetKeyboardLayoutList, HKL, KLF_ACTIVATE,
     ACTIVATE_KEYBOARD_LAYOUT_FLAGS,
 };
-use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_FLAG_NO_UI, SHELLEXECUTEINFOW};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo, GetWindow, GetWindowLongPtrW,
     GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, PostMessageW,
@@ -55,6 +58,7 @@ pub fn is_implemented() -> bool {
     true
 }
 
+#[derive(Clone, Debug)]
 pub struct ClockFace {
     pub time: String,
     pub date: Option<String>,
@@ -290,6 +294,27 @@ pub fn list_tasks(skip: &[isize]) -> Vec<TaskEntry> {
     collect(skip, Slot::Task)
 }
 
+pub fn window_monitor_rect(hwnd_raw: isize) -> Option<RECT> {
+    if hwnd_raw == 0 {
+        return None;
+    }
+    unsafe {
+        let hwnd = HWND(hwnd_raw as *mut std::ffi::c_void);
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL);
+        if monitor.0.is_null() {
+            return None;
+        }
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+            return None;
+        }
+        Some(info.rcMonitor)
+    }
+}
+
 pub fn list_overflow(skip: &[isize]) -> Vec<TaskEntry> {
     let mut items = collect(skip, Slot::Overflow);
     items.truncate(OVERFLOW_LIMIT);
@@ -349,19 +374,7 @@ pub fn close_window(hwnd_raw: isize) {
 
 pub fn open_uri(uri: &str) {
     let expanded = expand_env(uri);
-    let path = wide_null(&expanded);
-    let verb = wide_null("open");
-    unsafe {
-        let _ = ShellExecuteW(
-            None,
-            PCWSTR(verb.as_ptr()),
-            PCWSTR(path.as_ptr()),
-            None,
-            None,
-            SW_SHOWNORMAL,
-        );
-    }
-    logutil::info(&format!("open uri {expanded}"));
+    shell_execute("open", &expanded, None, "open uri");
 }
 
 fn expand_env(raw: &str) -> String {
@@ -389,53 +402,53 @@ pub fn expand_env_path(raw: &str) -> String {
 }
 
 pub fn open_control(canonical: &str) {
-    let file = wide_null("control.exe");
-    let params = wide_null(&format!("/name {canonical}"));
-    let verb = wide_null("open");
-    unsafe {
-        let _ = ShellExecuteW(
-            None,
-            PCWSTR(verb.as_ptr()),
-            PCWSTR(file.as_ptr()),
-            PCWSTR(params.as_ptr()),
-            None,
-            SW_SHOWNORMAL,
-        );
-    }
-    logutil::info(&format!("control.exe /name {canonical}"));
+    let params = format!("/name {canonical}");
+    shell_execute("open", "control.exe", Some(&params), "control.exe");
 }
 
 pub fn open_cmd(file: &str, params: &str) {
-    let path = wide_null(file);
-    let args = wide_null(params);
-    let verb = wide_null("open");
-    unsafe {
-        let _ = ShellExecuteW(
-            None,
-            PCWSTR(verb.as_ptr()),
-            PCWSTR(path.as_ptr()),
-            PCWSTR(args.as_ptr()),
-            None,
-            SW_SHOWNORMAL,
-        );
-    }
-    logutil::info(&format!("open cmd {file} {params}"));
+    shell_execute("open", file, Some(params), "open cmd");
 }
 
 pub fn runas(file: &str) {
-    let path = wide_null(file);
-    let verb = wide_null("runas");
+    shell_execute("runas", file, None, "runas");
+}
+
+fn shell_execute(verb: &str, file: &str, params: Option<&str>, label: &str) {
+    let file_wide = wide_null(file);
+    let verb_wide = wide_null(verb);
+    let params_wide = params.map(wide_null);
     unsafe {
-        let _ = ShellExecuteW(
-            None,
-            PCWSTR(verb.as_ptr()),
-            PCWSTR(path.as_ptr()),
-            None,
-            None,
-            SW_SHOWNORMAL,
-        );
+        let mut info = SHELLEXECUTEINFOW {
+            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_FLAG_NO_UI,
+            lpVerb: PCWSTR(verb_wide.as_ptr()),
+            lpFile: PCWSTR(file_wide.as_ptr()),
+            lpParameters: match &params_wide {
+                Some(wide) => PCWSTR(wide.as_ptr()),
+                None => PCWSTR::null(),
+            },
+            nShow: SW_SHOWNORMAL.0,
+            ..Default::default()
+        };
+        match ShellExecuteExW(&mut info) {
+            Ok(()) => {
+                if params.is_some() {
+                    logutil::info(&format!("{label} {file} {}", params.unwrap_or("")));
+                } else {
+                    logutil::info(&format!("{label} {file}"));
+                }
+            }
+            Err(err) => {
+                let code = GetLastError();
+                let hinst = info.hInstApp.0 as usize;
+                logutil::error(&format!(
+                    "{label} failed file={file} params={} err={err} last={code:?} hinst={hinst}",
+                    params.unwrap_or("")
+                ));
+            }
+        }
     }
-    logutil::info(&format!("runas {file}"));
 }
 
 pub fn toggle_desktop() {

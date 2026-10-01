@@ -10,6 +10,7 @@ mod hidden_apps;
 mod hotkey;
 mod icons;
 mod jumplist;
+mod known_folders;
 mod launcher_folders;
 mod loc;
 mod logutil;

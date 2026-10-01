@@ -30,6 +30,30 @@ impl BarEdge {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CombineButtons {
+    /// One tile per app (Win11 default).
+    Always,
+    /// Separate tiles until the seat runs out of room.
+    WhenFull,
+    /// One tile per window.
+    #[default]
+    Never,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskbarAppsOn {
+    /// Same buttons on every display.
+    #[default]
+    AllDisplays,
+    /// Primary shows everything; secondary shows windows open there.
+    MainAndOpen,
+    /// Each bar only shows windows open on that monitor.
+    OpenOnly,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Settings {
     pub theme: ThemeId,
@@ -58,6 +82,21 @@ pub struct Settings {
     pub show_battery: bool,
     #[serde(default = "default_true")]
     pub show_desktop: bool,
+    #[serde(default = "default_true")]
+    pub show_task_view: bool,
+    #[serde(default = "default_true")]
+    pub show_search: bool,
+    #[serde(default)]
+    pub auto_hide: bool,
+    #[serde(default)]
+    pub combine_buttons: CombineButtons,
+    #[serde(default)]
+    pub show_on_all_displays: bool,
+    #[serde(default)]
+    pub taskbar_apps_on: TaskbarAppsOn,
+    /// Stable keys of NotifyIcons kept visible on the taskbar corner.
+    #[serde(default)]
+    pub corner_tray: Vec<String>,
 }
 
 fn default_true() -> bool {
@@ -81,6 +120,13 @@ impl Default for Settings {
             show_language: true,
             show_battery: true,
             show_desktop: true,
+            show_task_view: true,
+            show_search: true,
+            auto_hide: false,
+            combine_buttons: CombineButtons::Never,
+            show_on_all_displays: false,
+            taskbar_apps_on: TaskbarAppsOn::AllDisplays,
+            corner_tray: Vec::new(),
         }
     }
 }

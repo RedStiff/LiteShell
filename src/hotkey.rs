@@ -9,7 +9,7 @@ use windows::Win32::Foundation::{GetLastError, HINSTANCE, HWND, LPARAM, LRESULT,
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
-    KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, VIRTUAL_KEY, VK_F24, VK_LCONTROL, VK_LWIN,
+    KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, VIRTUAL_KEY, VK_F24, VK_LCONTROL, VK_LWIN, VK_TAB,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, CallNextHookEx, CreateWindowExW, DefWindowProcW, DispatchMessageW,
@@ -49,6 +49,9 @@ static WAKE_UI: OnceLock<Arc<dyn Fn(HotkeyWake) + Send + Sync>> = OnceLock::new(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HotkeyWake {
     ToggleMenu,
+    OpenSearch,
+    ToggleQuickSettings,
+    ToggleCalendar,
     ActivateTask { index: u8, mods: TaskMods },
     TaskNavigate(TaskNav),
 }
@@ -263,6 +266,9 @@ fn apply_host_cmd(cmd: &HostCmd) {
             TOGGLE.store(true, Ordering::SeqCst);
             wake_ui(HotkeyWake::ToggleMenu);
         }
+        HostCmd::OpenSearch => wake_ui(HotkeyWake::OpenSearch),
+        HostCmd::ToggleQuickSettings => wake_ui(HotkeyWake::ToggleQuickSettings),
+        HostCmd::ToggleCalendar => wake_ui(HotkeyWake::ToggleCalendar),
         HostCmd::ActivateTask { index, mods } => {
             wake_ui(HotkeyWake::ActivateTask {
                 index: *index,
@@ -292,6 +298,22 @@ fn wake_ui(event: HotkeyWake) {
     if let Some(wake) = WAKE_UI.get() {
         wake(event);
     }
+}
+
+/// Open Windows Task View (same as Win+Tab). Uses injected keys so the hook ignores them.
+pub fn open_task_view() {
+    let tab_scan = scan_or(VK_TAB, 0x0F);
+    let win_scan = scan_or(VK_LWIN, 0x5B);
+    let events = [
+        key_input(VK_LWIN, win_scan, false),
+        key_input(VK_TAB, tab_scan, false),
+        key_input(VK_TAB, tab_scan, true),
+        key_input(VK_LWIN, win_scan, true),
+    ];
+    unsafe {
+        SendInput(&events, size_of::<INPUT>() as i32);
+    }
+    crate::logutil::info("open Task View (inject Win+Tab)");
 }
 
 fn inject_start_cancel_mask() {

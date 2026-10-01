@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::known_folders;
 use crate::logutil;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,17 +63,13 @@ pub fn load_user_pins() -> Vec<Pin> {
 
 /// Windows Quick Launch + TaskBar pinned `.lnk` (even when `pinned.json` is empty).
 pub fn load_windows_taskbar_pins() -> Vec<Pin> {
-    let Some(appdata) = std::env::var_os("APPDATA") else {
-        return Vec::new();
-    };
-    let quick = PathBuf::from(appdata)
-        .join("Microsoft")
-        .join("Internet Explorer")
-        .join("Quick Launch");
-    let dirs = [
-        quick.join("User Pinned").join("TaskBar"),
-        quick.clone(),
-    ];
+    let mut dirs = Vec::new();
+    if let Some(pinned) = known_folders::user_pinned() {
+        dirs.push(pinned.join("TaskBar"));
+    }
+    if let Some(quick) = known_folders::quick_launch() {
+        dirs.push(quick);
+    }
     let mut pins = Vec::new();
     for dir in &dirs {
         collect_lnk_pins(dir, &mut pins);

@@ -44,6 +44,10 @@ pub const TILE_SIZE_DIP: f32 = 36.0;
 pub const BAR_HEIGHT_DIP: f32 = 48.0;
 /// Scroll cap inside Wi-Fi / overflow popouts (bar stays 48 DIP).
 pub const OVERFLOW_HEIGHT_DIP: f32 = 280.0;
+/// Tray overflow: title + hint + separator before the icon grid.
+pub const TRAY_OVERFLOW_HEADER_DIP: f32 = 78.0;
+/// Fixed columns so flyout size matches the painted grid (no wrap thrash).
+pub const TRAY_OVERFLOW_COLS: usize = 4;
 /// Max height of Start-menu context / merge lists so they stay inside the flyout.
 pub const LAUNCHER_MENU_MAX_DIP: f32 = 240.0;
 /// Title + separator + item spacing above the "…" window list (measured vs n×tile).
@@ -57,6 +61,9 @@ pub const GLYPH_WIFI: &str = "\u{E701}";
 pub const GLYPH_VOLUME: &str = "\u{E767}";
 pub const GLYPH_VOLUME_MUTE: &str = "\u{E74F}";
 pub const GLYPH_BLUETOOTH: &str = "\u{E702}";
+pub const GLYPH_BRIGHTNESS: &str = "\u{E706}";
+pub const GLYPH_TASK_VIEW: &str = "\u{E7C4}";
+pub const GLYPH_SEARCH: &str = "\u{E721}";
 pub const GLYPH_MORE: &str = "\u{E712}";
 /// Native taskbar "show hidden icons" chevron (up).
 pub const GLYPH_CHEVRON_UP: &str = "\u{E70D}";

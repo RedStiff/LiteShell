@@ -13,6 +13,7 @@ use windows::Win32::UI::Shell::{IShellLinkW, SLGP_RAWPATH, ShellLink};
 
 use crate::bar_logic;
 use crate::icons;
+use crate::known_folders;
 use crate::logutil;
 
 const ICON_PX: i32 = bar_logic::LAUNCHER_ICON_DIP as i32;
@@ -105,23 +106,15 @@ pub fn name_matches_query(name: &str, query: &str) -> bool {
 
 fn start_menu_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
-    if let Some(appdata) = std::env::var_os("APPDATA") {
-        roots.push(
-            PathBuf::from(appdata)
-                .join("Microsoft")
-                .join("Windows")
-                .join("Start Menu")
-                .join("Programs"),
-        );
+    for root in [known_folders::programs(), known_folders::common_programs()] {
+        if let Some(path) = root {
+            if !roots.iter().any(|existing| existing == &path) {
+                roots.push(path);
+            }
+        }
     }
-    if let Some(program_data) = std::env::var_os("ProgramData") {
-        roots.push(
-            PathBuf::from(program_data)
-                .join("Microsoft")
-                .join("Windows")
-                .join("Start Menu")
-                .join("Programs"),
-        );
+    if roots.is_empty() {
+        logutil::error("SHGetKnownFolderPath returned no Start Menu\\Programs roots");
     }
     roots
 }
@@ -188,7 +181,8 @@ fn resolve_lnk(lnk: &Path) -> windows::core::Result<StartItem> {
         } else {
             PathBuf::from(&target_path)
         };
-        let icon_path = extract_and_cache_icon(&icon_source, lnk);
+        // Cache path only — PNG extraction runs off the UI thread.
+        let icon_path = cache_file_for(&icon_source, lnk);
 
         Ok(StartItem {
             name,
@@ -198,6 +192,21 @@ fn resolve_lnk(lnk: &Path) -> windows::core::Result<StartItem> {
             _arguments: arguments,
             _working_dir: working_dir,
         })
+    }
+}
+
+/// Ensure the launcher PNG cache exists for this shortcut (safe off the UI thread).
+pub fn ensure_icon_cached(item: &StartItem) -> Option<PathBuf> {
+    let source = if item._target_path.is_empty() {
+        item.lnk_path.clone()
+    } else {
+        PathBuf::from(&item._target_path)
+    };
+    let path = extract_and_cache_icon(&source, &item.lnk_path);
+    if path.is_file() && png_has_visible_pixels(&path) {
+        Some(path)
+    } else {
+        None
     }
 }
 

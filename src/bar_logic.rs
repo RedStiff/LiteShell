@@ -395,6 +395,7 @@ pub fn status_cluster_width(
     show_bluetooth: bool,
     show_wifi: bool,
     show_battery: bool,
+    corner_icons: usize,
 ) -> f32 {
     let mut width = 88.0;
     if show_date {
@@ -414,6 +415,7 @@ pub fn status_cluster_width(
             width += STATUS_CHIP_DIP;
         }
     }
+    width += corner_icons.min(8) as f32 * STATUS_CHIP_DIP;
     width + 8.0
 }
 
@@ -497,6 +499,7 @@ pub fn status_cluster_height(
     show_bluetooth: bool,
     show_wifi: bool,
     show_battery: bool,
+    corner_icons: usize,
 ) -> f32 {
     let mut height = 40.0;
     if show_date {
@@ -516,6 +519,7 @@ pub fn status_cluster_height(
             height += STATUS_CHIP_DIP + 4.0;
         }
     }
+    height += corner_icons.min(8) as f32 * (STATUS_CHIP_DIP + 4.0);
     height + 8.0
 }
 
@@ -629,6 +633,19 @@ pub fn hotseat_visible_count(available: f32, total: usize, pitch: f32) -> usize 
     } else {
         fit.saturating_sub(1)
     }
+}
+
+/// Raw tile capacity of the hotseat (no ellipsis reserved).
+pub fn hotseat_tile_capacity(available: f32, pitch: f32) -> usize {
+    if pitch <= 0.0 {
+        return 0;
+    }
+    (available / pitch).floor().max(0.0) as usize
+}
+
+/// True when Never-combine would overflow the seat (Win11 "when full").
+pub fn should_combine_when_full(never_count: usize, capacity: usize) -> bool {
+    capacity > 0 && never_count > capacity
 }
 
 /// Pin reorder from pointer geometry (pointer capture makes `hovered()` false on the target).
@@ -771,6 +788,55 @@ pub fn wave_button_size(
 /// Extra client pixels inward of the resting bar so the 2× tile is not clipped.
 pub fn wave_overflow_dip(tile: f32, bar_thick: f32) -> f32 {
     (tile * WAVE_FOCUS_SCALE - bar_thick).max(0.0) + WAVE_CAPTION_DIP
+}
+
+/// Visible strip when the auto-hide bar is tucked off-screen.
+pub const AUTO_HIDE_PEEK_DIP: f32 = 3.0;
+/// Extra cursor hit pad around the screen edge that reveals the bar.
+pub const AUTO_HIDE_REVEAL_PAD_DIP: f32 = 10.0;
+
+/// Slide the HWND outward so only `peek` pixels stay on the monitor.
+pub fn tuck_bar_outward(
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    peek: i32,
+    edge: DockEdge,
+) -> (i32, i32, i32, i32) {
+    let peek = peek.max(1);
+    match edge {
+        DockEdge::Top => (x, y - (height - peek).max(0), width, height),
+        DockEdge::Bottom => (x, y + (height - peek).max(0), width, height),
+        DockEdge::Left => (x - (width - peek).max(0), y, width, height),
+        DockEdge::Right => (x + (width - peek).max(0), y, width, height),
+    }
+}
+
+/// True when the cursor is on the dock edge (or the visible peek).
+pub fn cursor_on_auto_hide_edge(
+    cursor_x: i32,
+    cursor_y: i32,
+    monitor: (i32, i32, i32, i32),
+    pad: i32,
+    edge: DockEdge,
+) -> bool {
+    let (left, top, right, bottom) = monitor;
+    let pad = pad.max(1);
+    match edge {
+        DockEdge::Top => {
+            cursor_y >= top && cursor_y <= top + pad && cursor_x >= left && cursor_x < right
+        }
+        DockEdge::Bottom => {
+            cursor_y <= bottom && cursor_y >= bottom - pad && cursor_x >= left && cursor_x < right
+        }
+        DockEdge::Left => {
+            cursor_x >= left && cursor_x <= left + pad && cursor_y >= top && cursor_y < bottom
+        }
+        DockEdge::Right => {
+            cursor_x <= right && cursor_x >= right - pad && cursor_y >= top && cursor_y < bottom
+        }
+    }
 }
 
 /// Grow the HWND inward. The work-area strip stays the resting rectangle.
@@ -947,15 +1013,110 @@ pub fn windows_overflow_size(
     (280.0, header + body)
 }
 
+/// Place a flyout against the taskbar, preferring alignment to an anchor chip
+/// (screen px: left, top, right, bottom). Falls back to cursor when `anchor` is None.
+///
+/// Horizontal/vertical start edge of the flyout aligns with the chip's start edge when
+/// the panel still fits on the monitor; otherwise it flips to the trailing edge.
+pub fn popout_at_chip(
+    bar: (i32, i32, i32, i32),
+    monitor: (i32, i32, i32, i32),
+    edge: DockEdge,
+    anchor: Option<(i32, i32, i32, i32)>,
+    cursor: (i32, i32),
+    width: i32,
+    height: i32,
+    pad: i32,
+) -> (i32, i32) {
+    let (bar_l, bar_t, bar_r, bar_b) = bar;
+    let (mon_l, mon_t, mon_r, mon_b) = monitor;
+    let (ax, ay) = match anchor {
+        Some((l, t, r, b)) => ((l + r) / 2, (t + b) / 2),
+        None => cursor,
+    };
+    let mut x;
+    let mut y;
+    match edge {
+        DockEdge::Bottom => {
+            y = bar_t - height - pad;
+            x = match anchor {
+                Some((l, _, r, _)) => {
+                    if l + width <= mon_r {
+                        l
+                    } else {
+                        (r - width).max(mon_l)
+                    }
+                }
+                None => ax - width / 2,
+            };
+        }
+        DockEdge::Top => {
+            y = bar_b + pad;
+            x = match anchor {
+                Some((l, _, r, _)) => {
+                    if l + width <= mon_r {
+                        l
+                    } else {
+                        (r - width).max(mon_l)
+                    }
+                }
+                None => ax - width / 2,
+            };
+        }
+        DockEdge::Left => {
+            x = bar_r + pad;
+            y = match anchor {
+                Some((_, t, _, b)) => {
+                    if t + height <= mon_b {
+                        t
+                    } else {
+                        (b - height).max(mon_t)
+                    }
+                }
+                None => ay - height / 2,
+            };
+        }
+        DockEdge::Right => {
+            x = bar_l - width - pad;
+            y = match anchor {
+                Some((_, t, _, b)) => {
+                    if t + height <= mon_b {
+                        t
+                    } else {
+                        (b - height).max(mon_t)
+                    }
+                }
+                None => ay - height / 2,
+            };
+        }
+    }
+    let max_x = (mon_r - width).max(mon_l);
+    let max_y = (mon_b - height).max(mon_t);
+    x = x.clamp(mon_l, max_x);
+    y = y.clamp(mon_t, max_y);
+    (x, y)
+}
+
 /// Intrinsic size of the tray chevron flyout (wrapped icon grid).
+/// `cols` is the painted column count (already clamped to icon count).
 pub fn tray_overflow_size(count: usize, tile: f32, gap: f32, max_cols: usize, header: f32) -> (f32, f32) {
     let n = count.max(1);
-    let cols = max_cols.max(1).min(n).min(8);
+    let cols = max_cols.max(1).min(n);
     let rows = n.div_ceil(cols);
     let pitch = tile + gap;
-    let width = cols as f32 * pitch - gap;
+    let grid_w = cols as f32 * pitch - gap;
+    // Keep the bilingual title on one line so the header height stays accurate.
+    let width = grid_w.max(TRAY_OVERFLOW_MIN_CONTENT_WIDTH);
     let height = header + rows as f32 * tile + (rows.saturating_sub(1) as f32) * gap;
     (width.max(tile), height)
+}
+
+/// Minimum content width so the overflow title does not wrap.
+pub const TRAY_OVERFLOW_MIN_CONTENT_WIDTH: f32 = 248.0;
+
+/// Column count for tray overflow given icon count and a max.
+pub fn tray_overflow_cols(count: usize, max_cols: usize) -> usize {
+    max_cols.max(1).min(count.max(1))
 }
 
 /// Wi-Fi flyout: grow with networks up to `max_visible` rows, then the list scrolls.
@@ -1047,7 +1208,7 @@ mod tests {
 
     #[test]
     fn status_cluster_sits_on_right_edge() {
-        let w = status_cluster_width(true, true, true, true, true, true, true);
+        let w = status_cluster_width(true, true, true, true, true, true, true, 0);
         let pad = STATUS_EDGE_PAD_DIP;
         let x = status_cluster_x(1920.0, w, pad);
         assert!(w < 500.0, "cluster must stay tight, got {w}");
@@ -1161,7 +1322,7 @@ mod tests {
 
     #[test]
     fn status_cluster_height_fits_vertical_strip() {
-        let h = status_cluster_height(true, true, true, true, true, true, true);
+        let h = status_cluster_height(true, true, true, true, true, true, true, 0);
         assert!(h < 360.0, "status column too tall: {h}");
         assert!(h > 80.0);
     }
@@ -1342,9 +1503,43 @@ mod tests {
         assert!((h10 - h15).abs() < 0.1);
         assert!((w1 - w2).abs() < 0.1);
         assert!(h2 > h1 + 100.0);
-        let (_, tray_h3) = tray_overflow_size(3, 36.0, 8.0, 8, 46.0);
-        let (_, tray_h16) = tray_overflow_size(16, 36.0, 8.0, 8, 46.0);
+        let (_, tray_h3) = tray_overflow_size(3, 36.0, 8.0, 4, 72.0);
+        let (_, tray_h16) = tray_overflow_size(16, 36.0, 8.0, 4, 72.0);
         assert!(tray_h16 > tray_h3);
+        let (tray_w4, _) = tray_overflow_size(4, 36.0, 8.0, 4, 72.0);
+        let (tray_w8, _) = tray_overflow_size(8, 36.0, 8.0, 4, 72.0);
+        assert!((tray_w4 - tray_w8).abs() < 0.1);
+        let (tray_w2, tray_h2) = tray_overflow_size(2, 36.0, 8.0, tray_overflow_cols(2, 4), 72.0);
+        let (tray_w1, tray_h1) = tray_overflow_size(1, 36.0, 8.0, tray_overflow_cols(1, 4), 72.0);
+        assert!((tray_w2 - tray_w1).abs() < 0.1); // both clamped to min content width
+        assert!((tray_h2 - tray_h1).abs() < 0.1);
+        let (tray_w8, tray_h8) = tray_overflow_size(8, 36.0, 8.0, tray_overflow_cols(8, 4), 72.0);
+        assert!(tray_h8 > tray_h2);
+        let (ax, ay) = popout_at_chip(
+            (0, 1000, 1920, 1048),
+            (0, 0, 1920, 1080),
+            DockEdge::Bottom,
+            Some((1600, 1010, 1636, 1046)),
+            (0, 0),
+            200,
+            150,
+            8,
+        );
+        assert_eq!(ax, 1600); // left-align when it fits
+        assert_eq!(ay, 1000 - 150 - 8);
+        let (ax2, _) = popout_at_chip(
+            (0, 1000, 1920, 1048),
+            (0, 0, 1920, 1080),
+            DockEdge::Bottom,
+            Some((1800, 1010, 1836, 1046)),
+            (0, 0),
+            400,
+            150,
+            8,
+        );
+        assert_eq!(ax2, 1836 - 400); // flip to right-align when left would overflow
+        let (min_w, _) = tray_overflow_size(1, 36.0, 8.0, 4, 78.0);
+        assert!(min_w >= TRAY_OVERFLOW_MIN_CONTENT_WIDTH);
         let (_, w1) = wifi_flyout_size(1, 32.0, 8.0, 180.0, 10);
         let (_, w10) = wifi_flyout_size(10, 32.0, 8.0, 180.0, 10);
         let (_, w15) = wifi_flyout_size(15, 32.0, 8.0, 180.0, 10);
@@ -1354,7 +1549,7 @@ mod tests {
 
     #[test]
     fn dock_bands_leave_hotseat_on_typical_widths() {
-        let status = status_cluster_width(true, true, true, true, true, true, true);
+        let status = status_cluster_width(true, true, true, true, true, true, true, 0);
         for total in [800.0, 1280.0, 1920.0] {
             let bands = dock_bands(total, 48.0, status, 8.0);
             assert!(!bands_overlap(bands), "{bands:?} total={total}");
@@ -1366,8 +1561,16 @@ mod tests {
     }
 
     #[test]
+    fn when_full_combines_only_after_overflow() {
+        assert!(!should_combine_when_full(5, 8));
+        assert!(should_combine_when_full(9, 8));
+        assert!(!should_combine_when_full(9, 0));
+        assert_eq!(hotseat_tile_capacity(360.0, 38.0), 9);
+    }
+
+    #[test]
     fn dock_bands_vertical_monitor_keeps_icons() {
-        let status = status_cluster_height(true, true, true, true, true, true, true);
+        let status = status_cluster_height(true, true, true, true, true, true, true, 0);
         let bands = dock_bands(1080.0, 44.0, status, 4.0);
         assert!(!bands_overlap(bands), "{bands:?}");
         assert!(bands.seat_len > 200.0, "vertical hotseat too small: {bands:?}");
@@ -1543,6 +1746,35 @@ mod tests {
         assert!((wave_eased_value(1.0, 2.0, 0.25) - 1.15625).abs() < 0.001);
         assert_eq!(wave_eased_value(1.0, 2.0, 1.0), 2.0);
         assert!((wave_eased_value(2.0, 1.0, 0.25) - 1.84375).abs() < 0.001);
+    }
+
+    #[test]
+    fn auto_hide_tucks_leaving_peek() {
+        assert_eq!(
+            tuck_bar_outward(0, 900, 100, 48, 3, DockEdge::Bottom),
+            (0, 945, 100, 48)
+        );
+        assert_eq!(
+            tuck_bar_outward(0, 0, 100, 48, 3, DockEdge::Top),
+            (0, -45, 100, 48)
+        );
+        assert_eq!(
+            tuck_bar_outward(0, 0, 48, 100, 3, DockEdge::Left),
+            (-45, 0, 48, 100)
+        );
+        assert_eq!(
+            tuck_bar_outward(1000, 0, 48, 100, 3, DockEdge::Right),
+            (1045, 0, 48, 100)
+        );
+    }
+
+    #[test]
+    fn auto_hide_edge_hit_pad() {
+        let mon = (0, 0, 1920, 1080);
+        assert!(cursor_on_auto_hide_edge(100, 1075, mon, 10, DockEdge::Bottom));
+        assert!(!cursor_on_auto_hide_edge(100, 1000, mon, 10, DockEdge::Bottom));
+        assert!(cursor_on_auto_hide_edge(5, 100, mon, 10, DockEdge::Left));
+        assert!(!cursor_on_auto_hide_edge(50, 100, mon, 10, DockEdge::Left));
     }
 
     #[test]
