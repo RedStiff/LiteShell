@@ -72,7 +72,8 @@ const WIFI_MAX_VISIBLE: usize = 10;
 const VOLUME_WIDTH_DIP: f32 = 300.0;
 const VOLUME_HEIGHT_DIP: f32 = 120.0;
 const CALENDAR_WIDTH_DIP: f32 = 320.0;
-const CALENDAR_HEIGHT_DIP: f32 = 520.0;
+const CALENDAR_HEIGHT_DIP: f32 = 560.0;
+const CALENDAR_MAX_HEIGHT_DIP: f32 = 680.0;
 const LANGUAGE_WIDTH_DIP: f32 = 260.0;
 const LANGUAGE_HEIGHT_DIP: f32 = 280.0;
 const BATTERY_WIDTH_DIP: f32 = 260.0;
@@ -243,6 +244,8 @@ enum BarCmd {
     ToggleOverflow,
     ToggleSeatOverflow,
     ClickTray(TrayIcon),
+    /// Native right-click menu for a tray icon (Explorer / owner hwnd).
+    ContextTray(TrayIcon),
     ToggleCornerTray(String),
     ConnectWifi { guid: GUID, profile: String },
     SetWifiRadio { on: bool },
@@ -262,6 +265,7 @@ enum BarCmd {
     OpenPowerSettings,
     ToggleDesktop,
     OpenTaskView,
+    OpenNotificationCenter,
     OpenNotificationSettings,
     OpenSearch,
     OpenWinX,
@@ -1565,9 +1569,9 @@ impl ShellApp {
             PopoutId::WinX => (240.0, 120.0, WINX_WIDTH_DIP, WINX_HEIGHT_DIP),
             PopoutId::Calendar => (
                 CALENDAR_WIDTH_DIP,
-                CALENDAR_HEIGHT_DIP,
+                420.0,
                 CALENDAR_WIDTH_DIP,
-                CALENDAR_HEIGHT_DIP,
+                CALENDAR_MAX_HEIGHT_DIP,
             ),
             PopoutId::Language => (
                 LANGUAGE_WIDTH_DIP,
@@ -3042,7 +3046,31 @@ impl ShellApp {
             BarCmd::ToggleSeatOverflow => {
                 self.toggle_overflow_panel(OverflowPanel::Windows, event_loop);
             }
-            BarCmd::ClickTray(icon) => tray::click_notify_icon(&icon),
+            BarCmd::ClickTray(icon) => {
+                if let Some(pop) = self.popout_mut(PopoutId::Overflow) {
+                    pop.arm_focus_grace();
+                }
+                if !tray::click_notify_icon_button(&icon, false) {
+                    logutil::info(&format!(
+                        "tray LMB: no callback yet title={}",
+                        icon.title
+                    ));
+                }
+            }
+            BarCmd::ContextTray(icon) => {
+                // Keep overflow open — hiding it was the "ПКМ closes tray" bug.
+                // Grace so focus moving to the app menu does not dismiss us.
+                if let Some(pop) = self.popout_mut(PopoutId::Overflow) {
+                    pop.ignore_focus_loss_until =
+                        Instant::now() + Duration::from_millis(1500);
+                }
+                if !tray::click_notify_icon_button(&icon, true) {
+                    logutil::info(&format!(
+                        "tray RMB: no callback yet title={}",
+                        icon.title
+                    ));
+                }
+            }
             BarCmd::ToggleCornerTray(key) => {
                 let icon = self
                     .tray_icons
@@ -3122,6 +3150,10 @@ impl ShellApp {
             BarCmd::OpenTaskView => {
                 self.hide_all_popouts(event_loop);
                 hotkey::open_task_view();
+            }
+            BarCmd::OpenNotificationCenter => {
+                self.hide_all_popouts(event_loop);
+                hotkey::open_notification_center();
             }
             BarCmd::OpenNotificationSettings => {
                 self.hide_all_popouts(event_loop);
@@ -5363,11 +5395,16 @@ fn paint_status_cluster(
             let tip = format!(
                 "{}\n{}",
                 icon.title,
-                loc::t("ПКМ: сховати з панелі", "Right-click: hide from taskbar")
+                loc::t(
+                    "ПКМ: меню програми · СКМ: на панелі",
+                    "Right-click: app menu · Middle-click: pin to taskbar",
+                )
             );
             let response = button.on_hover_text(tip);
-            if response.secondary_clicked() {
+            if response.middle_clicked() {
                 *cmd = BarCmd::ToggleCornerTray(icon.pin_key());
+            } else if response.secondary_clicked() {
+                *cmd = BarCmd::ContextTray(icon.clone());
             } else if response.clicked() {
                 *cmd = BarCmd::ClickTray(icon.clone());
             }
@@ -6102,8 +6139,8 @@ fn paint_tray_overflow(
     ui.colored_label(
         chrome::muted(),
         loc::t(
-            "ПКМ — показати або сховати на панелі",
-            "Right-click to show or hide on the taskbar",
+            "ПКМ — меню програми · СКМ — на панелі",
+            "Right-click — app menu · Middle-click — pin to taskbar",
         ),
     );
     ui.separator();
@@ -6154,22 +6191,26 @@ fn paint_tray_overflow(
                         Image::new((tex.id(), Vec2::splat(chrome::BAR_ICON_SIZE)))
                             .fit_to_exact_size(Vec2::splat(chrome::BAR_ICON_SIZE))
                     });
-                    let tip = if pinned {
-                        format!(
-                            "{}\n{}",
-                            icon.title,
-                            loc::t("ПКМ: сховати з панелі", "Right-click: hide from taskbar")
-                        )
-                    } else {
-                        format!(
-                            "{}\n{}",
-                            icon.title,
-                            loc::t("ПКМ: показати на панелі", "Right-click: show on taskbar")
-                        )
-                    };
+                    let tip = format!(
+                        "{}\n{}",
+                        icon.title,
+                        if pinned {
+                            loc::t(
+                                "ПКМ: меню програми · СКМ: сховати з панелі",
+                                "Right-click: app menu · Middle-click: hide from taskbar",
+                            )
+                        } else {
+                            loc::t(
+                                "ПКМ: меню програми · СКМ: показати на панелі",
+                                "Right-click: app menu · Middle-click: show on taskbar",
+                            )
+                        }
+                    );
                     let response = paint_icon_button(ui, &icon.title, image, pinned).on_hover_text(tip);
-                    if response.secondary_clicked() {
+                    if response.middle_clicked() {
                         cmd = BarCmd::ToggleCornerTray(icon.pin_key());
+                    } else if response.secondary_clicked() {
+                        cmd = BarCmd::ContextTray(icon.clone());
                     } else if response.clicked() {
                         cmd = BarCmd::ClickTray(icon.clone());
                     }
@@ -6633,32 +6674,43 @@ fn paint_calendar_panel(ui: &mut egui::Ui, year: i32, month: u32, today: (i32, u
         });
     ui.add_space(8.0);
     ui.separator();
-    ui.add_space(6.0);
+    ui.add_space(4.0);
     ui.label(
         RichText::new(loc::t("Сповіщення", "Notifications"))
             .color(chrome::text())
             .size(14.0)
             .strong(),
     );
-    ui.colored_label(
-        chrome::muted(),
-        loc::t("Немає нових сповіщень", "No new notifications"),
-    );
-    ui.add_space(6.0);
-    if ui
-        .add(
-            Button::new(loc::t(
-                "Параметри сповіщень",
-                "Notification settings",
-            ))
-            .fill(chrome::elevated())
-            .sense(Sense::click())
-            .corner_radius(chrome::row_rounding()),
-        )
-        .clicked()
-    {
-        cmd = BarCmd::OpenNotificationSettings;
-    }
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::splat(6.0);
+        let btn_h = 32.0;
+        if ui
+            .add_sized(
+                Vec2::new((ui.available_width() - 6.0) * 0.55, btn_h),
+                Button::new(loc::t("Центр сповіщень", "Notification center"))
+                    .fill(chrome::elevated())
+                    .sense(Sense::click())
+                    .corner_radius(chrome::row_rounding()),
+            )
+            .on_hover_text(loc::t("Win+N", "Win+N"))
+            .clicked()
+        {
+            cmd = BarCmd::OpenNotificationCenter;
+        }
+        if ui
+            .add_sized(
+                Vec2::new(ui.available_width(), btn_h),
+                Button::new(loc::t("Параметри", "Settings"))
+                    .fill(chrome::elevated())
+                    .sense(Sense::click())
+                    .corner_radius(chrome::row_rounding()),
+            )
+            .clicked()
+        {
+            cmd = BarCmd::OpenNotificationSettings;
+        }
+    });
     cmd
 }
 

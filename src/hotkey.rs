@@ -316,6 +316,23 @@ pub fn open_task_view() {
     crate::logutil::info("open Task View (inject Win+Tab)");
 }
 
+/// Open Windows Notification Center (same as Win+N). No Explorer tray dependency.
+pub fn open_notification_center() {
+    let n_vk = VIRTUAL_KEY(0x4E);
+    let n_scan = scan_or(n_vk, 0x31);
+    let win_scan = scan_or(VK_LWIN, 0x5B);
+    let events = [
+        key_input(VK_LWIN, win_scan, false),
+        key_input(n_vk, n_scan, false),
+        key_input(n_vk, n_scan, true),
+        key_input(VK_LWIN, win_scan, true),
+    ];
+    unsafe {
+        SendInput(&events, size_of::<INPUT>() as i32);
+    }
+    crate::logutil::info("open Notification Center (inject Win+N)");
+}
+
 fn inject_start_cancel_mask() {
     let e8_scan = scan_or(VK_START_CANCEL, SCAN_MENU_MASK);
     let f24_scan = scan_or(VK_F24, 0x76);
