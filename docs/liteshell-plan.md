@@ -49,7 +49,7 @@ flowchart LR
 2. Ярлики: `%APPDATA%\Microsoft\Windows\Start Menu\Programs` і `%ProgramData%\Microsoft\Windows\Start Menu\Programs` (через env, не `SHGetKnownFolderPath`). Групи = **перший рівень папок** під `Programs`; кореневі `.lnk` у групі `Programs`. API: `StartGroup { name, items }`. Flyout: `CollapsingHeader` + A–Z jump.
 3. Фільтр substring у пам’яті; Enter/клік = `ShellExecuteW` абсолютного `.lnk`.
 4. Іконки: `SHGetFileInfoW` + `DrawIconEx` у DIB + PNG на диск.
-5. Ліва Win **ковтається** і тоглить наше меню **лише на keyup** (`win_key_state`); акорди Win+E/R/D/L/Tab відтворюються. Права Win не перехоплюється. Після кожного solo-toggle UI-потік **закриває рідний Пуск** (`start_dismiss.rs`, skip наших HWND, без глобального Esc), з кількома повторами, бо Start з’являється асинхронно. Dummy `vkE8` лишається як маска хука, але сам по собі Win11 Start не глушить.
+5. Ліва Win **ковтається** і тоглить наше меню **лише на keyup** (`win_key_state`); Win+E → Files (B4); акорди Win+R/D/L/Tab відтворюються. Права Win не перехоплюється. Після solo-toggle UI **одноразово** закриває рідний Пуск (`start_dismiss.rs`; 1× retry лише якщо `IAppVisibility` без HWND). Dummy `vkE8` лишається як маска хука.
 6. **Бар + окремі popout-вікна** (один EventLoop, **не** спільний Start-flyout): Start 480×640 зліва; Wi-Fi / Volume / BT / overflow справа над баром; ПКМ-меню задачі — окреме вікно. Бар **завжди 48 DIP**, `min=max`. Кнопки pinned/running — **лише іконки** (`TILE_SIZE_DIP` 36), tooltip = назва, без SHGFI_LINKOVERLAY. Wi-Fi чіп — гліф Segoe MDL2, не SSID; точка = connected. Wi-Fi панель: список SSID, refresh ~3 с + кнопка, `WlanSetInterface` radio, connect з профілем, settings як secondary. Volume: `IAudioEndpointVolume` слайдер 0–100 + mute (не ms-settings як primary). BT: маленька панель on/off + settings. Hide popout лише після `saw_focus` + grace ~400 мс і якщо FG не наш HWND (усі popout HWND у skip dismiss).
 7. **Не ставити** Winlogon `Shell`. **Не викликати** `SPI_SETWORKAREA` у цьому інкременті (Explorer лишається власником work area). Немає столу / Store-каталогу.
 
@@ -137,7 +137,7 @@ flowchart LR
 - [x] Host relaunch на crash; exit **42** → restore Explorer (кнопка Settings).
 - [x] Work area: coexistence без dual AppBar (поки Explorer taskbar живий); sole shell — наш AppBar; SPI throttled.
 - [ ] Ручний тест: sign-out на **тестовому** профілі; RSS без shell-explorer; panic. **Не** основний профіль, доки B2 не закриє tray.
-- `start_dismiss` лишається до B5 (StartHost може ще з’являтись).
+- `start_dismiss` спрощено в B5.2 (single-shot; StartHost рідко з’являється при swallow LWin).
 
 **Ще не в B1:** власний `Shell_TrayWnd`, desktop icons, file manager.
 
@@ -150,26 +150,28 @@ flowchart LR
 - [x] Cairo: hide native + ABS_AUTOHIDE + TaskbarCreated broadcast
 - [x] `LiteShellTraySink` + inject `liteshell_tray_hook.dll` → forward Explorer `WM_COPYDATA`
 - [x] Лог `with_callback>0` / `hook=true` (Cairo, Explorer лишається shell)
+- [x] Wire-парс 32-bit HWND/HICON (не x64 `NOTIFYICONDATAW`) + `NOTIFYICON_VERSION_4` кліки
 - Overflow LiteShell лишається UI; джерело — живий host, не лише реєстр
 
-**Exit:** типова tray-апка (Discord/Steam/etc.) показує меню ПКМ; corner pin працює.
+**Exit:** типова tray-апка (Discord/Steam/etc.) показує меню ПКМ; corner pin працює. Ручна перевірка ПКМ після wire-fix.
 
 #### B3 — Власний desktop
 
 Мета: стіл без `Progman` / `WorkerW` Explorer.
 
-- Повноекранний desktop HWND під баром: шпалери (`SystemParametersInfo` / IDesktopWallpaper).
-- Іконки стільниці: Desktop Known Folder + `.lnk`/файли; ПКМ мінімум: New / Refresh / Display / Paste.
-- Win+D / show-desktop → minimize-all **і** фокус desktop.
+- [x] `src/desktop.rs`: dormant поки є `Progman` (Cairo); surface коли Progman відсутній (B1+)
+- [x] Шпалери `SPI_GETDESKWALLPAPER` + JPEG/PNG blit; іконки Desktop KF; ПКМ Refresh / New Folder / Display
+- [x] Win+D → `desktop::show_desktop` (minimize-all + focus) або Explorer `ToggleDesktop`
+- [ ] Paste з clipboard; повніші New (shortcut); multi-monitor polish
 
-**Exit:** логін дає шпалери + іконки; без Explorer desktop window.
+**Exit:** логін без Explorer desktop window → шпалери + іконки LiteShell.
 
 #### B4 — Мінімальний файловий шар
 
 Мета: відкривати папки без shell-Explorer UI; діалоги ОС — делегація.
 
-1. Спочатку: Win+E / «Відкрити розташування» → thin `explorer.exe` window (не shell).
-2. Потім у тій же фазі: власне LiteShell folder window (list/grid Known Folders).
+1. [x] Win+E → thin `explorer.exe` (`shell:MyComputerFolder`); «Відкрити розташування» вже `/select`.
+2. [x] LiteShell Files popout (`src/files.rs`): Known Folders → list_dir; «У Explorer» / open file; Win+E відкриває його.
 
 Не реалізовувати повний namespace/CID; Common Item Dialog лишається системним.
 
@@ -179,10 +181,10 @@ flowchart LR
 
 Мета: RAM-виграш після того, як LiteShell покриває їхні ролі. Кожен крок — окремий інкремент + RSS до/після.
 
-1. Widgets / taskbar feeds / Copilot pin — політики/реєстр «не показувати».
-2. `StartMenuExperienceHost` — підтвердити, що Win його не піднімає; прибрати retry-dismiss з hot path.
-3. `SearchHost` UI — не видаляти бінарник; блокувати автозапуск shell search UI.
-4. `ShellHost` XAML tray — після B2 непотрібний.
+1. [x] Widgets / taskbar feeds / Copilot pin — HKCU (`src/slim_hosts.rs`, Setting `declutter_shell_hosts`).
+2. [x] `StartMenuExperienceHost`: single-shot dismiss + optional 1×200 ms retry only if `IAppVisibility` без HWND; без 10× EnumWindows (`start_dismiss.rs`).
+3. [x] `SearchHost` UI: HKCU `SearchboxTaskbarMode=0` + cache + `DisableSearchBoxSuggestions` / Bing off (`slim_hosts.rs`); бінарник не чіпаємо; WSearch indexer — окремо (B5.5).
+4. [x] `ShellHost` XAML tray: незалежність після B2 NIM — marker HKCU + одноразовий `SW_HIDE` видимих вікон `shellhost.exe` (**без** TerminateProcess / rename; `ShellExperienceHost` не чіпаємо).
 5. Опційно звузити індексатор Search — **окреме** рішення (не обов’язково для shell).
 
 **Ніколи в B5:** `dwm`, `sihost` (без тестів), `ctfmon` / `TextInputHost`, масове вбивство `RuntimeBroker`.

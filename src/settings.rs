@@ -91,6 +91,9 @@ pub struct Settings {
     /// Cairo-style: hide Explorer `Shell_TrayWnd` while LiteShell runs (Explorer stays shell).
     #[serde(default = "default_true")]
     pub hide_native_taskbar: bool,
+    /// B5.1–B5.4: Widgets/Feeds/Copilot + Search UI + ShellHost soft-hide (no kills).
+    #[serde(default = "default_true")]
+    pub declutter_shell_hosts: bool,
 }
 
 fn default_true() -> bool {
@@ -121,6 +124,7 @@ impl Default for Settings {
             taskbar_apps_on: TaskbarAppsOn::AllDisplays,
             corner_tray: Vec::new(),
             hide_native_taskbar: true,
+            declutter_shell_hosts: true,
         }
     }
 }

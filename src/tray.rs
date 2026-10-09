@@ -17,9 +17,8 @@ use windows::Win32::System::Memory::{
     VirtualAllocEx, VirtualFreeEx, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE,
 };
 use windows::Win32::System::Threading::{
-    AttachThreadInput, CreateRemoteThread, GetCurrentThreadId, OpenProcess, WaitForSingleObject,
-    PROCESS_CREATE_THREAD, PROCESS_QUERY_INFORMATION, PROCESS_VM_OPERATION, PROCESS_VM_READ,
-    PROCESS_VM_WRITE,
+    CreateRemoteThread, OpenProcess, WaitForSingleObject, PROCESS_CREATE_THREAD,
+    PROCESS_QUERY_INFORMATION, PROCESS_VM_OPERATION, PROCESS_VM_READ, PROCESS_VM_WRITE,
 };
 use windows::Win32::UI::Controls::{TBBUTTON, TB_BUTTONCOUNT, TB_GETBUTTON, TB_GETBUTTONTEXTW};
 use windows::Win32::System::Registry::{
@@ -27,18 +26,18 @@ use windows::Win32::System::Registry::{
     KEY_READ, KEY_SET_VALUE, REG_DWORD, RRF_RT_REG_BINARY, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, HKEY,
 };
 use windows::Win32::UI::Shell::{
-    DefSubclassProc, SetWindowSubclass, SHGetKnownFolderPath, KF_FLAG_DEFAULT, NOTIFYICONDATAW,
-    NIF_GUID,
+    DefSubclassProc, SetWindowSubclass, SHGetKnownFolderPath, KF_FLAG_DEFAULT, NIF_GUID,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, CallWindowProcW, CopyIcon, CreateWindowExW, DefWindowProcW,
     DestroyIcon, DestroyWindow, EnumWindows, FindWindowExW, FindWindowW, GetClassNameW,
-    GetCursorPos, GetWindowRect, GetWindowThreadProcessId, IsWindow, PostMessageW, RegisterClassW,
-    RegisterWindowMessageW, SendMessageW, SendNotifyMessageW, SetForegroundWindow,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, CW_USEDEFAULT, GWLP_USERDATA, GWLP_WNDPROC,
-    HICON, HMENU, HWND_BROADCAST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE,
-    SW_SHOWNOACTIVATE, WINDOW_EX_STYLE, WM_CONTEXTMENU, WM_COPYDATA, WM_CREATE, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_NCCREATE, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_USER, WNDCLASSW, WNDPROC, WS_POPUP,
+    GetCursorPos, GetWindowRect, GetWindowThreadProcessId, IsWindow, PostMessageW,
+    RegisterClassW, RegisterWindowMessageW, SendMessageW, SendNotifyMessageW,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, CW_USEDEFAULT,
+    GWLP_USERDATA, GWLP_WNDPROC, HICON, HMENU, HWND_BROADCAST, HWND_TOPMOST, SWP_NOACTIVATE,
+    SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, WINDOW_EX_STYLE, WM_CONTEXTMENU, WM_COPYDATA,
+    WM_CREATE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_NCCREATE, WM_NULL, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_USER, WNDCLASSW, WNDPROC, WS_POPUP,
 };
 
 use crate::icons;
@@ -46,6 +45,7 @@ use crate::logutil;
 
 #[allow(dead_code)]
 const NIF_MESSAGE: u32 = 1;
+#[allow(dead_code)]
 const NIF_ICON: u32 = 2;
 const NIF_TIP: u32 = 4;
 const COPYDATA_TRAY: usize = 1;
@@ -56,6 +56,22 @@ const NIN_KEYSELECT: u32 = WM_USER + 1;
 const NIM_ADD: u32 = 0;
 const NIM_MODIFY: u32 = 1;
 const NIM_DELETE: u32 = 2;
+const NIM_SETVERSION: u32 = 4;
+/// Wire `NOTIFYICONDATA` inside `TRAYNOTIFYDATA` uses 32-bit HWND/HICON (see zebar systray-util).
+const TRAY_WIRE_HWND: usize = 4;
+const TRAY_WIRE_UID: usize = 8;
+const TRAY_WIRE_FLAGS: usize = 12;
+const TRAY_WIRE_CALLBACK: usize = 16;
+#[allow(dead_code)]
+const TRAY_WIRE_HICON: usize = 20;
+const TRAY_WIRE_TIP: usize = 24;
+const TRAY_WIRE_TIP_BYTES: usize = 256;
+/// Wire offset of `uVersion` (union with `uTimeout`) after `szInfo[256]`.
+const TRAY_WIRE_VERSION: usize = 800;
+const TRAY_WIRE_GUID: usize = 936;
+/// Classic Vista+ wire NID size including `hBalloonIcon` (32-bit handles).
+const TRAY_WIRE_NID_SIZE: usize = 956;
+const NOTIFY_ICON_VERSION_4: u32 = 4;
 const CLSID_TRAY_NOTIFY: GUID = GUID::from_u128(0x25DEAD04_1EAC_4911_9E3A_AD0A4AB560FD);
 /// Legacy ITrayNotify (pre-Win8). Unused on Win11 but kept as fallback.
 const IID_ITRAY_NOTIFY_LEGACY: GUID = GUID::from_u128(0xFB852B2C_6BAD_4605_9551_F15F87830935);
@@ -117,6 +133,8 @@ pub struct TrayIcon {
     pub hwnd: isize,
     pub uid: u32,
     pub callback: u32,
+    /// `NOTIFYICON_VERSION` / `_4` from NIM_SETVERSION (affects click wParam/lParam).
+    pub notify_version: u32,
     pub rgba: Option<Vec<u8>>,
     /// Explorer NOTIFYITEM.dwPreference (0 when inactive, 1 never, 2 always).
     pub preference: u32,
@@ -254,6 +272,8 @@ pub fn list_notify_icons() -> Vec<TrayIcon> {
         }
     }
 
+    refresh_tray_display_icons(&mut icons);
+
     let with_cb = icons.iter().filter(|i| i.callback != 0).count();
     let fingerprint = (icons.len() as u32)
         .wrapping_mul(1009)
@@ -281,6 +301,7 @@ fn enrich_live_from_registry(live: &mut TrayIcon, reg: &TrayIcon) {
     if live.rgba.is_none() {
         live.rgba = reg.rgba.clone();
     }
+    // Live NIM tip is authoritative; never replace a non-empty live tip with registry InitialTooltip.
     if live.title.is_empty() && !reg.title.is_empty() {
         live.title = reg.title.clone();
     }
@@ -295,6 +316,36 @@ fn enrich_live_from_registry(live: &mut TrayIcon, reg: &TrayIcon) {
     }
     if reg.preference == PREFERENCE_SHOW_ALWAYS {
         live.preference = PREFERENCE_SHOW_ALWAYS;
+    }
+}
+
+/// Prefer live COM HICONs, then exe shell icons — avoid sticky registry snapshots.
+fn refresh_tray_display_icons(icons: &mut [TrayIcon]) {
+    let com = com_icons().lock().ok();
+    for icon in icons.iter_mut() {
+        let mut from_com = false;
+        if let Some(ref guard) = com {
+            if let Some(live) = guard
+                .get(&icon_key(icon))
+                .or_else(|| guard.values().find(|other| icons_match(icon, other)))
+            {
+                if let Some(ref rgba) = live.rgba {
+                    icon.rgba = Some(rgba.clone());
+                    from_com = true;
+                }
+            }
+        }
+        if from_com {
+            continue;
+        }
+        if !icon.exe.is_empty() {
+            if let Some(rgba) = icons::rgba_from_path(
+                std::path::Path::new(&icon.exe),
+                crate::chrome::BAR_ICON_SIZE as i32,
+            ) {
+                icon.rgba = Some(rgba);
+            }
+        }
     }
 }
 
@@ -527,75 +578,79 @@ pub fn click_notify_icon_button(icon: &TrayIcon, right: bool) -> bool {
         ));
         return false;
     };
-    post_notify_click(hwnd, uid, callback, right);
+    let version = resolve_notify_version(icon);
+    post_notify_click(hwnd, uid, callback, version, right);
     logutil::info(&format!(
-        "tray {}-click hwnd={} uid={} cb={} title={}",
+        "tray {}-click hwnd={hwnd:#x} uid={uid} cb={callback} ver={version} title={}",
         if right { "right" } else { "left" },
-        hwnd,
-        uid,
-        callback,
         icon.title
     ));
     true
 }
 
-fn post_notify_click(hwnd: isize, uid: u32, callback: u32, right: bool) {
+fn post_notify_click(hwnd: isize, uid: u32, callback: u32, version: u32, right: bool) {
     let window = HWND(hwnd as *mut core::ffi::c_void);
+    if !unsafe { IsWindow(Some(window)).as_bool() } {
+        logutil::info(&format!("tray click: IsWindow=0 hwnd={hwnd:#x}"));
+        return;
+    }
     unsafe {
         let mut pid = 0u32;
-        let target_tid = GetWindowThreadProcessId(window, Some(&mut pid));
-        let self_tid = GetCurrentThreadId();
+        let _ = GetWindowThreadProcessId(window, Some(&mut pid));
         if pid != 0 {
             let _ = AllowSetForegroundWindow(pid);
         }
-        let attached = target_tid != 0
-            && target_tid != self_tid
-            && AttachThreadInput(self_tid, target_tid, true).as_bool();
+        // TrackPopupMenu in many tray apps needs the owner foreground.
+        let _ = SetForegroundWindow(window);
 
-        if right {
-            let mut cursor = windows::Win32::Foundation::POINT::default();
-            let _ = GetCursorPos(&mut cursor);
-            let _ = PostMessageW(
-                Some(window),
-                callback,
-                WPARAM(uid as usize),
-                LPARAM(WM_RBUTTONDOWN as isize),
-            );
-            let _ = PostMessageW(
-                Some(window),
-                callback,
-                WPARAM(uid as usize),
-                LPARAM(WM_RBUTTONUP as isize),
-            );
-            let wparam = WPARAM(
-                ((cursor.y as u32) << 16 | (cursor.x as u32 & 0xffff)) as usize,
-            );
-            let lparam = LPARAM(((uid as isize) << 16) | (WM_CONTEXTMENU as isize));
-            let _ = PostMessageW(Some(window), callback, wparam, lparam);
+        let mut cursor = windows::Win32::Foundation::POINT::default();
+        let _ = GetCursorPos(&mut cursor);
+
+        // Match Explorer/zebar: mouse DOWN+UP, then v3+ extras (NIN_SELECT / WM_CONTEXTMENU).
+        // SendNotifyMessage — async, no UI deadlock (unlike SendMessage+AttachThreadInput).
+        let mouse: &[u32] = if right {
+            &[WM_RBUTTONDOWN, WM_RBUTTONUP]
         } else {
-            let _ = SetForegroundWindow(window);
-            let _ = PostMessageW(
-                Some(window),
-                callback,
-                WPARAM(uid as usize),
-                LPARAM(WM_LBUTTONDOWN as isize),
-            );
-            let _ = PostMessageW(
-                Some(window),
-                callback,
-                WPARAM(uid as usize),
-                LPARAM(WM_LBUTTONUP as isize),
-            );
-            let _ = PostMessageW(
-                Some(window),
-                callback,
-                WPARAM(uid as usize),
-                LPARAM(NIN_SELECT as isize),
-            );
+            &[WM_LBUTTONDOWN, WM_LBUTTONUP]
+        };
+        for &ev in mouse {
+            notify_icon_message(window, callback, uid, version, ev, cursor);
         }
-        if attached {
-            let _ = AttachThreadInput(self_tid, target_tid, false);
+        // Explorer sends NIN_SELECT / WM_CONTEXTMENU for notify version >= 3.
+        if version >= 3 {
+            let extra = if right { WM_CONTEXTMENU } else { NIN_SELECT };
+            notify_icon_message(window, callback, uid, version, extra, cursor);
         }
+        // Lets TrackPopupMenu dismiss cleanly when clicking away (MSDN tray sample).
+        let _ = PostMessageW(Some(window), WM_NULL, WPARAM(0), LPARAM(0));
+    }
+}
+
+/// Pack tray callback wParam/lParam like Shell32 / zebar systray-util.
+fn notify_icon_message(
+    window: HWND,
+    callback: u32,
+    uid: u32,
+    version: u32,
+    message: u32,
+    cursor: windows::Win32::Foundation::POINT,
+) {
+    // version > 3 (NOTIFYICON_VERSION_4): wParam=MAKELONG(x,y), lParam=MAKELPARAM(msg, uid)
+    // version <= 3 (incl. 0): wParam=uid, lParam=MAKELPARAM(msg, 0)
+    let (wparam, lparam) = if version > 3 {
+        let wparam = WPARAM(
+            (((cursor.y as u16 as u32) << 16) | (cursor.x as u16 as u32)) as usize,
+        );
+        let lparam = LPARAM((((uid as u32) << 16) | (message & 0xffff)) as isize);
+        (wparam, lparam)
+    } else {
+        (
+            WPARAM(uid as usize),
+            LPARAM((message & 0xffff) as isize),
+        )
+    };
+    unsafe {
+        let _ = SendNotifyMessageW(window, callback, wparam, lparam);
     }
 }
 
@@ -608,7 +663,7 @@ fn resolve_notify_target(icon: &TrayIcon) -> Option<(isize, u32, u32)> {
         if live.hwnd != 0 {
             hwnd = live.hwnd;
         }
-        if live.uid != 0 {
+        if live.uid != 0 || live.callback != 0 {
             uid = live.uid;
         }
         if live.callback != 0 {
@@ -646,7 +701,23 @@ fn resolve_notify_target(icon: &TrayIcon) -> Option<(isize, u32, u32)> {
     if hwnd == 0 || callback == 0 {
         return None;
     }
+    let window = HWND(hwnd as *mut core::ffi::c_void);
+    if !unsafe { IsWindow(Some(window)).as_bool() } {
+        return None;
+    }
     Some((hwnd, uid, callback))
+}
+
+fn resolve_notify_version(icon: &TrayIcon) -> u32 {
+    if icon.notify_version != 0 {
+        return icon.notify_version;
+    }
+    if let Some(live) = lookup_live_icon(icon) {
+        if live.notify_version != 0 {
+            return live.notify_version;
+        }
+    }
+    0
 }
 
 /// True when we have a live owner hwnd + uCallbackMessage (native tray menu possible).
@@ -795,6 +866,7 @@ fn read_toolbar_icons(toolbar: HWND) -> Result<Vec<TrayIcon>, String> {
                 hwnd: tray.hwnd as isize,
                 uid: tray.uid,
                 callback: tray.callback,
+                notify_version: 0,
                 rgba: None,
                 preference: PREFERENCE_SHOW_WHEN_ACTIVE,
                 guid: GUID::default(),
@@ -991,7 +1063,14 @@ fn list_from_notify_settings() -> Vec<TrayIcon> {
                 continue;
             }
 
-            let rgba = snapshot.as_deref().and_then(png_bytes_to_rgba);
+            // Prefer live shell icon from the exe — IconSnapshot often keeps old badges
+            // (Defender alert / Intel update) long after the app tip is fine.
+            let rgba = if !exe.is_empty() {
+                icons::rgba_from_path(std::path::Path::new(&exe), crate::chrome::BAR_ICON_SIZE as i32)
+                    .or_else(|| snapshot.as_deref().and_then(png_bytes_to_rgba))
+            } else {
+                snapshot.as_deref().and_then(png_bytes_to_rgba)
+            };
             let title = if !tip.is_empty() {
                 tip
             } else {
@@ -1010,6 +1089,7 @@ fn list_from_notify_settings() -> Vec<TrayIcon> {
                     hwnd,
                     uid,
                     callback: 0,
+                    notify_version: 0,
                     rgba,
                     preference: if promoted {
                         PREFERENCE_SHOW_ALWAYS
@@ -1403,6 +1483,7 @@ unsafe extern "system" fn cb_notify(
             hwnd,
             uid,
             callback: 0,
+            notify_version: 0,
             rgba: rgba_from_hicon(item.hicon),
             preference: item.dw_preference,
             guid: item.guid,
@@ -1935,64 +2016,135 @@ fn handle_copydata(lparam: LPARAM) {
         return;
     }
     let cds = unsafe { &*(lparam.0 as *const CopyData) };
-    if cds.dw_data != COPYDATA_TRAY || cds.lp_data.is_null() || cds.cb_data < 16 {
+    if cds.dw_data != COPYDATA_TRAY || cds.lp_data.is_null() || cds.cb_data < 24 {
         return;
     }
     let bytes =
         unsafe { std::slice::from_raw_parts(cds.lp_data as *const u8, cds.cb_data as usize) };
     let magic = u32::from_le_bytes(bytes[0..4].try_into().unwrap_or([0; 4]));
+    if magic != TRAY_MAGIC {
+        return;
+    }
     let message = u32::from_le_bytes(bytes[4..8].try_into().unwrap_or([0; 4]));
-    let nid = if magic == TRAY_MAGIC { &bytes[8..] } else { bytes };
-    if nid.len() < 40 {
+    let nid = &bytes[8..];
+    if nid.len() < TRAY_WIRE_TIP {
         return;
     }
 
-    let (hwnd, uid, flags, mut callback, hicon_bits, tip_from_struct, guid) =
-        parse_notify_icon_data(nid);
+    let parsed = parse_tray_wire_nid(nid);
+    let hwnd = parsed.hwnd;
+    let uid = parsed.uid;
+    let flags = parsed.flags;
+    let mut callback = parsed.callback;
+    let mut notify_version = parsed.set_version;
+    // zebar ShellTrayMessage: optional u32 version after the classic 956-byte NID.
+    if notify_version == 0 && bytes.len() >= 8 + TRAY_WIRE_NID_SIZE + 4 {
+        let v = u32::from_le_bytes(
+            bytes[8 + TRAY_WIRE_NID_SIZE..8 + TRAY_WIRE_NID_SIZE + 4]
+                .try_into()
+                .unwrap_or([0; 4]),
+        );
+        if v > 0 && v <= NOTIFY_ICON_VERSION_4 {
+            notify_version = v;
+        }
+    }
+
     if message == NIM_DELETE {
         forget_notify_target(hwnd, uid);
         remove_icon(host_icons(), hwnd, uid);
         return;
     }
+    if message == NIM_SETVERSION {
+        if notify_version == 0 && nid.len() >= TRAY_WIRE_VERSION + 4 {
+            notify_version = u32::from_le_bytes(
+                nid[TRAY_WIRE_VERSION..TRAY_WIRE_VERSION + 4]
+                    .try_into()
+                    .unwrap_or([0; 4]),
+            );
+            if notify_version > NOTIFY_ICON_VERSION_4 {
+                notify_version = 0;
+            }
+        }
+        // Keep 0 if the wire field is empty — classic callback layout until a real version arrives.
+        if let Ok(mut guard) = host_icons().lock() {
+            if let Some(prev) = guard.get_mut(&(hwnd, uid)) {
+                prev.notify_version = notify_version;
+                logutil::info(&format!(
+                    "tray NIM_SETVERSION hwnd={hwnd:#x} uid={uid} ver={notify_version}"
+                ));
+            } else {
+                // SETVERSION before/without cached ADD — remember version via a stub entry.
+                guard.insert(
+                    (hwnd, uid),
+                    TrayIcon {
+                        title: String::new(),
+                        exe: icons::exe_path_for_window(HWND(hwnd as *mut core::ffi::c_void)),
+                        toolbar: 0,
+                        index: 0,
+                        hwnd,
+                        uid,
+                        callback: 0,
+                        notify_version,
+                        rgba: None,
+                        preference: PREFERENCE_SHOW_WHEN_ACTIVE,
+                        guid: parsed.guid,
+                        click_rect: None,
+                        reg_key: String::new(),
+                        source: "host",
+                    },
+                );
+                logutil::info(&format!(
+                    "tray NIM_SETVERSION hwnd={hwnd:#x} uid={uid} ver={notify_version} (stub)"
+                ));
+            }
+        }
+        return;
+    }
     if message != NIM_ADD && message != NIM_MODIFY {
         return;
     }
-    // Preserve callback across MODIFY when NIF_MESSAGE is omitted.
-    if callback == 0 {
-        if let Ok(guard) = host_icons().lock() {
-            if let Some(prev) = guard.get(&(hwnd, uid)) {
+
+    let window = HWND(hwnd as *mut core::ffi::c_void);
+    if hwnd == 0 || !unsafe { IsWindow(Some(window)).as_bool() } {
+        static BAD: AtomicU32 = AtomicU32::new(0);
+        if BAD.fetch_add(1, Ordering::Relaxed) < 6 {
+            logutil::info(&format!(
+                "tray wire drop: invalid hwnd={hwnd:#x} uid={uid} msg={message} cb={callback}"
+            ));
+        }
+        return;
+    }
+
+    // Preserve callback / version across MODIFY when flags omit them.
+    let mut prev_rgba = None;
+    let mut prev_version = 0u32;
+    if let Ok(guard) = host_icons().lock() {
+        if let Some(prev) = guard.get(&(hwnd, uid)) {
+            if callback == 0 {
                 callback = prev.callback;
             }
+            prev_rgba = prev.rgba.clone();
+            prev_version = prev.notify_version;
         }
     }
-    let mut title = tip_from_struct;
-    if title.is_empty() && flags & NIF_TIP != 0 && nid.len() >= 40 + 256 {
-        let tip: Vec<u16> = nid[40..40 + 256]
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
-            .collect();
-        let end = tip.iter().position(|&c| c == 0).unwrap_or(tip.len());
-        title = String::from_utf16_lossy(&tip[..end]).trim().to_string();
+    if notify_version == 0 {
+        notify_version = prev_version;
     }
-    let window = HWND(hwnd as *mut core::ffi::c_void);
-    let exe = if hwnd == 0 {
-        String::new()
-    } else {
-        icons::exe_path_for_window(window)
-    };
+
+    let mut title = parsed.title;
+    if title.is_empty() && flags & NIF_TIP != 0 && nid.len() >= TRAY_WIRE_TIP + TRAY_WIRE_TIP_BYTES
+    {
+        title = utf16z_from_bytes(&nid[TRAY_WIRE_TIP..TRAY_WIRE_TIP + TRAY_WIRE_TIP_BYTES]);
+    }
+    let exe = icons::exe_path_for_window(window);
     if title.is_empty() {
         title = std::path::Path::new(&exe)
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| "Tray".into());
     }
-    let rgba = if flags & NIF_ICON != 0 {
-        rgba_from_hicon(HICON(hicon_bits as *mut core::ffi::c_void))
-    } else if let Ok(guard) = host_icons().lock() {
-        guard.get(&(hwnd, uid)).and_then(|prev| prev.rgba.clone())
-    } else {
-        None
-    };
+    // Wire HICON is a foreign-process handle truncated to 32 bits — not CopyIcon-safe.
+    let rgba = prev_rgba;
     let icon = TrayIcon {
         title,
         exe,
@@ -2001,9 +2153,10 @@ fn handle_copydata(lparam: LPARAM) {
         hwnd,
         uid,
         callback,
+        notify_version,
         rgba,
         preference: PREFERENCE_SHOW_WHEN_ACTIVE,
-        guid,
+        guid: parsed.guid,
         click_rect: None,
         reg_key: String::new(),
         source: "host",
@@ -2012,32 +2165,71 @@ fn handle_copydata(lparam: LPARAM) {
     upsert_icon(host_icons(), icon);
     if message == NIM_ADD {
         logutil::info(&format!(
-            "tray NIM_ADD hwnd={hwnd} uid={uid} cb={callback}"
+            "tray NIM_ADD hwnd={hwnd:#x} uid={uid} cb={callback} ver={notify_version} tip={}",
+            parsed.title_log
         ));
     }
 }
 
-fn parse_notify_icon_data(nid: &[u8]) -> (isize, u32, u32, u32, usize, String, GUID) {
-    let hwnd = isize::from_le_bytes(nid[8..16].try_into().unwrap_or([0; 8]));
-    let uid = u32::from_le_bytes(nid[16..20].try_into().unwrap_or([0; 4]));
-    let flags = u32::from_le_bytes(nid[20..24].try_into().unwrap_or([0; 4]));
-    let callback = u32::from_le_bytes(nid[24..28].try_into().unwrap_or([0; 4]));
-    let hicon_bits = usize::from_le_bytes(nid[32..40].try_into().unwrap_or([0; 8]));
-    let mut title = String::new();
+struct TrayWireParsed {
+    hwnd: isize,
+    uid: u32,
+    flags: u32,
+    callback: u32,
+    title: String,
+    title_log: String,
+    guid: GUID,
+    set_version: u32,
+}
+
+/// Parse Shell32's on-the-wire NOTIFYICONDATA (32-bit HWND/HICON, no x64 padding).
+fn parse_tray_wire_nid(nid: &[u8]) -> TrayWireParsed {
+    let hwnd = u32::from_le_bytes(nid[TRAY_WIRE_HWND..TRAY_WIRE_HWND + 4].try_into().unwrap_or([0; 4]))
+        as isize;
+    let uid = u32::from_le_bytes(nid[TRAY_WIRE_UID..TRAY_WIRE_UID + 4].try_into().unwrap_or([0; 4]));
+    let flags =
+        u32::from_le_bytes(nid[TRAY_WIRE_FLAGS..TRAY_WIRE_FLAGS + 4].try_into().unwrap_or([0; 4]));
+    let callback = u32::from_le_bytes(
+        nid[TRAY_WIRE_CALLBACK..TRAY_WIRE_CALLBACK + 4]
+            .try_into()
+            .unwrap_or([0; 4]),
+    );
+    let title = if nid.len() >= TRAY_WIRE_TIP + TRAY_WIRE_TIP_BYTES {
+        utf16z_from_bytes(&nid[TRAY_WIRE_TIP..TRAY_WIRE_TIP + TRAY_WIRE_TIP_BYTES])
+    } else {
+        String::new()
+    };
+    let title_log = title.chars().take(32).collect::<String>();
     let mut guid = GUID::default();
-    if nid.len() >= std::mem::size_of::<NOTIFYICONDATAW>() {
-        let data = unsafe { &*(nid.as_ptr() as *const NOTIFYICONDATAW) };
-        let tip_end = data
-            .szTip
-            .iter()
-            .position(|&c| c == 0)
-            .unwrap_or(data.szTip.len());
-        title = String::from_utf16_lossy(&data.szTip[..tip_end])
-            .trim()
-            .to_string();
-        if (flags & NIF_GUID.0) != 0 || data.guidItem != GUID::default() {
-            guid = data.guidItem;
+    if nid.len() >= TRAY_WIRE_GUID + 16 {
+        let g = &nid[TRAY_WIRE_GUID..TRAY_WIRE_GUID + 16];
+        guid = GUID {
+            data1: u32::from_le_bytes(g[0..4].try_into().unwrap()),
+            data2: u16::from_le_bytes(g[4..6].try_into().unwrap()),
+            data3: u16::from_le_bytes(g[6..8].try_into().unwrap()),
+            data4: g[8..16].try_into().unwrap_or([0; 8]),
+        };
+        if (flags & NIF_GUID.0) == 0 && guid == GUID::default() {
+            // keep default
         }
     }
-    (hwnd, uid, flags, callback, hicon_bits, title, guid)
+    TrayWireParsed {
+        hwnd,
+        uid,
+        flags,
+        callback,
+        title,
+        title_log,
+        guid,
+        set_version: 0,
+    }
+}
+
+fn utf16z_from_bytes(bytes: &[u8]) -> String {
+    let tip: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    let end = tip.iter().position(|&c| c == 0).unwrap_or(tip.len());
+    String::from_utf16_lossy(&tip[..end]).trim().to_string()
 }

@@ -18,20 +18,24 @@ use egui::{
 use glow::HasContext as _;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::core::GUID;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_TRANSITIONS_FORCEDISABLED};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{
+    DwmSetWindowAttribute, DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_USE_IMMERSIVE_DARK_MODE,
+};
 use windows::Win32::Graphics::Gdi::{
-    ClientToScreen, CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, GetMonitorInfoW,
-    MonitorFromPoint, SetWindowRgn, MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
-    RGN_OR,
+    ClientToScreen, CombineRgn, CreateRectRgn, CreateRoundRectRgn, CreateSolidBrush, DeleteObject,
+    FillRect, GetMonitorInfoW, MonitorFromPoint, SetWindowRgn, HDC, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, RGN_OR,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallWindowProcW, DefWindowProcW, GetClientRect, GetCursorPos, GetForegroundWindow,
-    GetWindowRect, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, HWND_TOPMOST,
-    GWLP_WNDPROC, SWP_NOACTIVATE, SWP_NOREDRAW, SWP_SHOWWINDOW, WM_ERASEBKGND, WM_NCACTIVATE,
-    WM_NCPAINT, WNDPROC,
+    AllowSetForegroundWindow, BringWindowToTop, CallWindowProcW, DefWindowProcW, GetClientRect,
+    GetCursorPos, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, SetForegroundWindow,
+    SetWindowLongPtrW, SetWindowPos, ASFW_ANY, GWLP_WNDPROC, HWND_TOPMOST, SWP_NOACTIVATE,
+    SWP_NOREDRAW, SWP_SHOWWINDOW, WM_ERASEBKGND, WM_NCACTIVATE, WM_NCPAINT, WNDPROC,
 };
+use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{StartCause, WindowEvent};
@@ -78,6 +82,8 @@ const LANGUAGE_WIDTH_DIP: f32 = 260.0;
 const LANGUAGE_HEIGHT_DIP: f32 = 280.0;
 const BATTERY_WIDTH_DIP: f32 = 260.0;
 const BATTERY_HEIGHT_DIP: f32 = 220.0;
+const FILES_WIDTH_DIP: f32 = 420.0;
+const FILES_HEIGHT_DIP: f32 = 520.0;
 const BATTERY_LOW_PERCENT: u8 = 15;
 const BT_WIDTH_DIP: f32 = 340.0;
 const BT_HEIGHT_DIP: f32 = 440.0;
@@ -95,8 +101,9 @@ const CPL_HEIGHT_DIP: f32 = 560.0;
 const WINX_WIDTH_DIP: f32 = 300.0;
 const WINX_HEIGHT_DIP: f32 = 560.0;
 const DEFAULT_DPI: u32 = 96;
-const DISMISS_RETRIES: u8 = 10;
-const DISMISS_RETRY_MS: u64 = 80;
+/// B5.2: at most one delayed follow-up when Start is visible but HWND not found yet.
+const DISMISS_ASYNC_RETRIES: u8 = 1;
+const DISMISS_RETRY_MS: u64 = 200;
 const CLOCK_TICK_MS: u64 = 1000;
 const WIFI_REFRESH_MS: u64 = 3000;
 const AUTO_HIDE_POLL_MS: u64 = 100;
@@ -108,6 +115,7 @@ const VOLUME_OSD_HOLD: Duration = Duration::from_millis(1400);
 pub enum UserEvent {
     ToggleMenu,
     OpenSearch,
+    OpenExplorer,
     ToggleQuickSettings,
     ToggleCalendar,
     RequestRedraw,
@@ -193,6 +201,7 @@ enum PopoutId {
     Calendar,
     Language,
     Battery,
+    Files,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -274,6 +283,11 @@ enum BarCmd {
     OpenFocusAssist,
     OpenCalendarDay { year: i32, month: u32, day: u32 },
     OpenSearch,
+    /// B4.2 — navigate LiteShell folder browser.
+    FilesEnter(std::path::PathBuf),
+    FilesOpen(std::path::PathBuf),
+    FilesGoUp,
+    FilesOpenExplorer,
     OpenWinX,
     OpenControlPanel,
     SetLiteShellShell,
@@ -299,6 +313,7 @@ pub fn run(groups: Vec<StartGroup>) {
         let user = match event {
             hotkey::HotkeyWake::ToggleMenu => UserEvent::ToggleMenu,
             hotkey::HotkeyWake::OpenSearch => UserEvent::OpenSearch,
+            hotkey::HotkeyWake::OpenExplorer => UserEvent::OpenExplorer,
             hotkey::HotkeyWake::ToggleQuickSettings => UserEvent::ToggleQuickSettings,
             hotkey::HotkeyWake::ToggleCalendar => UserEvent::ToggleCalendar,
             hotkey::HotkeyWake::ActivateTask { index, mods } => {
@@ -436,6 +451,11 @@ impl GlowSurface {
         F: FnMut(&egui::Context),
     {
         self.make_current()?;
+        // egui TextEdit caret requires RawInput.focused. On Win32, SetForegroundWindow
+        // can succeed while GetFocus is elsewhere and winit never emits Focused(true).
+        if window_has_keyboard_focus(self.hwnd()) || self.window().has_focus() {
+            self.egui_glow.egui_winit.egui_input_mut().focused = true;
+        }
         self.egui_glow.run(self.gl_window.window(), paint);
         // egui_glow applies viewport resize/move; snap back before present.
         self.enforce_locked_geom();
@@ -494,6 +514,9 @@ struct ShellApp {
     calendar: Option<PopoutWin>,
     language: Option<PopoutWin>,
     battery: Option<PopoutWin>,
+    files: Option<PopoutWin>,
+    files_cwd: Option<std::path::PathBuf>,
+    files_entries: Vec<crate::files::FileEntry>,
     bar: Option<GlowSurface>,
     textures: HashMap<String, TextureHandle>,
     query: String,
@@ -597,6 +620,9 @@ impl ShellApp {
             calendar: None,
             language: None,
             battery: None,
+            files: None,
+            files_cwd: None,
+            files_entries: Vec::new(),
             bar: None,
             textures: HashMap::new(),
             query: String::new(),
@@ -785,10 +811,21 @@ impl ShellApp {
             BATTERY_HEIGHT_DIP,
             PopoutAnchor::StatusRight,
         );
+        self.files = self.make_popout(
+            event_loop,
+            "LiteShellFiles",
+            FILES_WIDTH_DIP,
+            FILES_HEIGHT_DIP,
+            PopoutAnchor::StartLeft,
+        );
 
         self.apply_chrome_all();
         self.preload_icons();
         crate::explorer_bar::sync_with_setting(self.settings.hide_native_taskbar);
+        if self.settings.declutter_shell_hosts {
+            crate::slim_hosts::apply_taskbar_declutter();
+        }
+        crate::desktop::sync();
         self.place_bar();
         self.need_sync_extra_bars = true;
         self.lock_popout_geom(PopoutId::Start);
@@ -943,6 +980,7 @@ impl ShellApp {
             PopoutId::Calendar => self.calendar.as_ref(),
             PopoutId::Language => self.language.as_ref(),
             PopoutId::Battery => self.battery.as_ref(),
+            PopoutId::Files => self.files.as_ref(),
         }
     }
 
@@ -960,6 +998,7 @@ impl ShellApp {
             PopoutId::Calendar => self.calendar.as_mut(),
             PopoutId::Language => self.language.as_mut(),
             PopoutId::Battery => self.battery.as_mut(),
+            PopoutId::Files => self.files.as_mut(),
         }
     }
 
@@ -990,6 +1029,7 @@ impl ShellApp {
             PopoutId::Calendar,
             PopoutId::Language,
             PopoutId::Battery,
+            PopoutId::Files,
         ] {
             if let Some(hwnd) = self.popout(id).and_then(PopoutWin::hwnd) {
                 hwnds.push(hwnd.0 as isize);
@@ -1029,6 +1069,7 @@ impl ShellApp {
             PopoutId::Calendar,
             PopoutId::Language,
             PopoutId::Battery,
+            PopoutId::Files,
         ] {
             if self.popout_visible(id) {
                 self.lock_popout_geom(id);
@@ -1064,6 +1105,7 @@ impl ShellApp {
             PopoutId::Calendar,
             PopoutId::Language,
             PopoutId::Battery,
+            PopoutId::Files,
         ] {
             if let Some(pop) = self.popout(id) {
                 chrome::apply(&pop.surface.egui_glow.egui_ctx);
@@ -1073,8 +1115,47 @@ impl ShellApp {
 
     fn schedule_start_dismiss(&mut self) {
         let skip = self.our_hwnds();
-        start_dismiss::dismiss_native_start(&skip);
-        self.dismiss_retries = DISMISS_RETRIES;
+        let outcome = start_dismiss::dismiss_native_start(&skip);
+        // Hot path: no 10× EnumWindows poll. One retry only if Start reported up without HWND.
+        self.dismiss_retries = if outcome.needs_retry {
+            DISMISS_ASYNC_RETRIES
+        } else {
+            0
+        };
+        if outcome.dismissed > 0 {
+            logutil::info(&format!(
+                "native start dismissed count={} (no poll)",
+                outcome.dismissed
+            ));
+        }
+    }
+
+    /// Bring a popout to the foreground so egui TextEdit gets a caret and keys.
+    /// Closing SearchHost/Start via dismiss often steals FG — call again after dismiss.
+    ///
+    /// Important: winit `focus_window` is a no-op when the HWND is already the
+    /// foreground window but does **not** have keyboard focus (`GetFocus`). egui
+    /// only paints the TextEdit caret when `RawInput.focused` is true, which
+    /// tracks winit `WindowEvent::Focused` / `has_focus` — so we must `SetFocus`.
+    fn activate_popout_foreground(&mut self, id: PopoutId) {
+        let Some(pop) = self.popout_mut(id) else {
+            return;
+        };
+        if !pop.visible {
+            return;
+        }
+        if let Some(hwnd) = pop.surface.hwnd() {
+            force_keyboard_focus(hwnd);
+        } else {
+            pop.surface.window().focus_window();
+        }
+        // Keep egui's focused flag in sync even if Focused(true) is delayed/lost.
+        pop.surface
+            .egui_glow
+            .egui_winit
+            .egui_input_mut()
+            .focused = true;
+        pop.surface.window().request_redraw();
     }
 
     fn should_hide_popout(&self, id: PopoutId) -> bool {
@@ -1114,6 +1195,7 @@ impl ShellApp {
             PopoutId::Calendar,
             PopoutId::Language,
             PopoutId::Battery,
+            PopoutId::Files,
         ] {
             if id != keep && self.popout_visible(id) {
                 self.hide_popout(id, event_loop);
@@ -1212,6 +1294,7 @@ impl ShellApp {
             PopoutId::Calendar,
             PopoutId::Language,
             PopoutId::Battery,
+            PopoutId::Files,
         ] {
             if self.popout_visible(id) {
                 self.hide_popout(id, event_loop);
@@ -1247,6 +1330,60 @@ impl ShellApp {
         }
     }
 
+    fn open_files_browser(&mut self, event_loop: &ActiveEventLoop) {
+        if self.bar.is_none() {
+            if self.create_failed {
+                logutil::error("Win+E ignored: windows were never created");
+                return;
+            }
+            self.pending_toggle = true;
+            logutil::info("Win+E queued until winit resumed");
+            return;
+        }
+        self.files_cwd = None;
+        self.files_entries = crate::files::roots();
+        logutil::info(&format!(
+            "ui Win+E -> files browser roots={}",
+            self.files_entries.len()
+        ));
+        if self.popout_visible(PopoutId::Files) {
+            self.activate_popout_foreground(PopoutId::Files);
+            self.redraw_popout(PopoutId::Files, event_loop);
+        } else {
+            self.show_popout(PopoutId::Files, event_loop);
+        }
+    }
+
+    fn files_enter(&mut self, path: std::path::PathBuf, event_loop: &ActiveEventLoop) {
+        match crate::files::list_dir(&path) {
+            Ok(entries) => {
+                self.files_cwd = Some(path);
+                self.files_entries = entries;
+                self.redraw_popout(PopoutId::Files, event_loop);
+            }
+            Err(err) => logutil::error(&format!("files list: {err}")),
+        }
+    }
+
+    fn files_go_up(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(cwd) = self.files_cwd.clone() else {
+            return;
+        };
+        if let Some(parent) = cwd.parent() {
+            if parent.as_os_str().is_empty() {
+                self.files_cwd = None;
+                self.files_entries = crate::files::roots();
+            } else {
+                self.files_enter(parent.to_path_buf(), event_loop);
+                return;
+            }
+        } else {
+            self.files_cwd = None;
+            self.files_entries = crate::files::roots();
+        }
+        self.redraw_popout(PopoutId::Files, event_loop);
+    }
+
     fn open_search(&mut self, event_loop: &ActiveEventLoop) {
         if !self.settings.show_search {
             logutil::info("ui Win+S -> ms-search (button hidden)");
@@ -1276,6 +1413,7 @@ impl ShellApp {
             PopoutId::Calendar,
             PopoutId::Language,
             PopoutId::Battery,
+            PopoutId::Files,
         ] {
             if self.popout_visible(id) {
                 self.hide_popout(id, event_loop);
@@ -1287,14 +1425,7 @@ impl ShellApp {
             self.query.clear();
             self.selected = 0;
             logutil::info("ui Win+S -> focus search");
-            if let Some(pop) = self.popout(PopoutId::Start) {
-                if let Some(hwnd) = pop.surface.hwnd() {
-                    unsafe {
-                        let _ = SetForegroundWindow(hwnd);
-                    }
-                }
-                pop.surface.window().focus_window();
-            }
+            self.activate_popout_foreground(PopoutId::Start);
             self.redraw_start(event_loop);
         } else {
             logutil::info("ui Win+S -> show search");
@@ -1331,6 +1462,7 @@ impl ShellApp {
             PopoutId::Calendar,
             PopoutId::Language,
             PopoutId::Battery,
+            PopoutId::Files,
         ] {
             if self.popout_visible(id) {
                 self.hide_popout(id, event_loop);
@@ -1594,33 +1726,30 @@ impl ShellApp {
             self.sync_popout_surface(id);
             self.redraw_popout(id, event_loop);
         }
-        place_popout_hidden(self.popout(id));
+        // Paint off-screen first, then reveal at the real rect — avoids the white
+        // DWM/GDI erase frame that appears when set_visible runs on an empty buffer.
+        place_popout_offscreen(self.popout(id));
+        self.redraw_popout(id, event_loop);
         if let Some(pop) = self.popout(id) {
             let window = pop.surface.window();
             window.set_window_level(WindowLevel::AlwaysOnTop);
             window.set_visible(true);
         }
-        self.sync_popout_surface(id);
         self.redraw_popout(id, event_loop);
+        place_popout_hidden(self.popout(id));
+        self.redraw_popout(id, event_loop);
+        if id == PopoutId::Start {
+            // Dismiss before FG grab — closing SearchHost steals foreground.
+            self.schedule_start_dismiss();
+        }
         if take_focus {
-            if let Some(pop) = self.popout(id) {
-                let window = pop.surface.window();
-                if let Some(hwnd) = pop.surface.hwnd() {
-                    unsafe {
-                        let _ = SetForegroundWindow(hwnd);
-                    }
-                }
-                window.focus_window();
-            }
+            self.activate_popout_foreground(id);
         }
         if let Some((x, y, width, height, scale)) = locked {
             logutil::info(&format!(
                 "ui show {:?} pos=({x},{y}) size={width}x{height} scale={scale:.2}",
                 id
             ));
-        }
-        if id == PopoutId::Start {
-            self.schedule_start_dismiss();
         }
         self.ensure_auto_hide_revealed();
         if let Some(bar) = self.bar.as_ref() {
@@ -1665,6 +1794,7 @@ impl ShellApp {
             PopoutId::Calendar,
             PopoutId::Language,
             PopoutId::Battery,
+            PopoutId::Files,
         ] {
             if self.popout_visible(id) {
                 self.hide_popout(id, event_loop);
@@ -1761,6 +1891,12 @@ impl ShellApp {
                 BATTERY_WIDTH_DIP,
                 BATTERY_HEIGHT_DIP,
             ),
+            PopoutId::Files => (
+                FILES_WIDTH_DIP,
+                240.0,
+                FILES_WIDTH_DIP,
+                FILES_HEIGHT_DIP,
+            ),
             PopoutId::Start => {
                 let w = bar_logic::launcher_flyout_width(bar_logic::LAUNCHER_FOLDER_DIP);
                 (w, 400.0, 720.0, MENU_HEIGHT_DIP)
@@ -1831,7 +1967,7 @@ impl ShellApp {
                 bar_logic::tuck_bar_outward(x, y, width, height, peek, edge)
             } else {
                 (x, y, width, height)
-            };
+        };
         let geom = (x, y, width, height);
         let size = PhysicalSize::new(width as u32, height as u32);
         let pos = PhysicalPosition::new(x, y);
@@ -1850,6 +1986,7 @@ impl ShellApp {
                 self.last_work_area_reconcile = Instant::now();
                 // Explorer may re-show its bar after explorer.exe restart / Win11 nudge.
                 crate::explorer_bar::sync_with_setting(self.settings.hide_native_taskbar);
+                crate::desktop::sync();
                 work_area::apply_for_bar_mode(
                     bar.hwnd(),
                     monitor,
@@ -2004,7 +2141,7 @@ impl ShellApp {
             window.set_window_level(WindowLevel::AlwaysOnTop);
             window.set_visible(true);
             if let Some(hwnd) = bar.hwnd() {
-                unsafe {
+        unsafe {
                     let _ = SetWindowPos(
                         hwnd,
                         Some(HWND_TOPMOST),
@@ -2099,9 +2236,13 @@ impl ShellApp {
         if self.dismiss_retries == 0 {
             return;
         }
-        let skip = self.our_hwnds();
-        start_dismiss::dismiss_native_start(&skip);
         self.dismiss_retries -= 1;
+        let skip = self.our_hwnds();
+        let outcome = start_dismiss::dismiss_native_start(&skip);
+        if outcome.dismissed > 0 && self.popout_visible(PopoutId::Start) {
+            // Only re-grab FG when we actually closed a native host this tick.
+            self.activate_popout_foreground(PopoutId::Start);
+        }
     }
 
     fn tick_wifi_refresh(&mut self) {
@@ -2153,6 +2294,7 @@ impl ShellApp {
             PopoutId::Calendar,
             PopoutId::Language,
             PopoutId::Battery,
+            PopoutId::Files,
         ]
         .into_iter()
         .any(|id| self.popout_visible(id))
@@ -2605,26 +2747,26 @@ impl ShellApp {
                 match self.overflow_panel {
                     OverflowPanel::Windows => {
                         for slot in &self.bar_overflow {
-                            ensure_bar_icon(
-                                &ctx,
+                    ensure_bar_icon(
+                        &ctx,
                                 &mut self.overflow_textures,
                                 &mut overflow_fail,
                                 &slot.exe,
                                 slot.hwnd,
-                                px,
-                            );
-                        }
+                        px,
+                    );
+                }
                     }
                     OverflowPanel::Tray => {
                         for task in &overflow {
-                            ensure_bar_icon(
-                                &ctx,
+                    ensure_bar_icon(
+                        &ctx,
                                 &mut self.overflow_textures,
                                 &mut overflow_fail,
                                 &task.exe_path,
                                 task.hwnd,
-                                px,
-                            );
+                        px,
+                    );
                         }
                         for icon in &self.tray_icons {
                             ensure_tray_icon(&ctx, &mut self.overflow_textures, icon, px);
@@ -2655,6 +2797,8 @@ impl ShellApp {
         let calendar_month = self.calendar_month;
         let today = taskbar::local_ymd();
         let (input_layouts, current_langid) = taskbar::input_layouts(self.last_app_hwnd);
+        let files_cwd = self.files_cwd.clone();
+        let files_entries = self.files_entries.clone();
         let (cmd, hide, used) = {
             let Some(pop) = self.popout_mut(id) else {
                 return;
@@ -2663,7 +2807,11 @@ impl ShellApp {
             let mut hide = false;
             let mut used = Vec2::ZERO;
             if let Err(err) = pop.surface.run_and_swap(|ctx| {
-                hide = ctx.input(|i| i.key_pressed(Key::Escape));
+                let files_escape_up =
+                    id == PopoutId::Files && files_cwd.is_some() && ctx.input(|i| i.key_pressed(Key::Escape));
+                if ctx.input(|i| i.key_pressed(Key::Escape)) && !files_escape_up {
+                    hide = true;
+                }
                 egui::CentralPanel::default()
                     .frame(
                         Frame::new()
@@ -2679,15 +2827,15 @@ impl ShellApp {
                         ui.set_clip_rect(ui.max_rect());
                         used = ui
                             .vertical(|ui| {
-                                cmd = match id {
-                                    PopoutId::Wifi => paint_wifi_panel(
-                                        ui,
-                                        &wifi_networks,
-                                        wifi_error.as_deref(),
-                                        radio_on,
-                                        hardware_on,
-                                        connected.as_deref(),
-                                    ),
+                        cmd = match id {
+                            PopoutId::Wifi => paint_wifi_panel(
+                                ui,
+                                &wifi_networks,
+                                wifi_error.as_deref(),
+                                radio_on,
+                                hardware_on,
+                                connected.as_deref(),
+                            ),
                                     PopoutId::Volume => {
                                         if quick_settings {
                                             paint_quick_settings_panel(
@@ -2716,23 +2864,31 @@ impl ShellApp {
                                     PopoutId::Battery => {
                                         paint_battery_panel(ui, &status.battery, brightness)
                                     }
-                                    PopoutId::TaskMenu => {
-                                        if let Some(target) = &task {
-                                            paint_task_menu(
-                                                ui,
-                                                target.hwnd,
-                                                &target.path,
-                                                &target.title,
-                                                target.pinned,
+                                    PopoutId::Files => paint_files_panel(
+                                        ui,
+                                        files_cwd.as_deref(),
+                                        &files_entries,
+                                    ),
+                            PopoutId::TaskMenu => {
+                                if let Some(target) = &task {
+                                    paint_task_menu(
+                                        ui,
+                                        target.hwnd,
+                                        &target.path,
+                                        &target.title,
+                                        target.pinned,
                                                 task_windows.as_deref().unwrap_or(&[]),
                                                 &target.recent,
-                                            )
-                                        } else {
-                                            BarCmd::None
-                                        }
-                                    }
-                                    _ => BarCmd::None,
-                                };
+                                    )
+                                } else {
+                                    BarCmd::None
+                                }
+                            }
+                            _ => BarCmd::None,
+                        };
+                        if files_escape_up && matches!(cmd, BarCmd::None) {
+                            cmd = BarCmd::FilesGoUp;
+                        }
                                 ui.min_size()
                             })
                             .inner;
@@ -3045,6 +3201,7 @@ impl ShellApp {
             PopoutId::Calendar,
             PopoutId::Language,
             PopoutId::Battery,
+            PopoutId::Files,
         ]
         .iter()
         .any(|id| self.popout_visible(*id));
@@ -3427,6 +3584,16 @@ impl ShellApp {
                 taskbar::open_uri(&uri);
             }
             BarCmd::OpenSearch => self.open_search(event_loop),
+            BarCmd::FilesEnter(path) => self.files_enter(path, event_loop),
+            BarCmd::FilesOpen(path) => crate::files::open_path(&path),
+            BarCmd::FilesGoUp => self.files_go_up(event_loop),
+            BarCmd::FilesOpenExplorer => {
+                if let Some(cwd) = self.files_cwd.clone() {
+                    crate::files::open_in_explorer(&cwd);
+                } else {
+                    taskbar::open_explorer_home();
+                }
+            }
             BarCmd::OpenWinX => self.show_popout(PopoutId::WinX, event_loop),
             BarCmd::OpenControlPanel => self.toggle_popout(PopoutId::ControlPanel, event_loop),
             BarCmd::SetLiteShellShell => {
@@ -3481,8 +3648,13 @@ impl ShellApp {
                 self.hide_popout(PopoutId::Battery, event_loop);
             }
             BarCmd::ToggleDesktop => {
+                // Keep the bar; only dismiss flyouts. Win+D must not bury LiteShell.
                 self.hide_all_popouts(event_loop);
                 taskbar::toggle_desktop();
+                if let Some(bar) = self.bar.as_ref() {
+                    bar.window().set_visible(true);
+                    bar.window().request_redraw();
+                }
             }
             BarCmd::ReplaceSettings(next) => {
                 let auto_hide_changed = self.settings.auto_hide != next.auto_hide;
@@ -3490,6 +3662,8 @@ impl ShellApp {
                     self.settings.show_on_all_displays != next.show_on_all_displays;
                 let hide_native_changed =
                     self.settings.hide_native_taskbar != next.hide_native_taskbar;
+                let declutter_on = next.declutter_shell_hosts
+                    && !self.settings.declutter_shell_hosts;
                 self.settings = next;
                 if auto_hide_changed {
                     self.auto_hide_revealed = false;
@@ -3501,6 +3675,9 @@ impl ShellApp {
                 if hide_native_changed {
                     crate::explorer_bar::sync_with_setting(self.settings.hide_native_taskbar);
                     self.last_bar_geom = None;
+                }
+                if declutter_on {
+                    crate::slim_hosts::apply_taskbar_declutter();
                 }
                 self.persist_settings();
                 if hide_native_changed {
@@ -3534,6 +3711,7 @@ impl ShellApp {
             PopoutId::Calendar,
             PopoutId::Language,
             PopoutId::Battery,
+            PopoutId::Files,
         ] {
             if let Some(pop) = self.popout(id) {
                 if pop.visible {
@@ -3557,6 +3735,7 @@ impl ShellApp {
             PopoutId::Calendar,
             PopoutId::Language,
             PopoutId::Battery,
+            PopoutId::Files,
         ] {
             if self.popout(id).is_some_and(|pop| pop.window_id() == window_id) {
                 return Some(id);
@@ -3612,8 +3791,8 @@ impl ApplicationHandler<UserEvent> for ShellApp {
                 }
                 WindowEvent::Destroyed => {
                     if self.bar.as_ref().is_some_and(|bar| bar.window_id() == window_id) {
-                        logutil::error("taskbar window destroyed unexpectedly");
-                        self.bar = None;
+                    logutil::error("taskbar window destroyed unexpectedly");
+                    self.bar = None;
                     } else {
                         self.extra_bars.retain(|bar| bar.window_id() != window_id);
                         self.need_sync_extra_bars = true;
@@ -3690,6 +3869,7 @@ impl ApplicationHandler<UserEvent> for ShellApp {
                     PopoutId::Calendar => self.calendar = None,
                     PopoutId::Language => self.language = None,
                     PopoutId::Battery => self.battery = None,
+                    PopoutId::Files => self.files = None,
                 }
                 return;
             }
@@ -3733,6 +3913,10 @@ impl ApplicationHandler<UserEvent> for ShellApp {
         match event {
             UserEvent::ToggleMenu => self.toggle(event_loop),
             UserEvent::OpenSearch => self.open_search(event_loop),
+            UserEvent::OpenExplorer => {
+                self.task_nav = None;
+                self.open_files_browser(event_loop);
+            }
             UserEvent::ToggleQuickSettings => self.toggle_quick_settings(event_loop),
             UserEvent::ToggleCalendar => {
                 self.task_nav = None;
@@ -3786,6 +3970,7 @@ impl ApplicationHandler<UserEvent> for ShellApp {
             PopoutId::Calendar,
             PopoutId::Language,
             PopoutId::Battery,
+            PopoutId::Files,
         ] {
             if let Some(pop) = self.popout_mut(id) {
                 pop.surface.destroy();
@@ -3878,20 +4063,48 @@ fn paint_flyout(
                 .corner_radius(chrome::pill_rounding())
                 .inner_margin(Margin::symmetric(14, chrome::PAD_PILL))
                 .show(ui, |ui| {
-                    let search = ui.add(
-                        egui::TextEdit::singleline(query)
-                            .desired_width(f32::INFINITY)
-                            .hint_text(loc::t(
-                                "Шукайте ярлики, файли, програми",
-                                "Search shortcuts, files, apps",
-                            ))
-                            .frame(false)
-                            .text_color(chrome::text())
-                            .id(egui::Id::new("liteshell-search")),
+                    let search_id = egui::Id::new("liteshell-search");
+                    let hint = loc::t(
+                        "Шукайте ярлики, файли, програми",
+                        "Search shortcuts, files, apps",
                     );
+                    // Built-in hint uses visuals.weak_text_color (set in chrome::apply).
+                    // egui paints it whenever the buffer is empty — including while focused.
+                    let edit = egui::TextEdit::singleline(query)
+                        .desired_width(f32::INFINITY)
+                        .frame(false)
+                        .margin(Margin::symmetric(4, 2))
+                        .text_color(chrome::text())
+                        .id(search_id)
+                        .hint_text(RichText::new(hint).color(chrome::muted()).size(14.0));
+                    let output = edit.show(ui);
+                    let search = output.response;
                     if *focus_search {
+                        ui.ctx()
+                            .send_viewport_cmd(egui::ViewportCommand::Focus);
+                        ui.memory_mut(|m| m.request_focus(search_id));
                         search.request_focus();
-                        *focus_search = false;
+                        if search.has_focus() {
+                            *focus_search = false;
+                        } else {
+                            ui.ctx().request_repaint();
+                        }
+                    }
+                    // Fallback caret: egui skips painting when RawInput.focused is false
+                    // even if the TextEdit has widget focus (Win32 FG≠GetFocus race).
+                    if search.has_focus() && !ui.input(|i| i.focused) {
+                        if let Some(range) = output.cursor_range {
+                            let local = output.galley.pos_from_cursor(range.primary);
+                            let caret = local.translate(output.galley_pos.to_vec2());
+                            let on = (ui.input(|i| i.time) % 1.0) < 0.55;
+                            if on {
+                                ui.painter().line_segment(
+                                    [caret.center_top(), caret.center_bottom()],
+                                    Stroke::new(2.0_f32, chrome::text()),
+                                );
+                            }
+                            ui.ctx().request_repaint_after(Duration::from_millis(80));
+                        }
                     }
                 });
             ui.add_space(8.0);
@@ -3948,10 +4161,10 @@ fn paint_flyout(
                                     .clicked()
                                 {
                                     cmd = FlyoutCmd::UnpackFolder(folder.id.clone());
-                                }
-                            }
-                        });
-                        ui.separator();
+                    }
+                }
+            });
+            ui.separator();
                         let folder_list_h = ui.available_height().max(120.0);
                         egui::ScrollArea::vertical()
                             .max_height(folder_list_h)
@@ -4029,9 +4242,9 @@ fn paint_flyout(
                         return;
                     }
                 }
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
                         let mut drop_hits: Vec<(Rect, LauncherDropHit)> = Vec::new();
                         let catalog_folders: Vec<LauncherFolder> = groups
                             .iter()
@@ -4095,11 +4308,13 @@ fn paint_flyout(
                                                     Sense::click_and_drag()
                                                 },
                                             );
-                                            ui.painter().rect_filled(
-                                                rect,
-                                                12.0,
-                                                chrome::elevated(),
-                                            );
+                                            let folder_fill = if response.hovered() || response.dragged()
+                                            {
+                                                chrome::hover()
+                                            } else {
+                                                chrome::elevated()
+                                            };
+                                            ui.painter().rect_filled(rect, 12.0, folder_fill);
                                             drop_hits.push((
                                                 rect,
                                                 LauncherDropHit::Folder {
@@ -4297,11 +4512,13 @@ fn paint_flyout(
                                                 Vec2::splat(folder_tile),
                                                 Sense::click_and_drag(),
                                             );
-                                            ui.painter().rect_filled(
-                                                rect,
-                                                12.0,
-                                                chrome::elevated(),
-                                            );
+                                            let folder_fill = if response.hovered() || response.dragged()
+                                            {
+                                                chrome::hover()
+                                            } else {
+                                                chrome::elevated()
+                                            };
+                                            ui.painter().rect_filled(rect, 12.0, folder_fill);
                                             drop_hits.push((
                                                 rect,
                                                 LauncherDropHit::Folder {
@@ -4437,7 +4654,7 @@ fn paint_flyout(
                                 });
                             ui.add_space(10.0);
                         }
-                        for (group_name, items) in &filtered_groups {
+                    for (group_name, items) in &filtered_groups {
                             if !searching && *group_name != crate::catalog::ROOT_GROUP {
                                 continue;
                             }
@@ -4507,13 +4724,13 @@ fn paint_flyout(
                                 .max_col_width(cell_w)
                                 .min_row_height(bar_logic::launcher_cell_height(icon))
                                 .spacing([bar_logic::LAUNCHER_GRID_GAP_DIP, 12.0])
-                                .show(ui, |ui| {
+                            .show(ui, |ui| {
                                     for (i, item) in visible.iter().enumerate() {
-                                        let key = item.lnk_path.to_string_lossy().into_owned();
+                                    let key = item.lnk_path.to_string_lossy().into_owned();
                                         let launch_path = launcher_path_for_item(item);
-                                        let pin_path = pin_path_for_item(item);
-                                        let pinned = pins.iter().any(|pin| {
-                                            pin.path.eq_ignore_ascii_case(&pin_path)
+                                    let pin_path = pin_path_for_item(item);
+                                    let pinned = pins.iter().any(|pin| {
+                                        pin.path.eq_ignore_ascii_case(&pin_path)
                                                 || pin.path.eq_ignore_ascii_case(&launch_path)
                                                 || pins::paths_match(
                                                     &pin.path,
@@ -4614,25 +4831,25 @@ fn paint_flyout(
                                                     }
                                                 }
                                             }
-                                            response.clone().context_menu(|ui| {
-                                                let label = if pinned {
+                                    response.clone().context_menu(|ui| {
+                                        let label = if pinned {
                                                     loc::t(
                                                         "Відкріпити з панелі",
                                                         "Unpin from taskbar",
                                                     )
-                                                } else {
+                                        } else {
                                                     loc::t(
                                                         "Закріпити на панелі",
                                                         "Pin to taskbar",
                                                     )
-                                                };
-                                                if ui.button(label).clicked() {
-                                                    cmd = FlyoutCmd::TogglePin {
+                                        };
+                                        if ui.button(label).clicked() {
+                                            cmd = FlyoutCmd::TogglePin {
                                                         path: launch_path.clone(),
-                                                        title: item.name.clone(),
-                                                    };
-                                                    ui.close();
-                                                }
+                                                title: item.name.clone(),
+                                            };
+                                            ui.close();
+                                        }
                                                 let hide_now = hidden_apps::contains(hidden, &launch_path)
                                                     || hidden_apps::contains(hidden, &pin_path);
                                                 if hide_now {
@@ -4669,9 +4886,9 @@ fn paint_flyout(
                                     }
                                     if !visible.is_empty() && visible.len() % cols != 0 {
                                         ui.end_row();
-                                    }
-                                });
-                        }
+                                }
+                            });
+                    }
                         resolve_launcher_drop(
                             ui,
                             drag_mem,
@@ -4838,9 +5055,9 @@ fn paint_task_view_button(ui: &mut egui::Ui, cmd: &mut BarCmd) {
         Vec2::splat(chrome::TILE_SIZE_DIP),
         Button::new(chrome::glyph_text(chrome::GLYPH_TASK_VIEW))
             .fill(Color32::TRANSPARENT)
-            .sense(Sense::click())
-            .corner_radius(chrome::row_rounding()),
-    );
+                        .sense(Sense::click())
+                        .corner_radius(chrome::row_rounding()),
+                );
     if button
         .on_hover_text(loc::t(
             "Перегляд завдань · Win+Tab",
@@ -5101,7 +5318,7 @@ fn paint_slot_strip(
                     Id::new(("task-wave", slot.hwnd, slot.exe.as_str())),
                     target,
                 );
-                if let Some(next) =
+                                    if let Some(next) =
                     paint_task_button(
                         ui,
                         slot,
@@ -5308,7 +5525,7 @@ fn paint_bar_vertical(
                 wifi_open,
                 vol_open,
                 bt_open,
-                overflow_open,
+                        overflow_open,
                 calendar_open,
                 lang_open,
                 battery_open,
@@ -5600,21 +5817,21 @@ fn paint_status_cluster(
             }
         }
     };
-    let vol_glyph = if volume.muted {
-        chrome::GLYPH_VOLUME_MUTE
-    } else {
-        chrome::GLYPH_VOLUME
-    };
-    let vol_tip = if volume.muted {
+                    let vol_glyph = if volume.muted {
+                        chrome::GLYPH_VOLUME_MUTE
+                    } else {
+                        chrome::GLYPH_VOLUME
+                    };
+                    let vol_tip = if volume.muted {
         loc::t("Без звуку", "Volume muted").to_string()
-    } else {
+                    } else {
         format!("{} {}%", loc::t("Гучність", "Volume"), volume.percent)
     };
-    let bt_tip = if !status.bluetooth_present {
+                    let bt_tip = if !status.bluetooth_present {
         loc::t("Bluetooth — немає радіо", "Bluetooth — no radio")
-    } else if status.bluetooth_connectable {
+                    } else if status.bluetooth_connectable {
         loc::t("Bluetooth увімкнено", "Bluetooth on")
-    } else {
+                    } else {
         loc::t("Bluetooth вимкнено", "Bluetooth off")
     };
     let wifi_tip = if let Some(ssid) = status.wifi_ssid.as_deref() {
@@ -5641,14 +5858,14 @@ fn paint_status_cluster(
             );
         }
         if settings.show_bluetooth {
-            glyph_chip(
-                ui,
-                chrome::GLYPH_BLUETOOTH,
-                bt_open,
-                bt_tip,
-                status.bluetooth_connectable,
+                    glyph_chip(
+                        ui,
+                        chrome::GLYPH_BLUETOOTH,
+                        bt_open,
+                        bt_tip,
+                        status.bluetooth_connectable,
                 cmd,
-                BarCmd::ToggleBluetooth,
+                        BarCmd::ToggleBluetooth,
                 None,
             );
         }
@@ -5667,18 +5884,18 @@ fn paint_status_cluster(
         paint_battery_chip(ui, &status.battery, battery_open, settings.show_battery, cmd);
         paint_lang(ui, cmd);
         paint_clock(ui, cmd);
-    } else {
+                    } else {
         paint_corner_tray(ui, cmd);
         paint_overflow(ui, cmd);
         if settings.show_wifi {
-            glyph_chip(
-                ui,
-                chrome::GLYPH_WIFI,
-                wifi_open,
-                &wifi_tip,
-                status.wifi_connected,
+                    glyph_chip(
+                        ui,
+                        chrome::GLYPH_WIFI,
+                        wifi_open,
+                        &wifi_tip,
+                        status.wifi_connected,
                 cmd,
-                BarCmd::ToggleWifi,
+                        BarCmd::ToggleWifi,
                 None,
             );
         }
@@ -5977,7 +6194,7 @@ fn paint_task_button(
             bar_logic::PinTileAction::BeginDrag => {
                 ui.memory_mut(|m| m.data.insert_persisted(drag_id, index));
                 if let Some(pos) = ui.input(|i| i.pointer.latest_pos()) {
-                    let key = icons::texture_key(&slot.exe, slot.hwnd);
+    let key = icons::texture_key(&slot.exe, slot.hwnd);
                     if let Some(tex) = textures.get(&key) {
                         let ghost = Rect::from_center_size(pos, Vec2::splat(chrome::TILE_SIZE_DIP));
                         ui.painter().rect_filled(
@@ -6194,7 +6411,7 @@ fn paint_task_tile(
             m.data.insert_temp(
                 Id::new("thumb-hover"),
                 ThumbHoverHit {
-                    hwnd: slot.hwnd,
+            hwnd: slot.hwnd,
                     group,
                     rect: button.rect,
                 },
@@ -6351,7 +6568,7 @@ fn paint_tray_overflow(
     // Reserve full content width so Grid cells are not compressed/clipped.
     let (content_w, _) = tray_overflow_content_size(if tray_icons.is_empty() {
         overflow.len()
-    } else {
+                    } else {
         tray_icons.len()
     });
     ui.set_min_width(content_w);
@@ -6405,10 +6622,10 @@ fn paint_tray_overflow(
                             let key = icon.texture_key();
                             let pinned = corner_keys.iter().any(|k| k == &icon.pin_key())
                                 || icon.shown_on_taskbar();
-                            let image = textures.get(&key).map(|tex| {
-                                Image::new((tex.id(), Vec2::splat(chrome::BAR_ICON_SIZE)))
-                                    .fit_to_exact_size(Vec2::splat(chrome::BAR_ICON_SIZE))
-                            });
+                    let image = textures.get(&key).map(|tex| {
+                        Image::new((tex.id(), Vec2::splat(chrome::BAR_ICON_SIZE)))
+                            .fit_to_exact_size(Vec2::splat(chrome::BAR_ICON_SIZE))
+                    });
                             let tip = format!(
                                 "{}\n{}",
                                 icon.title,
@@ -6417,7 +6634,7 @@ fn paint_tray_overflow(
                                         "Перетягніть, щоб сховати · ПКМ: меню · СКМ: сховати",
                                         "Drag to hide · Right-click: menu · Middle-click: hide",
                                     )
-                                } else {
+                    } else {
                                     loc::t(
                                         "Перетягніть на панель · ПКМ: меню · СКМ: показати",
                                         "Drag to taskbar · Right-click: menu · Middle-click: show",
@@ -6450,8 +6667,8 @@ fn paint_tray_overflow(
                                         cmd = BarCmd::ToggleCornerTray(icon.pin_key());
                                     }
                                     bar_logic::TrayIconGesture::Click => {
-                                        cmd = BarCmd::ClickTray(icon.clone());
-                                    }
+                        cmd = BarCmd::ClickTray(icon.clone());
+                    }
                                     bar_logic::TrayIconGesture::None => {}
                                 }
                             }
@@ -6583,7 +6800,7 @@ fn paint_wifi_panel(
             "Saved profiles connect here. New networks need Windows settings (no password UI).",
         ))
         .color(chrome::muted())
-        .small(),
+            .small(),
     );
     ui.separator();
     let list_max = WIFI_MAX_VISIBLE as f32 * WIFI_ROW_DIP
@@ -6686,8 +6903,8 @@ fn paint_language_panel(ui: &mut egui::Ui, layouts: &[taskbar::InputLayout], cur
         }
     }
     ui.add_space(8.0);
-    if ui
-        .add(
+        if ui
+            .add(
             Button::new(loc::t("Мова й регіон", "Language & region"))
                 .fill(Color32::TRANSPARENT)
                 .sense(Sense::click()),
@@ -6697,6 +6914,86 @@ fn paint_language_panel(ui: &mut egui::Ui, layouts: &[taskbar::InputLayout], cur
     {
         cmd = BarCmd::OpenLanguageSettings;
     }
+    cmd
+}
+
+fn paint_files_panel(
+    ui: &mut egui::Ui,
+    cwd: Option<&std::path::Path>,
+    entries: &[crate::files::FileEntry],
+) -> BarCmd {
+    let mut cmd = BarCmd::None;
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(loc::t("Файли", "Files"))
+                .color(chrome::text())
+                .size(15.0)
+                .strong(),
+        );
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if ui
+                .add(
+                    Button::new(loc::t("У Explorer", "Open in Explorer"))
+                        .fill(chrome::elevated())
+                        .sense(Sense::click()),
+                )
+                .clicked()
+            {
+                cmd = BarCmd::FilesOpenExplorer;
+            }
+        });
+    });
+    ui.add_space(4.0);
+    let path_label = cwd
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| loc::t("Відомі папки", "Known folders").to_string());
+    ui.label(RichText::new(path_label).color(chrome::muted()).size(12.0));
+    ui.add_space(6.0);
+    if cwd.is_some() {
+        if ui
+            .add(
+                Button::new(RichText::new(loc::t("↑ Вгору", "↑ Up")).color(chrome::text()))
+                    .fill(chrome::elevated())
+                    .min_size(Vec2::new(ui.available_width(), 32.0))
+                    .sense(Sense::click()),
+            )
+            .clicked()
+        {
+            cmd = BarCmd::FilesGoUp;
+        }
+        ui.add_space(4.0);
+    }
+    egui::ScrollArea::vertical()
+        .max_height(FILES_HEIGHT_DIP - 120.0)
+        .show(ui, |ui| {
+            for entry in entries {
+                let label = if entry.is_dir {
+                    format!("[{}] {}", loc::t("папка", "dir"), entry.name)
+                } else {
+                    entry.name.clone()
+                };
+                let row = ui.add(
+                    Button::new(RichText::new(label).color(chrome::text()))
+                        .fill(chrome::elevated())
+                        .min_size(Vec2::new(ui.available_width(), 30.0))
+                        .sense(Sense::click())
+                        .corner_radius(chrome::row_rounding()),
+                );
+                if row.clicked() {
+                    cmd = if entry.is_dir {
+                        BarCmd::FilesEnter(entry.path.clone())
+                    } else {
+                        BarCmd::FilesOpen(entry.path.clone())
+                    };
+                }
+            }
+            if entries.is_empty() {
+                ui.label(
+                    RichText::new(loc::t("Порожня папка", "Empty folder"))
+                        .color(chrome::muted()),
+                );
+            }
+        });
     cmd
 }
 
@@ -6727,7 +7024,7 @@ fn paint_battery_panel(
         loc::t("Заряджається", "Charging")
     } else if battery.on_ac {
         loc::t("Від мережі", "On AC power")
-    } else {
+                    } else {
         loc::t("Від батареї", "On battery")
     };
     ui.colored_label(chrome::muted(), state);
@@ -6885,7 +7182,7 @@ fn paint_calendar_panel(ui: &mut egui::Ui, year: i32, month: u32, today: (i32, u
                     .sense(Sense::click()),
             )
             .clicked()
-    {
+        {
         cmd = BarCmd::CalendarToday;
     }
     ui.add_space(6.0);
@@ -7111,7 +7408,7 @@ fn paint_quick_settings_panel(
                 muted: !volume.muted,
             };
         }
-        let mut percent = f32::from(volume.percent);
+    let mut percent = f32::from(volume.percent);
         let slider_w = (ui.available_width() - chrome::TILE_SIZE_DIP - 8.0).max(120.0);
         if ui
             .add_sized(
@@ -7120,12 +7417,12 @@ fn paint_quick_settings_panel(
                     .integer()
                     .show_value(true),
             )
-            .changed()
-        {
-            cmd = BarCmd::SetVolume {
-                percent: percent.round().clamp(0.0, 100.0) as u8,
-            };
-        }
+        .changed()
+    {
+        cmd = BarCmd::SetVolume {
+            percent: percent.round().clamp(0.0, 100.0) as u8,
+        };
+    }
     });
     if ui.ui_contains_pointer() {
         let next = bar_logic::volume_after_wheel(volume.percent, ui.input(|i| i.raw_scroll_delta.y));
@@ -7144,8 +7441,8 @@ fn paint_quick_settings_panel(
             ui.colored_label(chrome::muted(), loc::t("Яскравість", "Brightness"));
         });
         let mut bright = f32::from(bri.percent());
-        if ui
-            .add(
+    if ui
+        .add(
                 Slider::new(&mut bright, 0.0..=100.0)
                     .integer()
                     .show_value(true),
@@ -7173,12 +7470,12 @@ fn paint_quick_settings_panel(
             .add(
                 Button::new(loc::t("Звук", "Sound"))
                     .fill(chrome::elevated())
-                    .sense(Sense::click()),
-            )
-            .clicked()
-        {
-            cmd = BarCmd::OpenSound;
-        }
+                .sense(Sense::click()),
+        )
+        .clicked()
+    {
+        cmd = BarCmd::OpenSound;
+    }
     });
     cmd
 }
@@ -7364,8 +7661,8 @@ fn paint_bt_panel(ui: &mut egui::Ui, status: &StatusChips, devices: &[BtDevice])
                     chrome::text(),
                     format!("○ {} ({})", device.name, device.address),
                 );
-            }
-        });
+        }
+    });
     cmd
 }
 
@@ -7377,7 +7674,7 @@ fn paint_settings_panel(ui: &mut egui::Ui, settings: &Settings) -> BarCmd {
         .show(ui, |ui| {
             ui.colored_label(chrome::text(), loc::t("Налаштування LiteShell", "LiteShell settings"));
             ui.colored_label(chrome::muted(), loc::t("Положення панелі", "Bar position"));
-            ui.horizontal(|ui| {
+    ui.horizontal(|ui| {
                 for (uk, en, edge) in [
                     ("Низ", "Bottom", BarEdge::Bottom),
                     ("Верх", "Top", BarEdge::Top),
@@ -7389,7 +7686,7 @@ fn paint_settings_panel(ui: &mut egui::Ui, settings: &Settings) -> BarCmd {
                             Button::new(loc::t(uk, en))
                                 .fill(if settings.edge == edge {
                                     chrome::selected()
-                                } else {
+        } else {
                                     chrome::elevated()
                                 })
                                 .sense(Sense::click()),
@@ -7440,6 +7737,15 @@ fn paint_settings_panel(ui: &mut egui::Ui, settings: &Settings) -> BarCmd {
                     loc::t(
                         "Приховати панель Explorer (режим Cairo)",
                         "Hide Explorer taskbar (Cairo-style overlay)",
+                    ),
+                )
+                .changed();
+            changed |= ui
+                .checkbox(
+                    &mut draft.declutter_shell_hosts,
+                    loc::t(
+                        "Slim hosts: Widgets / Search UI / ShellHost (B5)",
+                        "Slim hosts: Widgets / Search UI / ShellHost (B5)",
                     ),
                 )
                 .changed();
@@ -7524,16 +7830,16 @@ fn paint_settings_panel(ui: &mut egui::Ui, settings: &Settings) -> BarCmd {
                 cmd = BarCmd::ReplaceSettings(draft);
             }
             ui.separator();
-            if ui
-                .add(
+        if ui
+            .add(
                     Button::new(loc::t("Диспетчер завдань", "Task Manager"))
                         .fill(chrome::elevated())
-                        .sense(Sense::click()),
-                )
-                .clicked()
-            {
+                    .sense(Sense::click()),
+            )
+            .clicked()
+        {
                 cmd = BarCmd::OpenTaskMgr;
-            }
+        }
             if ui
                 .add(
                     Button::new(loc::t("Панель керування", "Control Panel"))
@@ -7541,17 +7847,17 @@ fn paint_settings_panel(ui: &mut egui::Ui, settings: &Settings) -> BarCmd {
                         .sense(Sense::click()),
                 )
                 .clicked()
-            {
+        {
                 cmd = BarCmd::OpenControlPanel;
-            }
-            if ui
-                .add(
+        }
+        if ui
+            .add(
                     Button::new(loc::t("Папка LiteShell", "LiteShell folder"))
                         .fill(chrome::elevated())
-                        .sense(Sense::click()),
-                )
-                .clicked()
-            {
+                    .sense(Sense::click()),
+            )
+            .clicked()
+        {
                 cmd = BarCmd::OpenLiteShellDir;
             }
             ui.add_space(8.0);
@@ -7629,7 +7935,7 @@ fn paint_settings_panel(ui: &mut egui::Ui, settings: &Settings) -> BarCmd {
                 .small(),
             );
             ui.add_space(16.0);
-        });
+    });
     cmd
 }
 
@@ -8029,12 +8335,12 @@ fn merge_bar_slots(
             .collect();
         matches.sort_by_key(|task| hwnd_order.get(&task.hwnd).copied().unwrap_or(u64::MAX));
         if matches.is_empty() {
-            slots.push(BarSlot {
+        slots.push(BarSlot {
                 title: pin.title.clone(),
-                exe: pin.path.clone(),
+            exe: pin.path.clone(),
                 hwnd: 0,
                 running: false,
-                pinned: true,
+            pinned: true,
                 group_hwnds: Vec::new(),
             });
             continue;
@@ -8088,8 +8394,8 @@ fn merge_bar_slots(
                 .filter(|other| {
                     !shown.contains(&other.hwnd)
                         && other.exe_path.eq_ignore_ascii_case(&task.exe_path)
-                })
-                .collect();
+        })
+        .collect();
             group.sort_by_key(|entry| hwnd_order.get(&entry.hwnd).copied().unwrap_or(u64::MAX));
             let chosen = pick_combined_task(&group, foreground);
             let group_hwnds: Vec<isize> = group.iter().map(|entry| entry.hwnd).collect();
@@ -8106,15 +8412,15 @@ fn merge_bar_slots(
             });
         }
     } else {
-        for task in unpinned {
-            slots.push(BarSlot {
+    for task in unpinned {
+        slots.push(BarSlot {
                 title: bar_logic::short_task_label(&task.title, &task.exe_path),
-                exe: task.exe_path.clone(),
-                hwnd: task.hwnd,
-                running: true,
-                pinned: false,
+            exe: task.exe_path.clone(),
+            hwnd: task.hwnd,
+            running: true,
+            pinned: false,
                 group_hwnds: vec![task.hwnd],
-            });
+        });
         }
     }
     slots
@@ -9205,6 +9511,26 @@ fn place_popout_hidden(pop: Option<&PopoutWin>) {
     }
 }
 
+fn place_popout_offscreen(pop: Option<&PopoutWin>) {
+    let Some(pop) = pop else {
+        return;
+    };
+    let (Some(hwnd), Some(size)) = (pop.surface.hwnd(), pop.surface.locked_size) else {
+        return;
+    };
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            -32_000,
+            -32_000,
+            size.width as i32,
+            size.height as i32,
+            SWP_NOACTIVATE | SWP_NOREDRAW,
+        );
+    }
+}
+
 fn suppress_window_flash(hwnd: HWND) {
     unsafe {
         let disabled: i32 = 1;
@@ -9212,6 +9538,13 @@ fn suppress_window_flash(hwnd: HWND) {
             hwnd,
             DWMWA_TRANSITIONS_FORCEDISABLED,
             &disabled as *const i32 as *const c_void,
+            std::mem::size_of::<i32>() as u32,
+        );
+        let dark: i32 = 1;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &dark as *const i32 as *const c_void,
             std::mem::size_of::<i32>() as u32,
         );
     }
@@ -9251,11 +9584,64 @@ unsafe extern "system" fn frameless_wnd_proc(
         return LRESULT(0);
     }
     if msg == WM_ERASEBKGND {
+        // Returning 1 without painting left a white flash; fill panel chrome color.
+        unsafe {
+            let hdc = HDC(wparam.0 as *mut c_void);
+            let mut rc = RECT::default();
+            let _ = GetClientRect(hwnd, &mut rc);
+            // COLORREF is 0x00BBGGRR for chrome panel RGB(0x20,0x21,0x24).
+            let brush = CreateSolidBrush(COLORREF(0x00_24_21_20));
+            let _ = FillRect(hdc, &rc, brush);
+            let _ = DeleteObject(brush.into());
+        }
         return LRESULT(1);
     }
 
     let original: WNDPROC = unsafe { std::mem::transmute(original) };
     unsafe { CallWindowProcW(original, hwnd, msg, wparam, lparam) }
+}
+
+fn window_has_keyboard_focus(hwnd: Option<HWND>) -> bool {
+    let Some(hwnd) = hwnd else {
+        return false;
+    };
+    unsafe {
+        let focus = GetFocus();
+        !focus.0.is_null() && focus.0 == hwnd.0
+    }
+}
+
+/// SetForegroundWindow alone is not enough — winit then skips focus_window when
+/// already FG, leaving GetFocus elsewhere. Attach + SetFocus fixes the caret path.
+fn force_keyboard_focus(hwnd: HWND) {
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        let fg = GetForegroundWindow();
+        let mut fg_pid = 0u32;
+        let fg_tid = if !fg.0.is_null() {
+            GetWindowThreadProcessId(fg, Some(&mut fg_pid))
+        } else {
+            0
+        };
+        let mut our_pid = 0u32;
+        let our_tid = GetWindowThreadProcessId(hwnd, Some(&mut our_pid));
+        let cur_tid = GetCurrentThreadId();
+        let attached_fg =
+            fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(fg_tid, cur_tid, true).as_bool();
+        let attached_our = our_tid != 0
+            && our_tid != cur_tid
+            && our_tid != fg_tid
+            && AttachThreadInput(our_tid, cur_tid, true).as_bool();
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+        let _ = SetFocus(Some(hwnd));
+        if attached_our {
+            let _ = AttachThreadInput(our_tid, cur_tid, false);
+        }
+        if attached_fg {
+            let _ = AttachThreadInput(fg_tid, cur_tid, false);
+        }
+    }
 }
 
 fn install_frameless_wnd_proc(hwnd: HWND) {

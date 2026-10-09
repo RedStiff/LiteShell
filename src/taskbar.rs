@@ -387,6 +387,17 @@ pub fn open_file_location(path: &str) {
     shell_execute("open", "explorer.exe", Some(&params), "open file location");
 }
 
+/// B4: Win+E — thin `explorer.exe` folder window (This PC), not shell.
+pub fn open_explorer_home() {
+    // CLSID_MyComputer — opens a normal Explorer window even when Explorer is not shell.
+    shell_execute(
+        "open",
+        "explorer.exe",
+        Some("shell:MyComputerFolder"),
+        "open explorer",
+    );
+}
+
 fn expand_env(raw: &str) -> String {
     if !raw.contains('%') {
         return raw.to_string();
@@ -422,6 +433,10 @@ pub fn open_cmd(file: &str, params: &str) {
 
 pub fn runas(file: &str) {
     shell_execute("runas", file, None, "runas");
+}
+
+pub fn shell_execute_open(file: &str) {
+    shell_execute("open", file, None, "open");
 }
 
 fn shell_execute(verb: &str, file: &str, params: Option<&str>, label: &str) {
@@ -483,7 +498,13 @@ fn shell_execute_hinst_reason(hinst: isize) -> &'static str {
     }
 }
 
+/// Win+D / show-desktop strip: own surface when B3 active, else Explorer ToggleDesktop.
 pub fn toggle_desktop() {
+    crate::desktop::show_desktop();
+}
+
+/// Explorer `IShellDispatch4::ToggleDesktop` (Cairo / Progman present).
+pub fn toggle_desktop_shell() {
     use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
     use windows::Win32::UI::Shell::{IShellDispatch4, Shell};
     unsafe {

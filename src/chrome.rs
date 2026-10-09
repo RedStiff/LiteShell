@@ -151,6 +151,8 @@ pub fn apply(ctx: &egui::Context) {
     };
     style.visuals.panel_fill = COLOR_PANEL;
     style.visuals.window_fill = COLOR_PANEL;
+    style.visuals.extreme_bg_color = COLOR_PANEL;
+    style.visuals.faint_bg_color = COLOR_ELEVATED;
     style.visuals.window_corner_radius = CornerRadius::same(RADIUS_PANEL);
     style.visuals.window_shadow = panel_shadow();
     style.visuals.widgets.inactive.bg_fill = COLOR_ELEVATED;
@@ -159,8 +161,15 @@ pub fn apply(ctx: &egui::Context) {
     style.visuals.widgets.hovered.corner_radius = row_rounding();
     style.visuals.selection.bg_fill = COLOR_SELECTED;
     style.visuals.hyperlink_color = COLOR_ACCENT;
-    style.visuals.override_text_color = Some(COLOR_TEXT);
+    // Do not set override_text_color — it flattens TextEdit hint to the same
+    // color as typed text / fill in some egui 0.32 paths.
+    style.visuals.weak_text_color = Some(COLOR_MUTED);
+    style.visuals.extreme_bg_color = COLOR_ELEVATED;
+    style.visuals.text_cursor.stroke = Stroke::new(2.0_f32, COLOR_TEXT);
     style.visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, COLOR_MUTED);
+    style.visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, COLOR_TEXT);
+    style.visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, COLOR_TEXT);
+    style.visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, COLOR_TEXT);
     style.visuals.widgets.noninteractive.bg_stroke = separator_stroke();
     style.spacing.item_spacing = Vec2::new(10.0, 8.0);
     style.spacing.button_padding = Vec2::new(12.0, 8.0);

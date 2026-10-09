@@ -1,5 +1,8 @@
 //! Dismiss the native Win11 Start flyout from the UI thread after a swallowed solo LWin.
 //!
+//! B5.2: hot path is a **single** dismiss (optionally one delayed retry when
+//! `IAppVisibility` says Start is up but no HWND yet). No 10× EnumWindows poll.
+//!
 //! Never target LiteShell winit HWNDs. Never PostMessage Esc (it can hit our flyout).
 //! Never SendInput(VK_LWIN). Do not kill StartMenuExperienceHost.
 
@@ -35,55 +38,66 @@ struct StartHwnd {
     exe: String,
 }
 
-/// UI-thread only. `skip` is LiteShell bar/flyout HWNDs — never close those.
-pub fn dismiss_native_start(skip: &[isize]) {
-    let launcher_visible = log_launcher_visibility();
-    let mut targets = collect_start_hwnds(skip);
-    if targets.is_empty() {
-        if launcher_visible {
-            logutil::info("native start: IAppVisibility visible but no start hwnd yet");
-        }
-        return;
-    }
-    targets.sort_by_key(|t| t.hwnd);
-    targets.dedup_by_key(|t| t.hwnd);
-    for target in targets {
-        if skip.contains(&target.hwnd) {
-            logutil::info(&format!(
-                "native start skip our hwnd={:?}",
-                target.hwnd as *mut std::ffi::c_void
-            ));
-            continue;
-        }
-        dismiss_hwnd(&target);
-    }
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DismissOutcome {
+    /// How many native Start/Search HWNDs we tried to close/hide.
+    pub dismissed: usize,
+    /// Launcher reported visible but no HWND yet — caller may schedule one retry.
+    pub needs_retry: bool,
 }
 
-fn log_launcher_visibility() -> bool {
+/// `IAppVisibility::IsLauncherVisible` without enumerating windows.
+pub fn launcher_visible() -> bool {
     unsafe {
         match CoCreateInstance::<_, IAppVisibility>(&AppVisibility, None, CLSCTX_INPROC_SERVER) {
             Ok(visibility) => match visibility.IsLauncherVisible() {
-                Ok(flag) => {
-                    let visible = flag.as_bool();
-                    if visible {
-                        logutil::info("IAppVisibility IsLauncherVisible=true");
-                    }
-                    visible
-                }
-                Err(err) => {
-                    logutil::info(&format!("IAppVisibility IsLauncherVisible failed: {err}"));
-                    false
-                }
+                Ok(flag) => flag.as_bool(),
+                Err(_) => false,
             },
-            Err(err) => {
-                logutil::info(&format!("IAppVisibility CoCreateInstance failed: {err}"));
-                false
-            }
+            Err(_) => false,
         }
     }
 }
 
-fn collect_start_hwnds(skip: &[isize]) -> Vec<StartHwnd> {
+/// UI-thread only. `skip` is LiteShell bar/flyout HWNDs — never close those.
+pub fn dismiss_native_start(skip: &[isize]) -> DismissOutcome {
+    let visible = launcher_visible();
+    if visible {
+        logutil::info("native start: IAppVisibility IsLauncherVisible=true");
+    }
+
+    // Fast path (B5.2): when Start is not reported visible, only peek FG + ImmersiveLauncher.
+    // Full desktop EnumWindows stays for the visible/async case.
+    let mut targets = if visible {
+        collect_start_hwnds(skip, true)
+    } else {
+        collect_start_hwnds(skip, false)
+    };
+
+    if targets.is_empty() {
+        return DismissOutcome {
+            dismissed: 0,
+            needs_retry: visible,
+        };
+    }
+
+    targets.sort_by_key(|t| t.hwnd);
+    targets.dedup_by_key(|t| t.hwnd);
+    let mut dismissed = 0usize;
+    for target in &targets {
+        if skip.contains(&target.hwnd) {
+            continue;
+        }
+        dismiss_hwnd(target);
+        dismissed += 1;
+    }
+    DismissOutcome {
+        dismissed,
+        needs_retry: false,
+    }
+}
+
+fn collect_start_hwnds(skip: &[isize], full_enum: bool) -> Vec<StartHwnd> {
     let mut found = Vec::new();
     unsafe {
         let fg = GetForegroundWindow();
@@ -95,6 +109,10 @@ fn collect_start_hwnds(skip: &[isize]) -> Vec<StartHwnd> {
             if let Some(info) = classify_start_window(launcher, skip) {
                 found.push(info);
             }
+        }
+
+        if !full_enum {
+            return found;
         }
 
         let mut state = EnumSkip {
@@ -183,7 +201,6 @@ fn dismiss_hwnd(target: &StartHwnd) {
         let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
         let _ = ShowWindow(hwnd, SW_HIDE);
     }
-    logutil::info(&format!("native start hwnd closed hwnd={:?}", hwnd.0));
 }
 
 fn window_class(hwnd: HWND) -> String {

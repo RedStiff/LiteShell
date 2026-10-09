@@ -11,7 +11,7 @@
 ## Інваріанти циклу
 
 - Кілька top-level вікон на життя процесу. Бар: `CloseRequested` ігнорується. Popout: `CloseRequested` → hide, не `event_loop.exit()`.
-- Бар: `with_visible(true)` від `resumed`, `ControlFlow::WaitUntil` (~1 с для годинника; ~80 мс поки йдуть dismiss-retry; Wi-Fi refresh ~3 с поки панель відкрита).
+- Бар: `with_visible(true)` від `resumed`, `ControlFlow::WaitUntil` (~1 с для годинника; ~200 мс лише якщо є 1× dismiss-retry; Wi-Fi refresh ~3 с поки панель відкрита).
 - Hide popout: `Window::set_visible(false)` на **тому** вікні. Бар лишається. UserEvent будить цикл.
 - Show Start: ліворуч над баром, 480×640 DIP. Show Wi-Fi/Vol/BT/overflow: низ-право над баром, фіксований розмір. Бар **ніколи** не змінює висоту (monitor×48 DIP, `min=max`, `SWP_NOACTIVATE`).
 - Після show ігнорувати `Focused(false)` ~400 мс і якщо FG — будь-який наш HWND (bar або popout).

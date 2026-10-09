@@ -50,6 +50,7 @@ static WAKE_UI: OnceLock<Arc<dyn Fn(HotkeyWake) + Send + Sync>> = OnceLock::new(
 pub enum HotkeyWake {
     ToggleMenu,
     OpenSearch,
+    OpenExplorer,
     ToggleQuickSettings,
     ToggleCalendar,
     ActivateTask { index: u8, mods: TaskMods },
@@ -266,7 +267,13 @@ fn apply_host_cmd(cmd: &HostCmd) {
             TOGGLE.store(true, Ordering::SeqCst);
             wake_ui(HotkeyWake::ToggleMenu);
         }
-        HostCmd::OpenSearch => wake_ui(HotkeyWake::OpenSearch),
+        HostCmd::OpenSearch => {
+            // Same FG unlock as solo-Win — otherwise SetForegroundWindow on Start fails
+            // and TextEdit never gets a caret / keyboard.
+            post_host(WM_ALLOW_FG, 0, 0);
+            wake_ui(HotkeyWake::OpenSearch);
+        }
+        HostCmd::OpenExplorer => wake_ui(HotkeyWake::OpenExplorer),
         HostCmd::ToggleQuickSettings => wake_ui(HotkeyWake::ToggleQuickSettings),
         HostCmd::ToggleCalendar => wake_ui(HotkeyWake::ToggleCalendar),
         HostCmd::ActivateTask { index, mods } => {

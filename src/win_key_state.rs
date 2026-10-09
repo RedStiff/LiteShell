@@ -98,6 +98,8 @@ pub enum HostCmd {
     ToggleMenu,
     /// Win+S: open Start with the search box focused.
     OpenSearch,
+    /// Win+E: thin explorer.exe folder window (B4).
+    OpenExplorer,
     /// Win+A: toggle Quick Settings (volume / radios / brightness).
     ToggleQuickSettings,
     /// Win+N: toggle the calendar / date flyout.
@@ -142,6 +144,8 @@ pub struct WinKeyMachine {
     nav_vk: Option<u16>,
     /// S swallowed with Win, so its repeat and key-up stay swallowed.
     search_vk: Option<u16>,
+    /// E swallowed with Win for thin Explorer (B4).
+    explorer_vk: Option<u16>,
     /// A swallowed with Win for Quick Settings.
     qs_vk: Option<u16>,
     /// N swallowed with Win for calendar.
@@ -204,6 +208,7 @@ impl WinKeyMachine {
                     self.chord_queued = false;
                     self.number_vk = None;
                     self.search_vk = None;
+                    self.explorer_vk = None;
                     self.qs_vk = None;
                     self.calendar_vk = None;
                 }
@@ -216,6 +221,7 @@ impl WinKeyMachine {
                 self.lwin_held = false;
                 self.number_vk = None;
                 self.search_vk = None;
+                self.explorer_vk = None;
                 self.qs_vk = None;
                 self.calendar_vk = None;
                 let was_chord = self.saw_combo;
@@ -308,6 +314,39 @@ impl WinKeyMachine {
         }
         if vk == VK_S && is_up && self.search_vk == Some(VK_S) {
             self.search_vk = None;
+            return KeyOutcome {
+                swallow: true,
+                cmds: Vec::new(),
+            };
+        }
+
+        const VK_E: u16 = 0x45;
+        if vk == VK_E
+            && is_down
+            && self.lwin_held
+            && self.shift_bits == 0
+            && self.ctrl_bits == 0
+            && self.alt_bits == 0
+        {
+            self.saw_combo = true;
+            let cancel_nav = self.task_nav;
+            self.task_nav = false;
+            let repeat = self.explorer_vk == Some(VK_E);
+            self.explorer_vk = Some(VK_E);
+            let mut cmds = Vec::new();
+            if !repeat {
+                if cancel_nav {
+                    cmds.push(HostCmd::TaskNavigate(TaskNav::Cancel));
+                }
+                cmds.push(HostCmd::OpenExplorer);
+            }
+            return KeyOutcome {
+                swallow: true,
+                cmds,
+            };
+        }
+        if vk == VK_E && is_up && self.explorer_vk == Some(VK_E) {
+            self.explorer_vk = None;
             return KeyOutcome {
                 swallow: true,
                 cmds: Vec::new(),
@@ -513,18 +552,18 @@ mod tests {
     }
 
     #[test]
-    fn win_e_is_chord_no_menu_toggle() {
+    fn win_e_opens_explorer_without_menu_toggle() {
         let mut m = WinKeyMachine::new();
         down(&mut m, VK_LWIN, false);
         let e = down(&mut m, 0x45, false);
         assert!(e.swallow);
-        assert_eq!(e.cmds, vec![HostCmd::ReplayChord { vk: 0x45 }]);
-        m.mark_chord_replayed();
+        assert_eq!(e.cmds, vec![HostCmd::OpenExplorer]);
+        assert!(!e.would_inject_lwin());
         let u = up(&mut m, VK_LWIN, false);
         assert!(u.swallow);
-        assert!(u.cmds.contains(&HostCmd::ReplayChordWinUp));
         assert!(!u.cmds.contains(&HostCmd::ToggleMenu));
-        assert!(u.would_inject_lwin());
+        assert!(!u.cmds.contains(&HostCmd::ReplayChordWinUp));
+        assert!(!u.would_inject_lwin());
     }
 
     #[test]
@@ -758,7 +797,7 @@ mod tests {
     }
 
     #[test]
-    fn win_t_then_win_e_cancels_nav_and_replays_e() {
+    fn win_t_then_win_e_cancels_nav_and_opens_explorer() {
         let mut m = WinKeyMachine::new();
         down(&mut m, VK_LWIN, false);
         down(&mut m, VK_T, false);
@@ -769,7 +808,7 @@ mod tests {
             down(&mut m, 0x45, false).cmds,
             vec![
                 HostCmd::TaskNavigate(TaskNav::Cancel),
-                HostCmd::ReplayChord { vk: 0x45 },
+                HostCmd::OpenExplorer,
             ]
         );
     }

@@ -52,7 +52,7 @@
 | 32 | Folder tile 2×2 preview | `folder_preview_cell` | done |
 | 33 | Hover scale на іконках | `hover_scale` з попереднього кадру | done |
 | 33b | Hover thumbnail | Host+hide OK; live content later (зараз часто лише іконка / Explorer DWM) | partial |
-| 34 | **Власний NotifyIcon host + нативні меню ПКМ** | Cross-process subclass блокований. B2 Cairo-шлях: inject `liteshell_tray_hook.dll` у explorer → forward `WM_COPYDATA` на `LiteShellTraySink`. Redirect GetRect/SendInput **не робимо**. | **in progress → B2** ([liteshell-plan.md](./liteshell-plan.md)) |
+| 34 | **Власний NotifyIcon host + нативні меню ПКМ** | Inject `liteshell_tray_hook.dll` → `LiteShellTraySink`; wire NID = 32-bit HWND/HICON; кліки `NOTIFYICON_VERSION_4`. Redirect GetRect/SendInput **не робимо**. | **done → verify ПКМ** ([liteshell-plan.md](./liteshell-plan.md) B2) |
 
 Не в scope зараз: Widgets, per-app volume, WPA UI, повний write `ICustomDestinationList`, Winlogon Shell.
 
