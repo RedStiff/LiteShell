@@ -21,8 +21,8 @@
 | 1 | Start button → Start menu | Launcher mark → власний flyout | done |
 | 2 | Win відкриває Start | `WH_KEYBOARD_LL` solo Win | done |
 | 3 | ПКМ Start → Win+X | ПКМ launcher → WinX popout | done |
-| 4 | Search box / icon / hide | Немає кнопки; пошук у Start flyout | later (Win+S) |
-| 5 | Task View кнопка | Немає; Win+Tab лишається системі | later |
+| 4 | Search box / icon / hide | Кнопка Search + Win+S | done |
+| 5 | Task View кнопка | Кнопка + Win+Tab inject | done |
 | 6 | Widgets / Copilot | Не робимо | skip |
 | 7 | Pin з Start / з ПКМ на іконці | ПКМ Pin/Unpin | done |
 | 8 | Unpin | те саме | done |
@@ -33,30 +33,37 @@
 | 13 | Клік по FG вікну → minimize | `last_app_hwnd` до кліку по бару | done |
 | 14 | Клік по iconic → restore | `IsIconic` → `SW_RESTORE` | done |
 | 15 | Combine always (одна плитка на exe) | `merge_bar_slots` dedupe exe | done |
-| 16 | Combine never / when full | Немає режиму «never» | later |
-| 17 | Jump lists (recent) | Вікна тієї ж програми, Pin/Unpin, Close, Close all. Недавні файли — `ICustomDestinationList` | partial |
+| 16 | Combine never / when full | `CombineButtons` Always/WhenFull/Never | done |
+| 17 | Jump lists (recent) | Вікна + Pin/Unpin/Close + Open location. Недавні: AppID lists + Frequent + Recent-folder fallback | partial |
 | 18 | Badge notifications | Немає | later |
-| 19 | Hidden icon overflow | LiteShell popout (не XAML island) | done |
-| 20 | Drag tray ↔ overflow | Немає | later |
+| 19 | Hidden icon overflow | LiteShell popout (реєстр + host, коли є) | done |
+| 20 | Drag tray ↔ overflow | СКМ або drag (≥10 DIP) pin/unpin corner ↔ overflow | done |
 | 21 | Quick Settings Win+A | Окремі Wi-Fi / Volume / BT HWND | native-ish |
 | 22 | Volume: mute + slider | mute + slider + gear | done |
 | 23 | Network list | WLAN scan + saved profiles | done |
-| 24 | Calendar / Notification Center | Дата `dd.MM.yyyy`; flyout later | partial |
+| 24 | Calendar / Notification Center | Календар (день→ms-calendar), ПКМ годинника / кнопка → Win+N, Focus assist | done |
 | 25 | Language cycle + мітка | HKL(0) + `WM_INPUTLANGCHANGEREQUEST` | done |
 | 26 | Show seconds / 24h / date | settings checkboxes | done |
 | 27 | Alignment left/center | Chrome OS hotseat центр; Studio капсула | theme |
 | 28 | Taskbar location top/bottom/left/right | `edge` + work area | done |
-| 29 | Auto-hide | Немає | later |
-| 30 | Show on all displays | Один бар, курсорний монітор | later |
+| 29 | Auto-hide | settings + hover | done |
+| 30 | Show on all displays | multi-monitor + TaskbarAppsOn | done |
 | 31 | Chrome OS: drag icon on icon → folder | `launcher_icon_action` MergeInto | done |
 | 32 | Folder tile 2×2 preview | `folder_preview_cell` | done |
 | 33 | Hover scale на іконках | `hover_scale` з попереднього кадру | done |
+| 34 | **Власний NotifyIcon host + нативні меню ПКМ** | Поки `explorer.exe` тримає захищений `Shell_TrayWnd`, subclass/DestroyWindow/FindWindow-takeover **неможливі** — немає `uCallbackMessage`. Redirect на системний трей (GetRect/SendInput) **не робимо**. | **blocked → future** (після зняття Explorer як shell / власний Winlogon Shell) |
 
-Не в scope: Search/Task View кнопки, Widgets, per-app volume, WPA UI, auto-hide.
+Не в scope зараз: Widgets, per-app volume, WPA UI, повний write `ICustomDestinationList`, Winlogon Shell.
 
 ## Далі
 
-- [ ] Недавні файли в меню задачі: `ICustomDestinationList` (вікна тієї ж програми вже є)
+- [x] Недавні файли в меню задачі: `ADLT_RECENT`+`ADLT_FREQUENT`, більше AppID-кандидатів, fallback `FOLDERID_Recent`
+- [x] ПКМ меню задачі: «Відкрити розташування файлу» (`explorer /select`)
+- [x] Popout UX: кліп контенту, вертикальні дії меню задачі, нове вікно ховає старе; **ЛКМ** на бар / зовні закриває контекст (ПКМ не закриває)
+- [x] ПКМ меню панелі (Settings): повторний ПКМ **перевідкриває** на новому місці (не toggle-close)
+- [x] Drag tray ↔ overflow (#20): drag або СКМ pin/unpin
+- [x] #24 Calendar / Notification Center: заголовок дати, клік по дню, Focus assist, ПКМ годинника → Win+N
+- [ ] **Future:** власний `Shell_TrayWnd` + `NIM_ADD` → PostMessage меню програм (див. #34; лише коли Explorer більше не власник tray)
 
 ## Жести (контракт, покритий unit-тестами)
 

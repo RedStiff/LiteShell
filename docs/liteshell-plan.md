@@ -18,7 +18,7 @@ src/
   taskbar.rs        # EnumWindows tasks, overflow windows, clock
   icons.rs          # WM_GETICON / GCLP / SHGetFileInfo (без LINKOVERLAY)
   pins.rs           # pinned.json + Quick Launch / User Pinned\TaskBar
-  tray.rs           # ToolbarWindow32 NotifyIcon (64-bit ReadProcessMemory)
+  tray.rs           # NotifyIcon list (registry + own host when possible); native ПКМ menus blocked while Explorer owns Shell_TrayWnd — see docs/native-taskbar-parity.md #34
   status.rs         # wlanapi SSID list, radio on/off, BT
   audio.rs          # IAudioEndpointVolume slider 0–100 + mute
   chrome.rs         # Studio tokens, TILE_SIZE_DIP 36, MDL2 glyphs

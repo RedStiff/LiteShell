@@ -1,6 +1,8 @@
-//! NotifyIcon host for LiteShell: own/proxy `Shell_TrayWnd` for NIM_ADD callbacks.
-//! While Explorer still owns a protected tray window, clicks fall back to
-//! Shell_NotifyIconGetRect + SendInput so native app menus still work.
+//! NotifyIcon list for LiteShell: registry snapshots + optional own/proxy
+//! `Shell_TrayWnd` for NIM_ADD. Native app menus need `uCallbackMessage` from
+//! NIM_ADD — while Explorer owns a protected `Shell_TrayWnd`, that path is
+//! blocked (see docs/native-taskbar-parity.md #34). Do not redirect clicks to
+//! the system tray via GetRect/SendInput.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
@@ -24,23 +26,18 @@ use windows::Win32::System::Registry::{
     KEY_READ, KEY_SET_VALUE, REG_DWORD, RRF_RT_REG_BINARY, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, HKEY,
 };
 use windows::Win32::UI::Shell::{
-    DefSubclassProc, SetWindowSubclass, Shell_NotifyIconGetRect, SHGetKnownFolderPath,
-    KF_FLAG_DEFAULT, NOTIFYICONDATAW, NOTIFYICONIDENTIFIER, NIF_GUID,
-};
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN,
-    MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEINPUT,
+    DefSubclassProc, SetWindowSubclass, SHGetKnownFolderPath, KF_FLAG_DEFAULT, NOTIFYICONDATAW,
+    NIF_GUID,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, CallWindowProcW, CopyIcon, CreateWindowExW, DefWindowProcW,
     DestroyIcon, DestroyWindow, EnumWindows, FindWindowExW, FindWindowW, GetClassNameW,
-    GetCursorPos, GetSystemMetrics, GetWindowRect, GetWindowThreadProcessId, IsWindow,
-    PostMessageW, RegisterClassW, RegisterWindowMessageW, SendMessageW, SendNotifyMessageW,
-    SetCursorPos, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    CW_USEDEFAULT, GWLP_USERDATA, GWLP_WNDPROC, HICON, HMENU, HWND_BROADCAST, HWND_TOPMOST,
-    SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE,
-    WINDOW_EX_STYLE, WM_CONTEXTMENU, WM_COPYDATA, WM_CREATE, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_NCCREATE, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_USER, WNDCLASSW, WNDPROC, WS_POPUP,
+    GetCursorPos, GetWindowRect, GetWindowThreadProcessId, IsWindow, PostMessageW, RegisterClassW,
+    RegisterWindowMessageW, SendMessageW, SendNotifyMessageW, SetForegroundWindow,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, CW_USEDEFAULT, GWLP_USERDATA, GWLP_WNDPROC,
+    HICON, HMENU, HWND_BROADCAST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE,
+    SW_SHOWNOACTIVATE, WINDOW_EX_STYLE, WM_CONTEXTMENU, WM_COPYDATA, WM_CREATE, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_NCCREATE, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_USER, WNDCLASSW, WNDPROC, WS_POPUP,
 };
 
 use crate::icons;
@@ -501,37 +498,26 @@ pub fn click_notify_icon(icon: &TrayIcon) {
     let _ = click_notify_icon_button(icon, false);
 }
 
-/// Activate a tray icon: prefer posting to uCallbackMessage (own host).
-/// While Explorer still owns a protected Shell_TrayWnd we cannot subclass, fall
-/// back to clicking the live glyph via Shell_NotifyIconGetRect + SendInput.
+/// Activate a tray icon by posting to the owner window's uCallbackMessage.
+/// Returns false when callback is unknown (own host not receiving NIM_ADD yet).
 pub fn click_notify_icon_button(icon: &TrayIcon, right: bool) -> bool {
-    if let Some((hwnd, uid, callback)) = resolve_notify_target(icon) {
-        post_notify_click(hwnd, uid, callback, right);
+    let Some((hwnd, uid, callback)) = resolve_notify_target(icon) else {
         logutil::info(&format!(
-            "tray {}-click hwnd={} uid={} cb={} title={}",
-            if right { "right" } else { "left" },
-            hwnd,
-            uid,
-            callback,
+            "tray click deferred (no own callback yet) title={}",
             icon.title
         ));
-        return true;
-    }
-    if let Some(rect) = resolve_notify_rect(icon) {
-        click_screen_rect(rect, right);
-        logutil::info(&format!(
-            "tray {}-click rect {:?} title={} (coexist fallback)",
-            if right { "right" } else { "left" },
-            rect,
-            icon.title
-        ));
-        return true;
-    }
+        return false;
+    };
+    post_notify_click(hwnd, uid, callback, right);
     logutil::info(&format!(
-        "tray click skipped: no callback/rect title={}",
+        "tray {}-click hwnd={} uid={} cb={} title={}",
+        if right { "right" } else { "left" },
+        hwnd,
+        uid,
+        callback,
         icon.title
     ));
-    false
+    true
 }
 
 fn post_notify_click(hwnd: isize, uid: u32, callback: u32, right: bool) {
@@ -591,96 +577,6 @@ fn post_notify_click(hwnd: isize, uid: u32, callback: u32, right: bool) {
         if attached {
             let _ = AttachThreadInput(self_tid, target_tid, false);
         }
-    }
-}
-
-fn resolve_notify_rect(icon: &TrayIcon) -> Option<(i32, i32, i32, i32)> {
-    if icon.guid != GUID::default() {
-        let id = NOTIFYICONIDENTIFIER {
-            cbSize: std::mem::size_of::<NOTIFYICONIDENTIFIER>() as u32,
-            hWnd: HWND::default(),
-            uID: 0,
-            guidItem: icon.guid,
-        };
-        if let Ok(rect) = unsafe { Shell_NotifyIconGetRect(&id) } {
-            return Some((rect.left, rect.top, rect.right, rect.bottom));
-        }
-    }
-    if icon.uid != 0 && !icon.exe.is_empty() {
-        for hwnd in windows_for_exe(&icon.exe) {
-            let id = NOTIFYICONIDENTIFIER {
-                cbSize: std::mem::size_of::<NOTIFYICONIDENTIFIER>() as u32,
-                hWnd: HWND(hwnd as *mut core::ffi::c_void),
-                uID: icon.uid,
-                guidItem: GUID::default(),
-            };
-            if let Ok(rect) = unsafe { Shell_NotifyIconGetRect(&id) } {
-                return Some((rect.left, rect.top, rect.right, rect.bottom));
-            }
-        }
-    }
-    None
-}
-
-fn click_screen_rect(rect: (i32, i32, i32, i32), right: bool) {
-    let (left, top, right_edge, bottom) = rect;
-    let x = (left + right_edge) / 2;
-    let y = (top + bottom) / 2;
-    let (down, up) = if right {
-        (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP)
-    } else {
-        (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP)
-    };
-    unsafe {
-        let mut prev = windows::Win32::Foundation::POINT::default();
-        let _ = GetCursorPos(&mut prev);
-        let screen_w = GetSystemMetrics(SM_CXSCREEN).max(1) as i64;
-        let screen_h = GetSystemMetrics(SM_CYSCREEN).max(1) as i64;
-        let abs_x = ((x as i64) * 65535 / (screen_w - 1)).clamp(0, 65535) as i32;
-        let abs_y = ((y as i64) * 65535 / (screen_h - 1)).clamp(0, 65535) as i32;
-        let inputs = [
-            INPUT {
-                r#type: INPUT_MOUSE,
-                Anonymous: INPUT_0 {
-                    mi: MOUSEINPUT {
-                        dx: abs_x,
-                        dy: abs_y,
-                        mouseData: 0,
-                        dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE,
-                        time: 0,
-                        dwExtraInfo: 0,
-                    },
-                },
-            },
-            INPUT {
-                r#type: INPUT_MOUSE,
-                Anonymous: INPUT_0 {
-                    mi: MOUSEINPUT {
-                        dx: abs_x,
-                        dy: abs_y,
-                        mouseData: 0,
-                        dwFlags: down | MOUSEEVENTF_ABSOLUTE,
-                        time: 0,
-                        dwExtraInfo: 0,
-                    },
-                },
-            },
-            INPUT {
-                r#type: INPUT_MOUSE,
-                Anonymous: INPUT_0 {
-                    mi: MOUSEINPUT {
-                        dx: abs_x,
-                        dy: abs_y,
-                        mouseData: 0,
-                        dwFlags: up | MOUSEEVENTF_ABSOLUTE,
-                        time: 0,
-                        dwExtraInfo: 0,
-                    },
-                },
-            },
-        ];
-        let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
-        let _ = SetCursorPos(prev.x, prev.y);
     }
 }
 
@@ -1568,16 +1464,15 @@ fn install_shell_tray_host() {
 
 const TRAY_SUBCLASS_ID: usize = 0x4C49_5445; // "LITE"
 
-/// Own the notify sink:
-/// 1) Prefer subclassing Explorer's Shell_TrayWnd (SetWindowSubclass — SetWindowLongPtr is blocked).
-/// 2) Else create our own Shell_TrayWnd and remove foreign ones so FindWindow lands on us.
+/// Prefer subclassing Explorer's tray when possible. Otherwise create our own
+/// host for the day Explorer is gone. Do not fight DestroyWindow on Explorer —
+/// it fails (protected) and FindWindow stays on Explorer until we are the shell.
 fn ensure_tray_ownership() {
     unsafe {
         let ours = HOST_HWND.load(Ordering::Relaxed);
         if ours != 0 {
             let hwnd = HWND(ours as *mut core::ffi::c_void);
             if IsWindow(Some(hwnd)).as_bool() {
-                remove_foreign_tray_windows(ours);
                 return;
             }
             HOST_HWND.store(0, Ordering::Relaxed);
@@ -1598,8 +1493,8 @@ fn ensure_tray_ownership() {
             }
         }
 
-        if create_own_tray_host() {
-            remove_foreign_tray_windows(HOST_HWND.load(Ordering::Relaxed));
+        let _ = create_own_tray_host();
+        if HOST_HWND.load(Ordering::Relaxed) != 0 {
             broadcast_taskbar_created();
         }
     }
@@ -1637,18 +1532,7 @@ fn create_own_tray_host() -> bool {
                     tray_host_wndproc as *const () as isize,
                 );
                 HOST_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
-                // Drop Explorer trays BEFORE TaskbarCreated so FindWindow is us.
-                remove_foreign_tray_windows(hwnd.0 as isize);
-                if let Ok(found) =
-                    FindWindowW(w!("Shell_TrayWnd"), windows::core::PCWSTR::null())
-                {
-                    logutil::info(&format!(
-                        "tray host Shell_TrayWnd hwnd={:?} FindWindow={:?}",
-                        hwnd.0, found.0
-                    ));
-                } else {
-                    logutil::info(&format!("tray host Shell_TrayWnd hwnd={:?}", hwnd.0));
-                }
+                logutil::info(&format!("tray host Shell_TrayWnd hwnd={:?}", hwnd.0));
                 true
             }
             _ => {
@@ -1659,6 +1543,7 @@ fn create_own_tray_host() -> bool {
     }
 }
 
+#[allow(dead_code)]
 fn remove_foreign_tray_windows(keep: isize) {
     if keep == 0 {
         return;
@@ -1682,6 +1567,7 @@ fn remove_foreign_tray_windows(keep: isize) {
     }
 }
 
+#[allow(dead_code)]
 unsafe extern "system" fn enum_destroy_foreign_tray(
     hwnd: HWND,
     lparam: LPARAM,
@@ -1699,17 +1585,7 @@ unsafe extern "system" fn enum_destroy_foreign_tray(
     if class == "Shell_TrayWnd" {
         unsafe {
             let _ = ShowWindow(hwnd, SW_HIDE);
-            if DestroyWindow(hwnd).is_err() {
-                logutil::info(&format!(
-                    "tray: DestroyWindow foreign Shell_TrayWnd failed hwnd={:?}",
-                    hwnd.0
-                ));
-            } else {
-                logutil::info(&format!(
-                    "tray: destroyed foreign Shell_TrayWnd hwnd={:?}",
-                    hwnd.0
-                ));
-            }
+            let _ = DestroyWindow(hwnd);
         }
     }
     windows::core::BOOL(1)

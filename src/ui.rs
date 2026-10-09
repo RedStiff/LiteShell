@@ -86,7 +86,7 @@ const OVERFLOW_POPOUT_HEIGHT_DIP: f32 = 160.0;
 const OVERFLOW_MAX_WIDTH_DIP: f32 = 360.0;
 const OVERFLOW_MAX_HEIGHT_DIP: f32 = 420.0;
 const TASK_MENU_WIDTH_DIP: f32 = 280.0;
-const TASK_MENU_HEIGHT_DIP: f32 = 140.0;
+const TASK_MENU_HEIGHT_DIP: f32 = 220.0;
 const TASK_MENU_LIST_MAX_DIP: f32 = 400.0;
 const SETTINGS_WIDTH_DIP: f32 = 440.0;
 const SETTINGS_HEIGHT_DIP: f32 = 720.0;
@@ -223,6 +223,7 @@ enum BarCmd {
     LaunchExe(String),
     RunAs(String),
     TogglePin { path: String, title: String },
+    OpenFileLocation(String),
     ReorderPins { from: usize, to: usize },
     CloseWindow(isize),
     CloseWindows(Vec<isize>),
@@ -267,6 +268,8 @@ enum BarCmd {
     OpenTaskView,
     OpenNotificationCenter,
     OpenNotificationSettings,
+    OpenFocusAssist,
+    OpenCalendarDay { year: i32, month: u32, day: u32 },
     OpenSearch,
     OpenWinX,
     OpenControlPanel,
@@ -1035,7 +1038,8 @@ impl ShellApp {
     }
 
     fn should_hide_popout(&self, id: PopoutId) -> bool {
-        if matches!(id, PopoutId::Settings | PopoutId::ControlPanel | PopoutId::WinX | PopoutId::TaskMenu) {
+        // CPL hub stays until explicit close; bar context (Settings) and other flyouts dismiss.
+        if matches!(id, PopoutId::ControlPanel) {
             return false;
         }
         let Some(pop) = self.popout(id) else {
@@ -1048,10 +1052,81 @@ impl ShellApp {
             return false;
         }
         let fg = unsafe { GetForegroundWindow() }.0 as isize;
+        // Focus moved to another LiteShell surface (bar or popout): do not hide on
+        // focus alone — bar clicks dismiss via `dismiss_popouts_after_bar_click`.
         if fg != 0 && self.our_hwnds().contains(&fg) {
             return false;
         }
         true
+    }
+
+    fn hide_other_popouts(&mut self, keep: PopoutId, event_loop: &ActiveEventLoop) {
+        for id in [
+            PopoutId::Start,
+            PopoutId::Wifi,
+            PopoutId::Volume,
+            PopoutId::Bluetooth,
+            PopoutId::Overflow,
+            PopoutId::TaskMenu,
+            PopoutId::Settings,
+            PopoutId::ControlPanel,
+            PopoutId::WinX,
+            PopoutId::Calendar,
+            PopoutId::Language,
+            PopoutId::Battery,
+        ] {
+            if id != keep && self.popout_visible(id) {
+                self.hide_popout(id, event_loop);
+            }
+        }
+    }
+
+    /// Primary (ЛКМ) bar click that does not open/toggle a flyout closes context popouts.
+    fn bar_cmd_manages_popout(cmd: &BarCmd) -> bool {
+        matches!(
+            cmd,
+            BarCmd::ToggleMenu
+                | BarCmd::ToggleWifi
+                | BarCmd::ToggleVolume
+                | BarCmd::ToggleBluetooth
+                | BarCmd::ToggleOverflow
+                | BarCmd::ToggleSeatOverflow
+                | BarCmd::ToggleCalendar
+                | BarCmd::ToggleLanguage
+                | BarCmd::ToggleBattery
+                | BarCmd::OpenTaskMenu { .. }
+                | BarCmd::OpenSettings
+                | BarCmd::OpenWinX
+                | BarCmd::OpenControlPanel
+                | BarCmd::OpenSearch
+                | BarCmd::HideTaskMenu
+                | BarCmd::ClickTray(_)
+                | BarCmd::ContextTray(_)
+                | BarCmd::ToggleCornerTray(_)
+        )
+    }
+
+    fn dismiss_popouts_after_bar_click(&mut self, event_loop: &ActiveEventLoop, cmd: &BarCmd) {
+        if Self::bar_cmd_manages_popout(cmd) {
+            return;
+        }
+        for id in [
+            PopoutId::Start,
+            PopoutId::Wifi,
+            PopoutId::Volume,
+            PopoutId::Bluetooth,
+            PopoutId::Overflow,
+            PopoutId::TaskMenu,
+            PopoutId::Settings,
+            PopoutId::WinX,
+            PopoutId::Calendar,
+            PopoutId::Language,
+            PopoutId::Battery,
+        ] {
+            if self.popout_visible(id) {
+                self.hide_popout(id, event_loop);
+            }
+        }
     }
 
     fn toggle(&mut self, event_loop: &ActiveEventLoop) {
@@ -1388,6 +1463,7 @@ impl ShellApp {
     }
 
     fn present_popout(&mut self, id: PopoutId, take_focus: bool, event_loop: &ActiveEventLoop) {
+        self.hide_other_popouts(id, event_loop);
         if id == PopoutId::Start {
             self.focus_search = true;
             self.query.clear();
@@ -2494,6 +2570,7 @@ impl ShellApp {
                         if hide {
                             return;
                         }
+                        ui.set_clip_rect(ui.max_rect());
                         used = ui
                             .vertical(|ui| {
                                 cmd = match id {
@@ -2614,6 +2691,7 @@ impl ShellApp {
                         if hide {
                             return;
                         }
+                        ui.set_clip_rect(ui.max_rect());
                         cmd = paint_overflow(
                             ui,
                             panel,
@@ -2776,7 +2854,7 @@ impl ShellApp {
             }
         }
         let tray_icons = self.tray_icons.clone();
-        let cmd = {
+        let (cmd, bar_clicked) = {
             let Some(bar) = self.bar.as_mut() else {
                 return;
             };
@@ -2811,6 +2889,11 @@ impl ShellApp {
             }) {
                 logutil::error(&err);
             }
+            // Only ЛКМ dismisses context flyouts; ПКМ opens menus and must not close them.
+            let bar_clicked = bar
+                .egui_glow
+                .egui_ctx
+                .input(|i| i.pointer.primary_clicked());
             if let Some(chip) = bar.egui_glow.egui_ctx.memory(|m| {
                 m.data.get_temp::<Rect>(Id::new("overflow-chip-rect"))
             }) {
@@ -2836,7 +2919,7 @@ impl ShellApp {
                 self.seat_slot_capacity = cap;
             }
             self.bar_overflow = hidden_slots;
-            cmd
+            (cmd, bar_clicked)
         };
         // Mirror onto secondary bars, optionally filtered per monitor.
         let edge = self.settings.edge;
@@ -2910,6 +2993,9 @@ impl ShellApp {
                 extra_cmds.push(extra_cmd);
             }
         }
+        if bar_clicked {
+            self.dismiss_popouts_after_bar_click(event_loop, &cmd);
+        }
         self.apply_bar_cmd(event_loop, cmd);
         for extra_cmd in extra_cmds {
             self.apply_bar_cmd(event_loop, extra_cmd);
@@ -2939,6 +3025,10 @@ impl ShellApp {
                     "pin {} {path}",
                     if now_pinned { "add" } else { "remove" }
                 ));
+            }
+            BarCmd::OpenFileLocation(path) => {
+                self.hide_popout(PopoutId::TaskMenu, event_loop);
+                taskbar::open_file_location(&path);
             }
             BarCmd::ReorderPins { from, to } => {
                 pins::reorder(&mut self.user_pins, from, to);
@@ -3146,7 +3236,8 @@ impl ShellApp {
             BarCmd::SetMute { muted } => {
                 self.volume_state = audio::set_mute(muted);
             }
-            BarCmd::OpenSettings => self.toggle_popout(PopoutId::Settings, event_loop),
+            // Bar ПКМ context: always show/reposition — never toggle-close on a second RMB.
+            BarCmd::OpenSettings => self.show_popout(PopoutId::Settings, event_loop),
             BarCmd::OpenTaskView => {
                 self.hide_all_popouts(event_loop);
                 hotkey::open_task_view();
@@ -3159,8 +3250,18 @@ impl ShellApp {
                 self.hide_all_popouts(event_loop);
                 taskbar::open_uri("ms-settings:notifications");
             }
+            BarCmd::OpenFocusAssist => {
+                self.hide_all_popouts(event_loop);
+                taskbar::open_uri("ms-settings:quiethours");
+            }
+            BarCmd::OpenCalendarDay { year, month, day } => {
+                self.hide_all_popouts(event_loop);
+                // Prefer the Windows Calendar protocol; falls back via ShellExecute.
+                let uri = format!("ms-calendar:view=day&date={year}-{month:02}-{day:02}");
+                taskbar::open_uri(&uri);
+            }
             BarCmd::OpenSearch => self.open_search(event_loop),
-            BarCmd::OpenWinX => self.toggle_popout(PopoutId::WinX, event_loop),
+            BarCmd::OpenWinX => self.show_popout(PopoutId::WinX, event_loop),
             BarCmd::OpenControlPanel => self.toggle_popout(PopoutId::ControlPanel, event_loop),
             BarCmd::SetTheme(theme) => {
                 self.settings.theme = theme;
@@ -5238,7 +5339,7 @@ fn paint_status_cluster(
     tray_icons: &[TrayIcon],
     textures: &HashMap<String, TextureHandle>,
 ) {
-    let paint_clock = |ui: &mut egui::Ui| -> bool {
+    let paint_clock = |ui: &mut egui::Ui, cmd: &mut BarCmd| {
         let fill = if calendar_open {
             chrome::selected()
         } else {
@@ -5312,10 +5413,18 @@ fn paint_status_cluster(
         }
             });
         let hit = clock_ui.response.interact(Sense::click());
-        hit.clone()
+        let tip = loc::t(
+            "ЛКМ: календар · ПКМ: центр сповіщень",
+            "Left-click: calendar · Right-click: notification center",
+        );
+        let response = hit
             .on_hover_cursor(egui::CursorIcon::Default)
-            .on_hover_text(loc::t("Календар", "Calendar"));
-        hit.clicked()
+            .on_hover_text(tip);
+        if response.secondary_clicked() {
+            *cmd = BarCmd::OpenNotificationCenter;
+        } else if response.clicked() {
+            *cmd = BarCmd::ToggleCalendar;
+        }
     };
     let paint_lang = |ui: &mut egui::Ui, cmd: &mut BarCmd| {
         if !settings.show_language {
@@ -5389,24 +5498,49 @@ fn paint_status_cluster(
                 Vec2::splat(chrome::TILE_SIZE_DIP.min(ui.available_width()).max(22.0)),
                 inner
                     .fill(chrome::elevated())
-                    .sense(Sense::click())
+                    .sense(Sense::click_and_drag())
                     .corner_radius(chrome::row_rounding()),
             );
             let tip = format!(
                 "{}\n{}",
                 icon.title,
                 loc::t(
-                    "ПКМ: меню програми · СКМ: на панелі",
-                    "Right-click: app menu · Middle-click: pin to taskbar",
+                    "Перетягніть, щоб сховати · ПКМ: меню · СКМ: сховати",
+                    "Drag to hide · Right-click: menu · Middle-click: hide",
                 )
             );
             let response = button.on_hover_text(tip);
+            let drag_delta = ui.input(|i| {
+                match (i.pointer.press_origin(), i.pointer.latest_pos()) {
+                    (Some(origin), Some(pos)) if response.dragged() || response.drag_stopped() => {
+                        origin.distance(pos)
+                    }
+                    _ => 0.0,
+                }
+            });
+            if response.dragged() && drag_delta >= bar_logic::PIN_DRAG_THRESHOLD_DIP {
+                if let Some(pos) = ui.input(|i| i.pointer.latest_pos()) {
+                    ui.painter().circle_filled(pos, 8.0, chrome::accent().gamma_multiply(0.7));
+                }
+            }
             if response.middle_clicked() {
                 *cmd = BarCmd::ToggleCornerTray(icon.pin_key());
             } else if response.secondary_clicked() {
                 *cmd = BarCmd::ContextTray(icon.clone());
-            } else if response.clicked() {
-                *cmd = BarCmd::ClickTray(icon.clone());
+            } else {
+                match bar_logic::tray_icon_gesture(
+                    drag_delta,
+                    response.clicked(),
+                    response.drag_stopped(),
+                ) {
+                    bar_logic::TrayIconGesture::TogglePin => {
+                        *cmd = BarCmd::ToggleCornerTray(icon.pin_key());
+                    }
+                    bar_logic::TrayIconGesture::Click => {
+                        *cmd = BarCmd::ClickTray(icon.clone());
+                    }
+                    bar_logic::TrayIconGesture::None => {}
+                }
             }
         }
     };
@@ -5476,9 +5610,7 @@ fn paint_status_cluster(
         }
         paint_battery_chip(ui, &status.battery, battery_open, settings.show_battery, cmd);
         paint_lang(ui, cmd);
-        if paint_clock(ui) {
-            *cmd = BarCmd::ToggleCalendar;
-        }
+        paint_clock(ui, cmd);
     } else {
         paint_corner_tray(ui, cmd);
         paint_overflow(ui, cmd);
@@ -5520,9 +5652,7 @@ fn paint_status_cluster(
         }
         paint_battery_chip(ui, &status.battery, battery_open, settings.show_battery, cmd);
         paint_lang(ui, cmd);
-        if paint_clock(ui) {
-            *cmd = BarCmd::ToggleCalendar;
-        }
+        paint_clock(ui, cmd);
     }
 }
 
@@ -6139,8 +6269,8 @@ fn paint_tray_overflow(
     ui.colored_label(
         chrome::muted(),
         loc::t(
-            "ПКМ — меню програми · СКМ — на панелі",
-            "Right-click — app menu · Middle-click — pin to taskbar",
+            "Перетягніть на панель · ПКМ — меню · СКМ — на панелі",
+            "Drag to taskbar · Right-click — menu · Middle-click — pin",
         ),
     );
     ui.separator();
@@ -6172,82 +6302,126 @@ fn paint_tray_overflow(
                     } else {
                         chrome::elevated()
                     })
-                    .sense(Sense::click())
+                    .sense(Sense::click_and_drag())
                     .corner_radius(chrome::row_rounding()),
             )
         };
+    let tray_drag_delta = |ui: &egui::Ui, response: &egui::Response| -> f32 {
+        ui.input(|i| match (i.pointer.press_origin(), i.pointer.latest_pos()) {
+            (Some(origin), Some(pos)) if response.dragged() || response.drag_stopped() => {
+                origin.distance(pos)
+            }
+            _ => 0.0,
+        })
+    };
     let mut painted = 0usize;
+    let grid_viewport = ui.available_height().max(tile);
     if !tray_icons.is_empty() {
         let cols = bar_logic::tray_overflow_cols(tray_icons.len(), chrome::TRAY_OVERFLOW_COLS);
-        egui::Grid::new("tray-overflow-grid")
-            .num_columns(cols)
-            .spacing(Vec2::splat(8.0))
+        egui::ScrollArea::vertical()
+            .id_salt("tray-overflow-scroll")
+            .max_height(grid_viewport)
+            .auto_shrink([false, true])
             .show(ui, |ui| {
-                for (i, icon) in tray_icons.iter().enumerate() {
-                    let key = icon.texture_key();
-                    let pinned = corner_keys.iter().any(|k| k == &icon.pin_key())
-                        || icon.shown_on_taskbar();
-                    let image = textures.get(&key).map(|tex| {
-                        Image::new((tex.id(), Vec2::splat(chrome::BAR_ICON_SIZE)))
-                            .fit_to_exact_size(Vec2::splat(chrome::BAR_ICON_SIZE))
-                    });
-                    let tip = format!(
-                        "{}\n{}",
-                        icon.title,
-                        if pinned {
-                            loc::t(
-                                "ПКМ: меню програми · СКМ: сховати з панелі",
-                                "Right-click: app menu · Middle-click: hide from taskbar",
-                            )
-                        } else {
-                            loc::t(
-                                "ПКМ: меню програми · СКМ: показати на панелі",
-                                "Right-click: app menu · Middle-click: show on taskbar",
-                            )
+                egui::Grid::new("tray-overflow-grid")
+                    .num_columns(cols)
+                    .spacing(Vec2::splat(8.0))
+                    .show(ui, |ui| {
+                        for (i, icon) in tray_icons.iter().enumerate() {
+                            let key = icon.texture_key();
+                            let pinned = corner_keys.iter().any(|k| k == &icon.pin_key())
+                                || icon.shown_on_taskbar();
+                            let image = textures.get(&key).map(|tex| {
+                                Image::new((tex.id(), Vec2::splat(chrome::BAR_ICON_SIZE)))
+                                    .fit_to_exact_size(Vec2::splat(chrome::BAR_ICON_SIZE))
+                            });
+                            let tip = format!(
+                                "{}\n{}",
+                                icon.title,
+                                if pinned {
+                                    loc::t(
+                                        "Перетягніть, щоб сховати · ПКМ: меню · СКМ: сховати",
+                                        "Drag to hide · Right-click: menu · Middle-click: hide",
+                                    )
+                                } else {
+                                    loc::t(
+                                        "Перетягніть на панель · ПКМ: меню · СКМ: показати",
+                                        "Drag to taskbar · Right-click: menu · Middle-click: show",
+                                    )
+                                }
+                            );
+                            let response =
+                                paint_icon_button(ui, &icon.title, image, pinned).on_hover_text(tip);
+                            let drag_delta = tray_drag_delta(ui, &response);
+                            if response.dragged() && drag_delta >= bar_logic::PIN_DRAG_THRESHOLD_DIP {
+                                if let Some(pos) = ui.input(|i| i.pointer.latest_pos()) {
+                                    ui.painter().circle_filled(
+                                        pos,
+                                        8.0,
+                                        chrome::accent().gamma_multiply(0.7),
+                                    );
+                                }
+                            }
+                            if response.middle_clicked() {
+                                cmd = BarCmd::ToggleCornerTray(icon.pin_key());
+                            } else if response.secondary_clicked() {
+                                cmd = BarCmd::ContextTray(icon.clone());
+                            } else {
+                                match bar_logic::tray_icon_gesture(
+                                    drag_delta,
+                                    response.clicked(),
+                                    response.drag_stopped(),
+                                ) {
+                                    bar_logic::TrayIconGesture::TogglePin => {
+                                        cmd = BarCmd::ToggleCornerTray(icon.pin_key());
+                                    }
+                                    bar_logic::TrayIconGesture::Click => {
+                                        cmd = BarCmd::ClickTray(icon.clone());
+                                    }
+                                    bar_logic::TrayIconGesture::None => {}
+                                }
+                            }
+                            painted += 1;
+                            if (i + 1) % cols == 0 {
+                                ui.end_row();
+                            }
                         }
-                    );
-                    let response = paint_icon_button(ui, &icon.title, image, pinned).on_hover_text(tip);
-                    if response.middle_clicked() {
-                        cmd = BarCmd::ToggleCornerTray(icon.pin_key());
-                    } else if response.secondary_clicked() {
-                        cmd = BarCmd::ContextTray(icon.clone());
-                    } else if response.clicked() {
-                        cmd = BarCmd::ClickTray(icon.clone());
-                    }
-                    painted += 1;
-                    if (i + 1) % cols == 0 {
-                        ui.end_row();
-                    }
-                }
-                if painted % cols != 0 {
-                    ui.end_row();
-                }
+                        if painted % cols != 0 {
+                            ui.end_row();
+                        }
+                    });
             });
     } else if !overflow.is_empty() {
         let cols = bar_logic::tray_overflow_cols(overflow.len(), chrome::TRAY_OVERFLOW_COLS);
-        egui::Grid::new("tray-overflow-fallback")
-            .num_columns(cols)
-            .spacing(Vec2::splat(8.0))
+        egui::ScrollArea::vertical()
+            .id_salt("tray-overflow-fallback-scroll")
+            .max_height(grid_viewport)
+            .auto_shrink([false, true])
             .show(ui, |ui| {
-                for (i, task) in overflow.iter().enumerate() {
-                    let key = icons::texture_key(&task.exe_path, task.hwnd);
-                    let image = textures.get(&key).map(|tex| {
-                        Image::new((tex.id(), Vec2::splat(chrome::BAR_ICON_SIZE)))
-                            .fit_to_exact_size(Vec2::splat(chrome::BAR_ICON_SIZE))
+                egui::Grid::new("tray-overflow-fallback")
+                    .num_columns(cols)
+                    .spacing(Vec2::splat(8.0))
+                    .show(ui, |ui| {
+                        for (i, task) in overflow.iter().enumerate() {
+                            let key = icons::texture_key(&task.exe_path, task.hwnd);
+                            let image = textures.get(&key).map(|tex| {
+                                Image::new((tex.id(), Vec2::splat(chrome::BAR_ICON_SIZE)))
+                                    .fit_to_exact_size(Vec2::splat(chrome::BAR_ICON_SIZE))
+                            });
+                            let response = paint_icon_button(ui, &task.title, image, false)
+                                .on_hover_text(&task.title);
+                            if response.clicked() {
+                                cmd = BarCmd::Activate(task.hwnd);
+                            }
+                            painted += 1;
+                            if (i + 1) % cols == 0 {
+                                ui.end_row();
+                            }
+                        }
+                        if painted % cols != 0 {
+                            ui.end_row();
+                        }
                     });
-                    let response =
-                        paint_icon_button(ui, &task.title, image, false).on_hover_text(&task.title);
-                    if response.clicked() {
-                        cmd = BarCmd::Activate(task.hwnd);
-                    }
-                    painted += 1;
-                    if (i + 1) % cols == 0 {
-                        ui.end_row();
-                    }
-                }
-                if painted % cols != 0 {
-                    ui.end_row();
-                }
             });
     }
     if painted == 0 {
@@ -6553,9 +6727,43 @@ fn month_name(month: u32) -> &'static str {
     }
 }
 
+fn weekday_long(year: i32, month: u32, day: u32) -> &'static str {
+    // Sakamoto's methods — Monday=0 .. Sunday=6 to match our calendar grid.
+    let mut y = year;
+    let m = month;
+    let d = day;
+    static T: [i32; 12] = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4];
+    if m < 3 {
+        y -= 1;
+    }
+    let dow = (y + y / 4 - y / 100 + y / 400 + T[(m as usize).saturating_sub(1)] + d as i32).rem_euclid(7);
+    // Sakamoto: 0=Sun … convert to Mon-first labels used by the grid.
+    let mon_first = if dow == 0 { 6 } else { dow - 1 };
+    match mon_first {
+        0 => loc::t("понеділок", "Monday"),
+        1 => loc::t("вівторок", "Tuesday"),
+        2 => loc::t("середа", "Wednesday"),
+        3 => loc::t("четвер", "Thursday"),
+        4 => loc::t("п'ятниця", "Friday"),
+        5 => loc::t("субота", "Saturday"),
+        _ => loc::t("неділя", "Sunday"),
+    }
+}
+
 fn paint_calendar_panel(ui: &mut egui::Ui, year: i32, month: u32, today: (i32, u32, u32)) -> BarCmd {
     let mut cmd = BarCmd::None;
     let (today_year, today_month, today_day) = today;
+    ui.label(
+        RichText::new(format!(
+            "{}, {today_day} {} {today_year}",
+            weekday_long(today_year, today_month, today_day),
+            month_name(today_month)
+        ))
+        .color(chrome::text())
+        .size(15.0)
+        .strong(),
+    );
+    ui.add_space(6.0);
     ui.horizontal(|ui| {
         if ui
             .add(
@@ -6595,18 +6803,14 @@ fn paint_calendar_panel(ui: &mut egui::Ui, year: i32, month: u32, today: (i32, u
         }
     });
     let viewing_today = today_year == year && today_month == month;
-    if viewing_today {
-        ui.colored_label(
-            chrome::muted(),
-            format!("{}: {today_day}", loc::t("Сьогодні", "Today")),
-        );
-    } else if ui
-        .add(
-            Button::new(loc::t("Сьогодні", "Today"))
-                .fill(chrome::elevated())
-                .sense(Sense::click()),
-        )
-        .clicked()
+    if !viewing_today
+        && ui
+            .add(
+                Button::new(loc::t("Сьогодні", "Today"))
+                    .fill(chrome::elevated())
+                    .sense(Sense::click()),
+            )
+            .clicked()
     {
         cmd = BarCmd::CalendarToday;
     }
@@ -6653,7 +6857,7 @@ fn paint_calendar_panel(ui: &mut egui::Ui, year: i32, month: u32, today: (i32, u
                     } else {
                         Color32::TRANSPARENT
                     };
-                    ui.add_sized(
+                    let day_btn = ui.add_sized(
                         Vec2::splat(cell),
                         Button::new(
                             RichText::new(day.to_string())
@@ -6661,9 +6865,19 @@ fn paint_calendar_panel(ui: &mut egui::Ui, year: i32, month: u32, today: (i32, u
                                 .size(14.0),
                         )
                         .fill(fill)
-                        .sense(Sense::hover())
+                        .sense(Sense::click())
                         .corner_radius(chrome::row_rounding()),
                     );
+                    if day_btn
+                        .on_hover_text(loc::t("Відкрити в Календарі", "Open in Calendar"))
+                        .clicked()
+                    {
+                        cmd = BarCmd::OpenCalendarDay {
+                            year,
+                            month,
+                            day: u32::from(*day),
+                        };
+                    }
                 } else {
                     ui.add_sized(Vec2::splat(cell), egui::Label::new(" "));
                 }
@@ -6681,36 +6895,53 @@ fn paint_calendar_panel(ui: &mut egui::Ui, year: i32, month: u32, today: (i32, u
             .size(14.0)
             .strong(),
     );
-    ui.add_space(4.0);
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing = Vec2::splat(6.0);
-        let btn_h = 32.0;
-        if ui
-            .add_sized(
-                Vec2::new((ui.available_width() - 6.0) * 0.55, btn_h),
-                Button::new(loc::t("Центр сповіщень", "Notification center"))
-                    .fill(chrome::elevated())
-                    .sense(Sense::click())
-                    .corner_radius(chrome::row_rounding()),
-            )
-            .on_hover_text(loc::t("Win+N", "Win+N"))
-            .clicked()
-        {
-            cmd = BarCmd::OpenNotificationCenter;
-        }
-        if ui
-            .add_sized(
-                Vec2::new(ui.available_width(), btn_h),
-                Button::new(loc::t("Параметри", "Settings"))
-                    .fill(chrome::elevated())
-                    .sense(Sense::click())
-                    .corner_radius(chrome::row_rounding()),
-            )
-            .clicked()
-        {
-            cmd = BarCmd::OpenNotificationSettings;
-        }
-    });
+    ui.colored_label(
+        chrome::muted(),
+        loc::t(
+            "Тости Windows відкриваються в системному центрі.",
+            "Windows toasts open in the system notification center.",
+        ),
+    );
+    ui.add_space(6.0);
+    let btn_h = 32.0;
+    let row_w = ui.available_width();
+    if ui
+        .add_sized(
+            Vec2::new(row_w, btn_h),
+            Button::new(loc::t("Центр сповіщень", "Notification center"))
+                .fill(chrome::elevated())
+                .sense(Sense::click())
+                .corner_radius(chrome::row_rounding()),
+        )
+        .on_hover_text(loc::t("Win+N (системний)", "Win+N (system)"))
+        .clicked()
+    {
+        cmd = BarCmd::OpenNotificationCenter;
+    }
+    if ui
+        .add_sized(
+            Vec2::new(row_w, btn_h),
+            Button::new(loc::t("Фокус / не турбувати", "Focus assist"))
+                .fill(chrome::elevated())
+                .sense(Sense::click())
+                .corner_radius(chrome::row_rounding()),
+        )
+        .clicked()
+    {
+        cmd = BarCmd::OpenFocusAssist;
+    }
+    if ui
+        .add_sized(
+            Vec2::new(row_w, btn_h),
+            Button::new(loc::t("Параметри сповіщень", "Notification settings"))
+                .fill(chrome::elevated())
+                .sense(Sense::click())
+                .corner_radius(chrome::row_rounding()),
+        )
+        .clicked()
+    {
+        cmd = BarCmd::OpenNotificationSettings;
+    }
     cmd
 }
 
@@ -7387,6 +7618,7 @@ fn paint_task_menu(
     recent: &[jumplist::RecentItem],
 ) -> BarCmd {
     let mut cmd = BarCmd::None;
+    ui.set_max_width(ui.available_width());
     ui.label(
         RichText::new(title)
             .color(chrome::text())
@@ -7394,15 +7626,19 @@ fn paint_task_menu(
             .strong(),
     );
     if !recent.is_empty() || windows.len() > 1 {
+        let list_cap = (ui.available_height() - 180.0)
+            .clamp(80.0, TASK_MENU_LIST_MAX_DIP);
         egui::ScrollArea::vertical()
             .id_salt("task-menu-body")
-            .max_height(TASK_MENU_LIST_MAX_DIP)
+            .max_height(list_cap)
             .auto_shrink([false, true])
             .show(ui, |ui| {
                 cmd = paint_task_menu_lists(ui, hwnd, path, windows, recent);
             });
     }
     ui.add_space(6.0);
+    ui.separator();
+    ui.add_space(4.0);
     if let Some(next) = paint_task_menu_actions(ui, hwnd, path, title, pinned, windows) {
         cmd = next;
     }
@@ -7486,61 +7722,48 @@ fn paint_task_menu_actions(
     windows: &[(isize, String)],
 ) -> Option<BarCmd> {
     let mut cmd = None;
-    ui.horizontal(|ui| {
-        let pin_label = if pinned {
-            loc::t("Відкріпити", "Unpin from taskbar")
-        } else {
-            loc::t("Закріпити", "Pin to taskbar")
-        };
-        if ui
-            .add(
-                Button::new(pin_label)
-                    .fill(chrome::elevated())
-                    .sense(Sense::click()),
-            )
-            .clicked()
-            && !path.is_empty()
-        {
-            cmd = Some(BarCmd::TogglePin {
-                path: path.to_string(),
-                title: title.to_string(),
-            });
-        }
-        if hwnd != 0
-            && ui
-                .add(
-                    Button::new(loc::t("Закрити", "Close"))
-                        .fill(chrome::elevated())
-                        .sense(Sense::click()),
-                )
-                .clicked()
-        {
-            cmd = Some(BarCmd::CloseWindow(hwnd));
-        }
-        if windows.len() > 1
-            && ui
-                .add(
-                    Button::new(loc::t("Закрити всі", "Close all"))
-                        .fill(chrome::elevated())
-                        .sense(Sense::click()),
-                )
-                .clicked()
-        {
-            cmd = Some(BarCmd::CloseWindows(
-                windows.iter().map(|(hwnd, _)| *hwnd).collect(),
-            ));
-        }
-        if ui
-            .add(
-                Button::new(loc::t("Скасувати", "Cancel"))
-                    .fill(chrome::elevated())
-                    .sense(Sense::click()),
-            )
-            .clicked()
-        {
-            cmd = Some(BarCmd::HideTaskMenu);
-        }
-    });
+    let row_w = ui.available_width();
+    let row_h = 32.0;
+    let action = |ui: &mut egui::Ui, label: &str| {
+        ui.add_sized(
+            Vec2::new(row_w, row_h),
+            Button::new(RichText::new(label).color(chrome::text()).size(13.0))
+                .fill(chrome::elevated())
+                .sense(Sense::click())
+                .corner_radius(chrome::row_rounding()),
+        )
+    };
+    let pin_label = if pinned {
+        loc::t("Відкріпити", "Unpin from taskbar")
+    } else {
+        loc::t("Закріпити", "Pin to taskbar")
+    };
+    if !path.is_empty() && action(ui, pin_label).clicked() {
+        cmd = Some(BarCmd::TogglePin {
+            path: path.to_string(),
+            title: title.to_string(),
+        });
+    }
+    if !path.is_empty()
+        && action(
+            ui,
+            loc::t("Відкрити розташування файлу", "Open file location"),
+        )
+        .clicked()
+    {
+        cmd = Some(BarCmd::OpenFileLocation(path.to_string()));
+    }
+    if hwnd != 0 && action(ui, loc::t("Закрити", "Close")).clicked() {
+        cmd = Some(BarCmd::CloseWindow(hwnd));
+    }
+    if windows.len() > 1 && action(ui, loc::t("Закрити всі", "Close all")).clicked() {
+        cmd = Some(BarCmd::CloseWindows(
+            windows.iter().map(|(hwnd, _)| *hwnd).collect(),
+        ));
+    }
+    if action(ui, loc::t("Скасувати", "Cancel")).clicked() {
+        cmd = Some(BarCmd::HideTaskMenu);
+    }
     cmd
 }
 

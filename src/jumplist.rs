@@ -17,8 +17,9 @@ use windows::Win32::System::Com::{
 use windows::Win32::UI::Shell::Common::IObjectArray;
 use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
 use windows::Win32::UI::Shell::{
-    IApplicationDocumentLists, IShellItem, IShellLinkW, ADLT_RECENT, ApplicationDocumentLists,
-    SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY, SIGDN_URL, ShellLink,
+    IApplicationDocumentLists, IShellItem, IShellLinkW, ADLT_FREQUENT, ADLT_RECENT,
+    ApplicationDocumentLists, FOLDERID_Recent, SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY, SIGDN_URL,
+    ShellLink,
 };
 
 pub const RECENT_LIMIT: u32 = 8;
@@ -37,22 +38,22 @@ pub struct RecentItem {
 pub fn recent_for_task(hwnd: isize, path: &str) -> Vec<RecentItem> {
     let explicit = app_id_from_window(hwnd).or_else(|| app_id_from_link(path));
     let exe = resolved_exe(path);
+    let candidates = app_id_candidates(explicit.as_deref(), &exe, path);
     let mut items = Vec::new();
-    for app_id in app_id_candidates(explicit.as_deref(), &exe, path) {
-        let Ok(found) = recent_for_app_id(&app_id) else {
-            continue;
-        };
-        if found.is_empty() {
-            continue;
+    for app_id in &candidates {
+        let found = recent_for_app_id(app_id).unwrap_or_default();
+        merge_recent(&mut items, found, &exe, path);
+        if items.len() >= RECENT_LIMIT as usize {
+            return items;
         }
-        items = found
-            .into_iter()
-            .filter(|item| !same_path(&item.target, &exe) && !same_path(&item.target, path))
-            .take(RECENT_LIMIT as usize)
-            .collect();
-        if !items.is_empty() {
-            break;
-        }
+    }
+    if items.is_empty() {
+        merge_recent(
+            &mut items,
+            recent_from_shell_folder(&candidates, &exe),
+            &exe,
+            path,
+        );
     }
     items
 }
@@ -62,7 +63,31 @@ pub fn app_id_candidates(explicit: Option<&str>, exe_path: &str, link_path: &str
     push_id(&mut ids, explicit.unwrap_or(""));
     push_id(&mut ids, exe_path);
     push_id(&mut ids, link_path);
+    if let Some(name) = Path::new(exe_path).file_name() {
+        push_id(&mut ids, &name.to_string_lossy());
+    }
+    if let Some(stem) = Path::new(exe_path).file_stem() {
+        push_id(&mut ids, &stem.to_string_lossy());
+    }
     ids
+}
+
+fn merge_recent(into: &mut Vec<RecentItem>, extra: Vec<RecentItem>, exe: &str, path: &str) {
+    for item in extra {
+        if same_path(&item.target, exe) || same_path(&item.target, path) {
+            continue;
+        }
+        if into
+            .iter()
+            .any(|existing| same_path(&existing.target, &item.target))
+        {
+            continue;
+        }
+        into.push(item);
+        if into.len() >= RECENT_LIMIT as usize {
+            break;
+        }
+    }
 }
 
 pub fn recent_label(target: &str, display: &str) -> String {
@@ -108,22 +133,102 @@ fn recent_for_app_id(app_id: &str) -> windows::core::Result<Vec<RecentItem>> {
             CoCreateInstance(&ApplicationDocumentLists, None, CLSCTX_INPROC_SERVER)?;
         let wide = wide_null(app_id);
         lists.SetAppID(PCWSTR(wide.as_ptr()))?;
-        let array: IObjectArray = lists.GetList(ADLT_RECENT, RECENT_LIMIT)?;
-        let count = array.GetCount()?.min(RECENT_LIMIT);
         let mut items = Vec::new();
-        for index in 0..count {
-            let Some(item) = item_at(&array, index) else {
+        for list_type in [ADLT_RECENT, ADLT_FREQUENT] {
+            let Ok(array) = lists.GetList::<IObjectArray>(list_type, RECENT_LIMIT) else {
                 continue;
             };
-            if items
-                .iter()
-                .any(|existing: &RecentItem| same_path(&existing.target, &item.target))
-            {
-                continue;
+            let count = array.GetCount().unwrap_or(0).min(RECENT_LIMIT);
+            for index in 0..count {
+                let Some(item) = item_at(&array, index) else {
+                    continue;
+                };
+                if items
+                    .iter()
+                    .any(|existing: &RecentItem| same_path(&existing.target, &item.target))
+                {
+                    continue;
+                }
+                items.push(item);
+                if items.len() >= RECENT_LIMIT as usize {
+                    break;
+                }
             }
-            items.push(item);
+            if items.len() >= RECENT_LIMIT as usize {
+                break;
+            }
         }
         Ok(items)
+    }
+}
+
+/// Fallback when AppID lists are empty: Recent folder .lnk whose AppUserModelID matches.
+fn recent_from_shell_folder(app_ids: &[String], exe: &str) -> Vec<RecentItem> {
+    let Some(folder) = crate::known_folders::known_folder(&FOLDERID_Recent) else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(&folder) else {
+        return Vec::new();
+    };
+    let exe_name = Path::new(exe)
+        .file_name()
+        .map(|name| name.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    let mut scored: Vec<(u64, RecentItem)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(ext) = path.extension() else {
+            continue;
+        };
+        if !ext.eq_ignore_ascii_case("lnk") {
+            continue;
+        }
+        let path_str = path.to_string_lossy();
+        let Some(item) = item_from_recent_link(path_str.as_ref(), app_ids, &exe_name) else {
+            continue;
+        };
+        let mtime = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|dur| dur.as_secs())
+            .unwrap_or(0);
+        scored.push((mtime, item));
+    }
+    scored.sort_by(|a, b| b.0.cmp(&a.0));
+    scored
+        .into_iter()
+        .map(|(_, item)| item)
+        .take(RECENT_LIMIT as usize)
+        .collect()
+}
+
+fn item_from_recent_link(path: &str, app_ids: &[String], exe_name: &str) -> Option<RecentItem> {
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+        let persist: IPersistFile = link.cast().ok()?;
+        let wide = wide_null(path);
+        persist.Load(PCWSTR(wide.as_ptr()), STGM_READ).ok()?;
+        if let Ok(store) = link.cast::<IPropertyStore>() {
+            if let Some(id) = prop_string(&store) {
+                let matched = app_ids.iter().any(|candidate| same_path(candidate, &id));
+                if !matched {
+                    return None;
+                }
+            } else if !exe_name.is_empty() {
+                // No AppID on the shortcut — keep only links that launch this exe.
+                let link_path = link_string(|buf| link.GetPath(buf, std::ptr::null_mut(), 0));
+                let link_exe = Path::new(&link_path)
+                    .file_name()
+                    .map(|name| name.to_string_lossy().to_ascii_lowercase())
+                    .unwrap_or_default();
+                if link_exe != *exe_name {
+                    return None;
+                }
+            }
+        }
+        item_from_link(&link)
     }
 }
 
@@ -337,6 +442,7 @@ mod tests {
             vec![
                 "MSEdge".to_string(),
                 r"C:\Program Files\Edge\msedge.exe".to_string(),
+                "msedge.exe".to_string(),
             ]
         );
     }

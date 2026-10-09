@@ -377,6 +377,16 @@ pub fn open_uri(uri: &str) {
     shell_execute("open", &expanded, None, "open uri");
 }
 
+/// Reveal `path` in Explorer (`/select`). For `.lnk`, selects the shortcut itself.
+pub fn open_file_location(path: &str) {
+    let reveal = expand_env(path);
+    if reveal.is_empty() {
+        return;
+    }
+    let params = format!("/select,\"{reveal}\"");
+    shell_execute("open", "explorer.exe", Some(&params), "open file location");
+}
+
 fn expand_env(raw: &str) -> String {
     if !raw.contains('%') {
         return raw.to_string();

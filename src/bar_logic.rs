@@ -1119,6 +1119,30 @@ pub fn tray_overflow_cols(count: usize, max_cols: usize) -> usize {
     max_cols.max(1).min(count.max(1))
 }
 
+/// Drag a NotifyIcon between the overflow flyout and the corner strip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayIconGesture {
+    None,
+    /// Short primary press — activate / open.
+    Click,
+    /// Drag past threshold then release — pin ↔ unpin (corner ↔ overflow).
+    TogglePin,
+}
+
+pub fn tray_icon_gesture(
+    drag_delta: f32,
+    primary_clicked: bool,
+    drag_stopped: bool,
+) -> TrayIconGesture {
+    if drag_stopped && drag_delta >= PIN_DRAG_THRESHOLD_DIP {
+        return TrayIconGesture::TogglePin;
+    }
+    if primary_clicked && drag_delta < PIN_DRAG_THRESHOLD_DIP {
+        return TrayIconGesture::Click;
+    }
+    TrayIconGesture::None
+}
+
 /// Wi-Fi flyout: grow with networks up to `max_visible` rows, then the list scrolls.
 pub fn wifi_flyout_size(
     count: usize,
@@ -1141,6 +1165,22 @@ mod tests {
         assert_eq!(pin_gesture(true, 2.0), PinGesture::Launch);
         assert_eq!(pin_gesture(true, PIN_DRAG_THRESHOLD_DIP), PinGesture::Reorder);
         assert_eq!(pin_gesture(false, 0.0), PinGesture::None);
+    }
+
+    #[test]
+    fn tray_icon_drag_pins_short_click_activates() {
+        assert_eq!(
+            tray_icon_gesture(2.0, true, false),
+            TrayIconGesture::Click
+        );
+        assert_eq!(
+            tray_icon_gesture(PIN_DRAG_THRESHOLD_DIP, false, true),
+            TrayIconGesture::TogglePin
+        );
+        assert_eq!(
+            tray_icon_gesture(2.0, false, true),
+            TrayIconGesture::None
+        );
     }
 
     #[test]
