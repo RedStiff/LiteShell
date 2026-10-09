@@ -21,29 +21,17 @@ src/
   tray.rs           # NotifyIcon list (registry + own host when possible); native ПКМ menus blocked while Explorer owns Shell_TrayWnd — see docs/native-taskbar-parity.md #34
   status.rs         # wlanapi SSID list, radio on/off, BT
   audio.rs          # IAudioEndpointVolume slider 0–100 + mute
-  chrome.rs         # Studio tokens, TILE_SIZE_DIP 36, MDL2 glyphs
+  chrome.rs         # Chrome OS Flex tokens, TILE_SIZE_DIP 36, MDL2 glyphs
 ```
 
 ```mermaid
-flowchart TB
-  subgraph shell [LiteShell]
-    Host[liteshell.exe]
-    Catalog[catalog.rs]
-    Ui[ui.rs]
-    Hotkey[hotkey.rs]
-    Dismiss[start_dismiss.rs]
-    Bar[taskbar.rs]
-    Host --> Catalog
-    Host --> Ui
-    Ui --> Hotkey
-    Ui --> Dismiss
-    Ui --> Bar
-  end
-  subgraph later [Ще не робити]
-    SPI[SPI_SETWORKAREA]
-    Winlogon[HKCU Shell]
-  end
-  shell --> later
+flowchart LR
+  A[A_control_surface] --> B0[B0_inventory_rollback]
+  B0 --> B1[B1_winlogon_shell]
+  B1 --> B2[B2_tray_NIM]
+  B2 --> B3[B3_desktop]
+  B3 --> B4[B4_files_min]
+  B4 --> B5[B5_slim_hosts]
 ```
 
 Запуск: `cargo run --release` з MSVC. Якщо mutex зайнятий — завершити старий `liteshell.exe`. Лог: `%LOCALAPPDATA%\LiteShell\liteshell.log`. Кеш іконок: `%LOCALAPPDATA%\LiteShell\icon_cache\`. Mutex: `Local\LiteShell.StartMenu.MVP`. `HANDLE` mutex тримається в `OnceLock<isize>` до кінця процесу.
@@ -91,6 +79,117 @@ flowchart TB
 
 ## Наступна черга
 
-1. Known Folders замість env; іконки поза UI-потоком; `ShellExecuteExW` для кодів помилок.
-2. Недавні файли в меню задачі: `ICustomDestinationList`.
-3. Fallback WinForms лише після зафіксованого блокера Rust.
+### A. Добити панель керування (поточний інкремент)
+
+1. Закрити решту control-surface / CPL hub (категорії → `control.exe /name`, власні сторінки Taskbar/мережа/звук).
+2. Дрібні polish таскбару (live DWM thumbs — later; #18 overlay blocked API; #34 NIM — unblocks at **B2** після B1).
+3. Недавні: read + RemoveDestination є; повний write `ICustomDestinationList` — out of scope.
+4. Fallback WinForms лише після зафіксованого блокера Rust.
+
+### B. Заміна Explorer — фази B0–B5
+
+Мета: LiteShell як єдиний shell-процес користувача; поступово зняти залежність від `explorer.exe` і важких shell-хостів Win11 (RSS). Реалізація **після** стабільного шару A (control surface + щоденні жести таскбару без Explorer panel).
+
+**Зафіксовані рішення**
+
+- Shell = `HKCU\Software\Microsoft\Windows NT\CurrentVersion\Winlogon\Shell` → повний шлях до `liteshell.exe` (не Shell Launcher, не HKLM).
+- `explorer.exe` лишається **on-demand** для Common Dialogs / `explorer /select` (не як Winlogon shell).
+- Важкі хости **не видаляємо** з `SystemApps` (оновлення відновлюють) — блокуємо запуск / політиками / не-залежністю після swap.
+- Кожна фаза: замір RSS + перевірений rollback на `Shell=explorer.exe`.
+
+#### Інвентар хостів
+
+| Процес / поверхня | Роль | Дія LiteShell |
+|---|---|---|
+| `explorer.exe` (shell) | desktop, `Shell_TrayWnd`, work area | **Замінити** LiteShell (B1+) |
+| `explorer.exe` (файл/діалоги) | `/select`, CID, namespace | **On-demand** thin launch (не shell) |
+| `StartMenuExperienceHost` | Пуск Win11 | **Замінено** нашим Start; після B1 — не запускати / dismiss зайвий |
+| `SearchHost` / SearchUI | Win+S UI | **Не клонувати**; LiteShell → `ms-search:` або пошук ярликів; UI-хост гасити після B1 |
+| `ShellHost` | XAML islands (tray v2) | **Не потрібен** після власного tray (B2) |
+| `ShellExperienceHost` | системні flyouts | **Менше залежності**; не гасити сліпо |
+| Widgets / WebView2 shell | Widgets, Copilot pin | **Skip** (вже); вимкнути taskbar widgets після B1 |
+| `dwm.exe` | композиція | **Keep forever** |
+| `sihost`, `taskhostw`, `RuntimeBroker`, `ApplicationFrameHost` | toast / UWP / Settings glue | **Keep**; RAM — через не-запуск зайвих UWP-поверхонь |
+| `ctfmon` / `TextInputHost` | IME / ввід | **Keep** |
+| `SystemSettings` | Параметри | **Keep** (`ms-settings:` / CPL) |
+| Служба Windows Search (індексатор) | індекс файлів | **Окреме рішення пізніше**; не плутати з SearchHost UI |
+
+Блокери до swap: [#34 NIM](./native-taskbar-parity.md) і власний desktop **потребують** LiteShell як Winlogon shell.
+
+#### B0 — Інвентар, baseline RAM, panic rollback
+
+Мета: безпечна рампа перед будь-яким Winlogon.
+
+- Baseline RSS на тестовому профілі: `explorer` + `StartMenuExperienceHost` + `SearchHost` + `ShellExperienceHost` + Widgets/WebView2 (якщо є) + `liteshell`.
+- Panic path: з Task Manager / Settings відновлює `Shell=explorer.exe` і стартує Explorer; без цього **не** вмикати B1.
+- Чеклист gaps Explorer у сесії (desktop icons, Autoplay, shell restart) → покриття в B3–B4.
+
+**Exit:** rollback перевірено; таблиця baseline у docs.
+
+#### B1 — LiteShell = Winlogon Shell (без столу ще)
+
+Мета: сесія без shell-`explorer.exe`; бар + popouts покривають щодень.
+
+- Запис `HKCU\...\Winlogon\Shell` = шлях до release `liteshell.exe`.
+- Bootstrap: Run/RunOnce або tiny launcher, якщо Winlogon їх не тягне.
+- Shell exit: crash → relaunch LiteShell або logoff (не чорний екран); кнопка «Повернути Explorer».
+- Work area: єдиний власник `SPI_SETWORKAREA` / AppBar (`src/work_area.rs`) без другого taskbar.
+- Припинити overlay-боротьбу з Explorer taskbar; спростити `start_dismiss`, коли StartHost більше не піднімається.
+
+**Ще не в B1:** власний `Shell_TrayWnd`, desktop icons, file manager.
+
+**Exit:** логін → лише LiteShell як shell; Task Manager + panic працюють; RSS без shell-explorer зафіксовано.
+
+#### B2 — Власний tray host (#34)
+
+Мета: після того як Explorer не тримає захищений `Shell_TrayWnd`.
+
+- Власний tray HWND + `NIM_ADD` / callback (`src/tray.rs`; зараз blocked).
+- Нативні ПКМ/ЛКМ NotifyIcon через `uCallbackMessage` (без GetRect/SendInput на системний tray).
+- Overflow LiteShell лишається UI; джерело іконок — живий host, не лише реєстр.
+
+**Exit:** типова tray-апка (Discord/Steam/etc.) показує меню ПКМ; corner pin працює.
+
+#### B3 — Власний desktop
+
+Мета: стіл без `Progman` / `WorkerW` Explorer.
+
+- Повноекранний desktop HWND під баром: шпалери (`SystemParametersInfo` / IDesktopWallpaper).
+- Іконки стільниці: Desktop Known Folder + `.lnk`/файли; ПКМ мінімум: New / Refresh / Display / Paste.
+- Win+D / show-desktop → minimize-all **і** фокус desktop.
+
+**Exit:** логін дає шпалери + іконки; без Explorer desktop window.
+
+#### B4 — Мінімальний файловий шар
+
+Мета: відкривати папки без shell-Explorer UI; діалоги ОС — делегація.
+
+1. Спочатку: Win+E / «Відкрити розташування» → thin `explorer.exe` window (не shell).
+2. Потім у тій же фазі: власне LiteShell folder window (list/grid Known Folders).
+
+Не реалізовувати повний namespace/CID; Common Item Dialog лишається системним.
+
+**Exit:** щоденне відкриття папок без shell-explorer; `/select` не ламає сесію.
+
+#### B5 — Slim: гасіння важких хостів (з замірами)
+
+Мета: RAM-виграш після того, як LiteShell покриває їхні ролі. Кожен крок — окремий інкремент + RSS до/після.
+
+1. Widgets / taskbar feeds / Copilot pin — політики/реєстр «не показувати».
+2. `StartMenuExperienceHost` — підтвердити, що Win його не піднімає; прибрати retry-dismiss з hot path.
+3. `SearchHost` UI — не видаляти бінарник; блокувати автозапуск shell search UI.
+4. `ShellHost` XAML tray — після B2 непотрібний.
+5. Опційно звузити індексатор Search — **окреме** рішення (не обов’язково для shell).
+
+**Ніколи в B5:** `dwm`, `sihost` (без тестів), `ctfmon` / `TextInputHost`, масове вбивство `RuntimeBroker`.
+
+**Exit:** стабільна сесія; RSS shell-стеку нижчий за baseline B0; panic rollback досі працює.
+
+#### Зв’язок A → B
+
+| A (зараз) | Відкриває |
+|---|---|
+| Control surface / CPL hub стабільні | B1 |
+| Таскбар жести без Explorer panel | B1 |
+| Tray UI overflow | B2 (після B1 swap) |
+| Desktop / file UI | B3–B4 |

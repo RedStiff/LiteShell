@@ -17,9 +17,9 @@ use windows::Win32::System::Com::{
 use windows::Win32::UI::Shell::Common::IObjectArray;
 use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
 use windows::Win32::UI::Shell::{
-    IApplicationDocumentLists, IShellItem, IShellLinkW, ADLT_FREQUENT, ADLT_RECENT,
-    ApplicationDocumentLists, FOLDERID_Recent, SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY, SIGDN_URL,
-    ShellLink,
+    IApplicationDestinations, IApplicationDocumentLists, IShellItem, IShellLinkW, ADLT_FREQUENT,
+    ADLT_RECENT, ApplicationDestinations, ApplicationDocumentLists, FOLDERID_Recent,
+    SHCreateItemFromParsingName, SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY, SIGDN_URL, ShellLink,
 };
 
 pub const RECENT_LIMIT: u32 = 8;
@@ -56,6 +56,43 @@ pub fn recent_for_task(hwnd: isize, path: &str) -> Vec<RecentItem> {
         );
     }
     items
+}
+
+/// Remove a recent destination for the app (partial jump-list write via
+/// `IApplicationDestinations`, not a full `ICustomDestinationList` commit).
+pub fn remove_recent(app_path: &str, target: &str) -> bool {
+    let exe = resolved_exe(app_path);
+    let candidates = app_id_candidates(None, &exe, app_path);
+    let Ok(item) = (unsafe {
+        let wide = wide_null(target);
+        SHCreateItemFromParsingName::<_, _, IShellItem>(
+            PCWSTR(wide.as_ptr()),
+            None::<&windows::Win32::System::Com::IBindCtx>,
+        )
+    }) else {
+        return false;
+    };
+    let Ok(destinations) = (unsafe {
+        CoCreateInstance::<_, IApplicationDestinations>(
+            &ApplicationDestinations,
+            None,
+            CLSCTX_INPROC_SERVER,
+        )
+    }) else {
+        return false;
+    };
+    let Ok(unknown) = item.cast::<windows::core::IUnknown>() else {
+        return false;
+    };
+    for app_id in &candidates {
+        let wide = wide_null(app_id);
+        let _ = unsafe { destinations.SetAppID(PCWSTR(wide.as_ptr())) };
+        if unsafe { destinations.RemoveDestination(&unknown) }.is_ok() {
+            return true;
+        }
+    }
+    // Last resort: remove without a specific AppID.
+    unsafe { destinations.RemoveDestination(&unknown) }.is_ok()
 }
 
 pub fn app_id_candidates(explicit: Option<&str>, exe_path: &str, link_path: &str) -> Vec<String> {

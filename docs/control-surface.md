@@ -9,22 +9,21 @@
 | Зона (Win11) | LiteShell | Статус |
 |---|---|---|
 | Start | Flyout Win, окремий HWND | native |
-| Search / Task View | кнопки або `Win+S` / `Win+Tab` | later |
+| Search / Task View | кнопки + `Win+S` / `Win+Tab` | native |
 | Pinned + running | іконки, sticky HWND, toggle minimize, drop з desktop, combine by exe | native |
-| Jump lists | ПКМ: вікна програми, Pin/Unpin, Close, Close all | recent: `ICustomDestinationList` (todo) |
+| Jump lists | ПКМ: дії + вікна + недавні (read); write ICDL out of scope | partial |
 | Tray overflow | LiteShell сітка NotifyIcon (+ fallback); без native XAML island | native-ish |
 | Quick Settings | окремі HWND Wi-Fi / Vol / BT | native |
-| Calendar / notifications | годинник + дата `dd.MM.yyyy` | дата native; календар later |
+| Calendar / notifications | годинник/календар + Win+N / Focus assist | native-ish |
 | Widgets / Copilot | не робимо | — |
 
 Детальна матриця: [native-taskbar-parity.md](./native-taskbar-parity.md).
 
 Контекст **порожнього бару** (ПКМ): положення, тема, Налаштування оболонки, Control Panel hub.
 
-### Теми (`settings.json` → `theme`)
+### Вигляд
 
-- `studio` — graphite Mac Studio, капсула Dock, launcher-квадрат ([shell-chrome.md](./shell-chrome.md), [ui-appearance.md](./ui-appearance.md)).
-- `chromeos` — темна полиця Chrome OS Flex, Launcher зліва, hotseat по центру **екрана**, status справа ([ui-appearance.md](./ui-appearance.md)).
+Єдиний канон — **Chrome OS Flex** shelf ([shell-chrome.md](./shell-chrome.md), [ui-appearance.md](./ui-appearance.md)). Поле `theme` у `settings.json` ігнорується (legacy).
 
 ### Положення (`edge`) + якір popout
 

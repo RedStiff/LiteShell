@@ -11,10 +11,11 @@
 | Edition 2024, crate `windows` 0.61, `unsafe` межі, `HWND` як pointer | [rust-windows-rs.md](./rust-windows-rs.md) |
 | Канонічний UI: бар + окремі popout HWND (Start / Wi-Fi / Vol / BT / overflow), UserEvent, hide без #5229 | [egui-winit-menu.md](./egui-winit-menu.md) |
 | Win32 non-client paint, white caption/frame flash, `WM_NCACTIVATE`, `WM_NCPAINT`, frameless WndProc subclass | [egui-winit-menu.md](./egui-winit-menu.md) |
-| Mac Studio / Chrome OS chrome tokens | [shell-chrome.md](./shell-chrome.md) |
+| Chrome OS Flex chrome tokens | [shell-chrome.md](./shell-chrome.md) |
 | Макет тем, launcher, overflow-сітка, годинник+дата | [ui-appearance.md](./ui-appearance.md) |
 | Паритет нативного таскбару Win11 (матриця gap) | [native-taskbar-parity.md](./native-taskbar-parity.md) |
-| Бар, теми, положення, Wi-Fi/BT, хаб Control Panel | [control-surface.md](./control-surface.md) |
+| Заміна Explorer: фази B0–B5, інвентар хостів, #34 → B2 | [liteshell-plan.md](./liteshell-plan.md) (секція B) |
+| Бар, положення, Wi-Fi/BT, хаб Control Panel | [control-surface.md](./control-surface.md) |
 | Відкат на `net10.0-windows` + WinForms (Acer Predator Tool) | [fallback-net10-winforms.md](./fallback-net10-winforms.md) |
 
 ## Коли читати який файл
@@ -23,10 +24,11 @@
 2. Хук, `SendInput`, Пуск Explorer, deadlock — `win32-start-menu` (розділ Win-key) + план (сага).
 3. COM `.lnk`, іконки, `ShellExecuteW`, mutex, DPI — `win32-start-menu` + `rust-windows-rs`.
 4. Flyout, TOPMOST, hide/show, focus, EventLoopProxy — `egui-winit-menu`.
-5. Кольори/радіуси/шрифт панелі — `shell-chrome` + `src/chrome.rs`. Макет Studio vs Chrome OS Flex, позначка Пуск, дата — [ui-appearance.md](./ui-appearance.md).
+5. Кольори/радіуси/шрифт панелі — `shell-chrome` + `src/chrome.rs`. Макет Chrome OS Flex, позначка Пуск, дата — [ui-appearance.md](./ui-appearance.md).
 6. Піни / tray / Wi-Fi / BT / volume — `shell-chrome` + `src/pins.rs`, `src/tray.rs`, `src/status.rs`, `src/audio.rs`.
-7. Тема, edge бару, SPI_SETWORKAREA, хаб CPL — [control-surface.md](./control-surface.md) + `src/settings.rs`, `src/work_area.rs`, `src/cpl.rs`.
-8. `fallback-net10-winforms` — лише якщо Rust об’єктивно блокує COM/hook/DPI; не як паралельний стек.
+7. Edge бару, SPI_SETWORKAREA, хаб CPL — [control-surface.md](./control-surface.md) + `src/settings.rs`, `src/work_area.rs`, `src/cpl.rs`.
+8. Заміна `explorer.exe` / Winlogon Shell / slim-хости — [liteshell-plan.md](./liteshell-plan.md) фази B0–B5; #34 NIM — B2 після B1.
+9. `fallback-net10-winforms` — лише якщо Rust об’єктивно блокує COM/hook/DPI; не як паралельний стек.
 
 Win32 `LISTBOX`/`EDIT` попап — **невдалий обхід**, не канон. Не повертати його як product UI.
 
@@ -44,7 +46,7 @@ Win32 `LISTBOX`/`EDIT` попап — **невдалий обхід**, не ка
 | `IAppVisibility`, `StartMenuExperienceHost`, `Windows.UI.Core.CoreWindow` (лише start hosts), `SC_CLOSE` (не `SC_TASKLIST`, не Esc, skip LiteShell HWND) | liteshell-plan, win32-start-menu |
 | `StartGroup`, first-level Start Menu folders, A–Z jump | liteshell-plan |
 | WOW64, `HWND` isize, `raw-window-handle`, `x86_64-pc-windows-msvc` | rust-windows-rs |
-| `SPI_SETWORKAREA`, `BarEdge`, `ThemeId`, `settings.json`, Control Panel canonical | control-surface, liteshell-plan |
+| `SPI_SETWORKAREA`, `BarEdge`, `settings.json`, Control Panel canonical | control-surface, liteshell-plan |
 
 ## Незмінні обмеження
 
@@ -52,7 +54,7 @@ Win32 `LISTBOX`/`EDIT` попап — **невдалий обхід**, не ка
 - Callback `LowLevelKeyboardProc`: без `SendInput`, без `SetForegroundWindow`, без файлового I/O, без mutex.
 - Одиночна ліва Win ніколи не інжектить `VK_LWIN` (це відкриває рідний Пуск на наступних натисканнях).
 - UI stack на весь DE: winit + egui (не eframe hide, не LISTBOX). Бар завжди видимий; Start / Wi-Fi / Volume / BT / overflow — **окремі** HWND, не підміняють одне одного.
-- Не ставити `HKCU\...\Winlogon\Shell`. Таскбар — overlay `HWND_TOPMOST`; `SPI_SETWORKAREA` застосовується під бар і відновлюється на виході.
+- Зараз (шар A): таскбар — overlay `HWND_TOPMOST`; `SPI_SETWORKAREA` під бар з restore. `HKCU\...\Winlogon\Shell` = LiteShell — лише з фази **B1** (після B0 panic rollback); див. план B0–B5.
 - Overflow біля годинника читає Explorer `ToolbarWindow32` (`NotifyIconOverflowWindow` / `TrayNotifyWnd`, 64-bit `TBBUTTON` + `ReadProcessMemory`). Win11 XAML tray часто дає **0 кнопок** — тоді список = titled background windows. Немає публічного API чужих `NOTIFYICONDATA`; `Shell_NotifyIcon` лише для **своїх** майбутніх іконок. Клік чужої іконки = `WM_LBUTTONUP` по rect кнопки, якщо `OpenProcess(Explorer)` вдався; інакше лише список без кліку.
 - Target: `x86_64-pc-windows-msvc`. Не збирати як 32-bit WOW64 без окремого рішення про `HWND`.
 - Fallback — окремий `net10.0-windows` WinForms, не CLR усередині Rust.

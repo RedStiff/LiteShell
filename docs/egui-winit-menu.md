@@ -35,7 +35,7 @@
 
 Темний flyout ~480×640 DIP, низ-ліво **над баром** (не поверх нього). DPI `GetDpiForMonitor` / 96. Без OS chrome (`decorations(false)`, `skip_taskbar`, rounded corners). Пошук, A–Z jump, групи `CollapsingHeader`. Escape / втрата фокусу flyout після `saw_focus` / повторна Win — hide flyout.
 
-Стиль: Mac Studio graphite — токени в [shell-chrome.md](./shell-chrome.md) / `src/chrome.rs` (`#1d1d1f`, pill search, Inter/Segoe, `BAR_HEIGHT_DIP = 48`).
+Стиль: Chrome OS Flex shelf — токени в [shell-chrome.md](./shell-chrome.md) / `src/chrome.rs` (`#202124`, pill search, Inter/Segoe, `BAR_HEIGHT_DIP = 48`).
 
 Таскбар: повна ширина монітора, overlay `rcMonitor.bottom`, TOPMOST, **висота завжди `BAR_HEIGHT_DIP` (48)**. Чіпи відкривають **окремі** popout-вікна. Кнопки pinned+running — іконки-only 36 DIP, sticky HWND order. Quick Launch + `User Pinned\TaskBar` навіть якщо `pinned.json` порожній. `SPI_SETWORKAREA` — наступний інкремент.
 

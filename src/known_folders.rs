@@ -5,8 +5,8 @@ use std::path::PathBuf;
 use windows::core::GUID;
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::UI::Shell::{
-    SHGetKnownFolderPath, FOLDERID_CommonPrograms, FOLDERID_Programs, FOLDERID_QuickLaunch,
-    FOLDERID_UserPinned, KF_FLAG_DEFAULT,
+    SHGetKnownFolderPath, FOLDERID_CommonPrograms, FOLDERID_LocalAppData, FOLDERID_Programs,
+    FOLDERID_QuickLaunch, FOLDERID_UserPinned, KF_FLAG_DEFAULT,
 };
 
 pub fn programs() -> Option<PathBuf> {
@@ -23,6 +23,10 @@ pub fn quick_launch() -> Option<PathBuf> {
 
 pub fn user_pinned() -> Option<PathBuf> {
     known_folder(&FOLDERID_UserPinned)
+}
+
+pub fn local_app_data() -> Option<PathBuf> {
+    known_folder(&FOLDERID_LocalAppData)
 }
 
 pub fn known_folder(id: &GUID) -> Option<PathBuf> {
@@ -64,5 +68,12 @@ mod tests {
             .to_string_lossy()
             .to_ascii_lowercase()
             .contains("programs"));
+    }
+
+    #[test]
+    fn local_app_data_resolves() {
+        let path = local_app_data().expect("FOLDERID_LocalAppData");
+        let lower = path.to_string_lossy().to_ascii_lowercase();
+        assert!(lower.contains("appdata") || lower.contains("local"));
     }
 }

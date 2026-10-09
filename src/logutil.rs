@@ -7,10 +7,8 @@ const APP_DIR_NAME: &str = "LiteShell";
 const LOG_FILE_NAME: &str = "liteshell.log";
 
 pub fn app_dir() -> PathBuf {
-    let local = std::env::var_os("LOCALAPPDATA").unwrap_or_else(|| {
-        std::env::temp_dir().into_os_string()
-    });
-    PathBuf::from(local).join(APP_DIR_NAME)
+    let local = crate::known_folders::local_app_data().unwrap_or_else(std::env::temp_dir);
+    local.join(APP_DIR_NAME)
 }
 
 pub fn icon_cache_dir() -> PathBuf {

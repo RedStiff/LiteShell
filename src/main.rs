@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 
+mod attention;
 mod audio;
 mod bar_logic;
 mod catalog;
@@ -19,6 +20,7 @@ mod settings;
 mod start_dismiss;
 mod status;
 mod taskbar;
+mod thumb_preview;
 mod tray;
 mod ui;
 mod win_key_state;

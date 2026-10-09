@@ -451,13 +451,35 @@ fn shell_execute(verb: &str, file: &str, params: Option<&str>, label: &str) {
             }
             Err(err) => {
                 let code = GetLastError();
-                let hinst = info.hInstApp.0 as usize;
+                let hinst = info.hInstApp.0 as isize;
                 logutil::error(&format!(
-                    "{label} failed file={file} params={} err={err} last={code:?} hinst={hinst}",
-                    params.unwrap_or("")
+                    "{label} failed file={file} params={} err={err} last={code:?} hinst={} ({})",
+                    params.unwrap_or(""),
+                    hinst,
+                    shell_execute_hinst_reason(hinst)
                 ));
             }
         }
+    }
+}
+
+/// `ShellExecuteExW` encodes failure reasons in `hInstApp` when the value is ≤ 32.
+fn shell_execute_hinst_reason(hinst: isize) -> &'static str {
+    match hinst {
+        0 => "out of memory / resources",
+        2 => "file not found",
+        3 => "path not found",
+        5 => "access denied",
+        8 => "out of memory",
+        26 => "sharing violation",
+        27 => "incomplete association",
+        28 => "DDE timeout",
+        29 => "DDE failed",
+        30 => "DDE busy",
+        31 => "no association",
+        32 => "DLL not found",
+        _ if (0..=32).contains(&hinst) => "shell execute error",
+        _ => "unknown",
     }
 }
 

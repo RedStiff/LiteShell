@@ -19,6 +19,6 @@ The binary is a Windows GUI app (`windows_subsystem = "windows"`), so it does no
 
 Left **Win** toggles the menu. Explorer’s Start may still open; that is expected for this MVP.
 
-Only one instance runs (named mutex). Next phase (not in this crate’s UI): taskbar, then `HKCU\Software\Microsoft\Windows NT\CurrentVersion\Winlogon` `Shell`.
+Only one instance runs (named mutex). UI look: Chrome OS Flex shelf (Mac Studio theme removed). After the control-panel layer: replace Explorer as the user shell (`HKCU\...\Winlogon` `Shell`) and drop heavy Win11 shell hosts — see [docs/liteshell-plan.md](docs/liteshell-plan.md).
 
 Agent notes (Ukrainian RAG): start at [docs/rag-index.md](docs/rag-index.md).

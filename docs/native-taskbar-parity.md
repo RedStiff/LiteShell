@@ -28,30 +28,31 @@
 | 8 | Unpin | те саме | done |
 | 9 | Drag reorder pinned | `pin_tile_action` + persist drag | done |
 | 10 | Drop `.lnk`/`.exe` з desktop | `DroppedFile` + `pin_candidate_from_path` | done |
-| 11 | Running: риска під іконкою | Chrome OS: accent dash; Studio: точка | done |
-| 12 | Активне вікно підсвічене акцентом | Chrome OS dash = `accent`; Studio selected fill | done |
+| 11 | Running: риска під іконкою | Chrome OS accent dash | done |
+| 12 | Активне вікно підсвічене акцентом | Chrome OS dash = `accent` | done |
 | 13 | Клік по FG вікну → minimize | `last_app_hwnd` до кліку по бару | done |
 | 14 | Клік по iconic → restore | `IsIconic` → `SW_RESTORE` | done |
 | 15 | Combine always (одна плитка на exe) | `merge_bar_slots` dedupe exe | done |
 | 16 | Combine never / when full | `CombineButtons` Always/WhenFull/Never | done |
-| 17 | Jump lists (recent) | Вікна + Pin/Unpin/Close + Open location. Недавні: AppID lists + Frequent + Recent-folder fallback | partial |
-| 18 | Badge notifications | Немає | later |
+| 17 | Jump lists (recent) | Дії зверху (Pin/Unpin/Open new/Location/Run as admin/Close); вікна+недавні знизу. Write ICDL — out of scope | partial |
+| 18 | Badge notifications | Attention flash + window-count; overlay icons **blocked** (немає read API чужих SetOverlayIcon) | partial |
 | 19 | Hidden icon overflow | LiteShell popout (реєстр + host, коли є) | done |
 | 20 | Drag tray ↔ overflow | СКМ або drag (≥10 DIP) pin/unpin corner ↔ overflow | done |
-| 21 | Quick Settings Win+A | Окремі Wi-Fi / Volume / BT HWND | native-ish |
+| 21 | Quick Settings Win+A | Win+A → volume/radios/brightness flyout; окремі Wi-Fi / Vol / BT HWND | done |
 | 22 | Volume: mute + slider | mute + slider + gear | done |
 | 23 | Network list | WLAN scan + saved profiles | done |
 | 24 | Calendar / Notification Center | Календар (день→ms-calendar), ПКМ годинника / кнопка → Win+N, Focus assist | done |
 | 25 | Language cycle + мітка | HKL(0) + `WM_INPUTLANGCHANGEREQUEST` | done |
 | 26 | Show seconds / 24h / date | settings checkboxes | done |
-| 27 | Alignment left/center | Chrome OS hotseat центр; Studio капсула | theme |
+| 27 | Alignment left/center | Chrome OS hotseat центр | done |
 | 28 | Taskbar location top/bottom/left/right | `edge` + work area | done |
 | 29 | Auto-hide | settings + hover | done |
 | 30 | Show on all displays | multi-monitor + TaskbarAppsOn | done |
 | 31 | Chrome OS: drag icon on icon → folder | `launcher_icon_action` MergeInto | done |
 | 32 | Folder tile 2×2 preview | `folder_preview_cell` | done |
 | 33 | Hover scale на іконках | `hover_scale` з попереднього кадру | done |
-| 34 | **Власний NotifyIcon host + нативні меню ПКМ** | Поки `explorer.exe` тримає захищений `Shell_TrayWnd`, subclass/DestroyWindow/FindWindow-takeover **неможливі** — немає `uCallbackMessage`. Redirect на системний трей (GetRect/SendInput) **не робимо**. | **blocked → future** (після зняття Explorer як shell / власний Winlogon Shell) |
+| 33b | Hover thumbnail | Host+hide OK; live content later (зараз часто лише іконка / Explorer DWM) | partial |
+| 34 | **Власний NotifyIcon host + нативні меню ПКМ** | Поки `explorer.exe` тримає захищений `Shell_TrayWnd`, subclass/DestroyWindow/FindWindow-takeover **неможливі** — немає `uCallbackMessage`. Redirect на системний трей (GetRect/SendInput) **не робимо**. | **blocked → B2** (після B1 Winlogon Shell; див. [liteshell-plan.md](./liteshell-plan.md) B0–B5) |
 
 Не в scope зараз: Widgets, per-app volume, WPA UI, повний write `ICustomDestinationList`, Winlogon Shell.
 
@@ -63,7 +64,23 @@
 - [x] ПКМ меню панелі (Settings): повторний ПКМ **перевідкриває** на новому місці (не toggle-close)
 - [x] Drag tray ↔ overflow (#20): drag або СКМ pin/unpin
 - [x] #24 Calendar / Notification Center: заголовок дати, клік по дню, Focus assist, ПКМ годинника → Win+N
-- [ ] **Future:** власний `Shell_TrayWnd` + `NIM_ADD` → PostMessage меню програм (див. #34; лише коли Explorer більше не власник tray)
+- [x] Known Folders (`FOLDERID_LocalAppData` для app dir) + `ShellExecuteEx` hInst reasons
+- [x] ПКМ меню задачі: «Запуск від імені адміністратора»
+- [x] #21 Win+A Quick Settings (уже в хуку; статус у матриці → done)
+- [x] Меню задачі: дії зверху, вікна/недавні знизу
+- [x] #18 partial: attention flash badge via `RegisterShellHookWindow` (overlay icons later)
+- [x] ПКМ меню задачі: «Відкрити нове вікно»
+- [x] Hover thumbnail: hide на leave/click/popout (temp take); live content — later
+- [x] Esc на барі закриває dismissible popouts + прев’ю
+- [x] Недавні: СКМ прибрати (`IApplicationDestinations::RemoveDestination`); ПКМ → розташування
+- [x] Меню задачі: прибрано зайвий «Скасувати» (закриття ЛКМ зовні)
+- [x] Alt+ЛКМ на плитці → меню задачі; Shift/Ctrl+Shift на «Недавніх»
+- [x] Tooltips з шорткатами (Start/Search/Task View/Desktop) + жести на плитках
+- [x] `show_search=false` → Win+S відкриває `ms-search:` (не LiteShell Start)
+- [ ] Hover thumbnail: справжній live content (не збільшена іконка)
+- [ ] **B2:** власний `Shell_TrayWnd` + `NIM_ADD` → PostMessage меню програм (див. #34; unblocks після B1, коли Explorer більше не власник tray)
+- [ ] #18 overlay icons — blocked (немає публічного read чужих overlays)
+- [ ] Jump list write `ICustomDestinationList` (full BeginList/Commit — out of scope; RemoveDestination уже є)
 
 ## Жести (контракт, покритий unit-тестами)
 
@@ -85,4 +102,4 @@ Drop на **іншу** іконку завжди **merge**, навіть якщ�
 - [ ] Chrome OS: клік запускає; drag на іконку створює папку з 2×2; відкрита папка показує іконки
 - [ ] Running: FG → клік → minimize → restore
 - [ ] Overflow лише LiteShell
-- [ ] Hover scale; Chrome OS dash; Studio dot
+- [ ] Hover scale; Chrome OS dash

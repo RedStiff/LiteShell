@@ -8,14 +8,6 @@ const FILE_NAME: &str = "settings.json";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub enum ThemeId {
-    #[default]
-    Studio,
-    Chromeos,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
 pub enum BarEdge {
     #[default]
     Bottom,
@@ -56,7 +48,6 @@ pub enum TaskbarAppsOn {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Settings {
-    pub theme: ThemeId,
     pub edge: BarEdge,
     #[serde(default = "default_true")]
     pub bar_on_cursor_monitor: bool,
@@ -106,7 +97,6 @@ fn default_true() -> bool {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            theme: ThemeId::Studio,
             edge: BarEdge::Bottom,
             bar_on_cursor_monitor: true,
             show_wifi: true,
@@ -170,16 +160,21 @@ mod tests {
     }
 
     #[test]
-    fn roundtrip_theme_edge() {
+    fn roundtrip_edge() {
         let json = serde_json::to_string(&Settings {
-            theme: ThemeId::Chromeos,
             edge: BarEdge::Top,
             ..Settings::default()
         })
         .unwrap();
         let parsed: Settings = serde_json::from_str(&json).unwrap();
-        assert_eq!(parsed.theme, ThemeId::Chromeos);
         assert_eq!(parsed.edge, BarEdge::Top);
         assert!(parsed.show_date);
+    }
+
+    #[test]
+    fn ignores_legacy_studio_theme_field() {
+        let json = r#"{"theme":"studio","edge":"bottom"}"#;
+        let parsed: Settings = serde_json::from_str(json).unwrap();
+        assert_eq!(parsed.edge, BarEdge::Bottom);
     }
 }
