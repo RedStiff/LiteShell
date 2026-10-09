@@ -276,6 +276,8 @@ enum BarCmd {
     OpenSearch,
     OpenWinX,
     OpenControlPanel,
+    SetLiteShellShell,
+    RestoreExplorerShell,
     SetEdge(BarEdge),
     LaunchCpl(&'static str),
     WinXLaunch(&'static str),
@@ -312,9 +314,16 @@ pub fn run(groups: Vec<StartGroup>) {
     }));
     tray::start();
     logutil::info("entering winit+egui event loop (bar always visible, flyout toggled)");
+    if crate::shell_swap::is_liteshell_shell_registered() {
+        logutil::info("shell_swap: HKCU Shell points at LiteShell (B1 registered; active after logon)");
+    }
     let mut app = ShellApp::new(groups, proxy);
     if let Err(err) = event_loop.run_app(&mut app) {
         logutil::error(&format!("winit event loop exited: {err}"));
+    }
+    if let Some(code) = crate::shell_swap::take_pending_exit_code() {
+        logutil::info(&format!("ui process exit {code} (shell host handoff)"));
+        std::process::exit(code);
     }
 }
 
@@ -503,6 +512,8 @@ struct ShellApp {
     volume_state: VolumeState,
     status_ticks: u8,
     last_bar_geom: Option<(i32, i32, i32, i32)>,
+    /// Slow reconcile of work area while geom is stable (avoid SPI every redraw).
+    last_work_area_reconcile: Instant,
     wifi_networks: Vec<WifiNetwork>,
     wifi_error: Option<String>,
     wifi_radio_on: bool,
@@ -604,6 +615,9 @@ impl ShellApp {
             volume_state: audio::probe(),
             status_ticks: 0,
             last_bar_geom: None,
+            last_work_area_reconcile: Instant::now()
+                .checked_sub(Duration::from_secs(10))
+                .unwrap_or_else(Instant::now),
             wifi_networks: Vec::new(),
             wifi_error: None,
             wifi_radio_on: false,
@@ -774,6 +788,7 @@ impl ShellApp {
 
         self.apply_chrome_all();
         self.preload_icons();
+        crate::explorer_bar::sync_with_setting(self.settings.hide_native_taskbar);
         self.place_bar();
         self.need_sync_extra_bars = true;
         self.lock_popout_geom(PopoutId::Start);
@@ -1829,13 +1844,20 @@ impl ShellApp {
         window.set_min_inner_size(Some(size));
         window.set_max_inner_size(Some(size));
         if self.last_bar_geom == Some(geom) && window.inner_size() == size {
-            work_area::apply_for_bar_mode(
-                bar.hwnd(),
-                monitor,
-                bar_rect,
-                self.settings.edge,
-                self.settings.auto_hide,
-            );
+            // Geom stable: do not SPI/AppBar every place_bar (was thrashing with Explorer).
+            const RECONCILE: Duration = Duration::from_secs(2);
+            if self.last_work_area_reconcile.elapsed() >= RECONCILE {
+                self.last_work_area_reconcile = Instant::now();
+                // Explorer may re-show its bar after explorer.exe restart / Win11 nudge.
+                crate::explorer_bar::sync_with_setting(self.settings.hide_native_taskbar);
+                work_area::apply_for_bar_mode(
+                    bar.hwnd(),
+                    monitor,
+                    bar_rect,
+                    self.settings.edge,
+                    self.settings.auto_hide,
+                );
+            }
             return;
         }
         self.last_bar_geom = Some(geom);
@@ -1871,6 +1893,7 @@ impl ShellApp {
             self.settings.edge,
             self.settings.auto_hide,
         );
+        self.last_work_area_reconcile = Instant::now();
         self.place_extra_bars_geom();
     }
 
@@ -3406,6 +3429,24 @@ impl ShellApp {
             BarCmd::OpenSearch => self.open_search(event_loop),
             BarCmd::OpenWinX => self.show_popout(PopoutId::WinX, event_loop),
             BarCmd::OpenControlPanel => self.toggle_popout(PopoutId::ControlPanel, event_loop),
+            BarCmd::SetLiteShellShell => {
+                match crate::shell_swap::set_liteshell_shell() {
+                    Ok(host) => {
+                        logutil::info(&format!(
+                            "ui B1 Shell registered host={} — sign out to apply",
+                            host.display()
+                        ));
+                    }
+                    Err(err) => logutil::error(&format!("ui B1 set shell: {err}")),
+                }
+            }
+            BarCmd::RestoreExplorerShell => {
+                self.hide_all_popouts(event_loop);
+                crate::shell_swap::restore_explorer_shell();
+                if crate::shell_swap::pending_exit_code().is_some() {
+                    event_loop.exit();
+                }
+            }
             BarCmd::SetEdge(edge) => {
                 let changed = self.settings.edge != edge;
                 self.settings.edge = edge;
@@ -3447,6 +3488,8 @@ impl ShellApp {
                 let auto_hide_changed = self.settings.auto_hide != next.auto_hide;
                 let displays_changed =
                     self.settings.show_on_all_displays != next.show_on_all_displays;
+                let hide_native_changed =
+                    self.settings.hide_native_taskbar != next.hide_native_taskbar;
                 self.settings = next;
                 if auto_hide_changed {
                     self.auto_hide_revealed = false;
@@ -3455,7 +3498,14 @@ impl ShellApp {
                 if displays_changed {
                     self.need_sync_extra_bars = true;
                 }
+                if hide_native_changed {
+                    crate::explorer_bar::sync_with_setting(self.settings.hide_native_taskbar);
+                    self.last_bar_geom = None;
+                }
                 self.persist_settings();
+                if hide_native_changed {
+                    self.place_bar();
+                }
             }
             BarCmd::None => {}
         }
@@ -3752,6 +3802,7 @@ impl ApplicationHandler<UserEvent> for ShellApp {
         }
         self.extra_bars.clear();
         work_area::restore();
+        crate::explorer_bar::show_native_taskbars();
         logutil::error("winit event loop exiting");
     }
 }
@@ -7385,6 +7436,15 @@ fn paint_settings_panel(ui: &mut egui::Ui, settings: &Settings) -> BarCmd {
                 .changed();
             changed |= ui
                 .checkbox(
+                    &mut draft.hide_native_taskbar,
+                    loc::t(
+                        "Приховати панель Explorer (режим Cairo)",
+                        "Hide Explorer taskbar (Cairo-style overlay)",
+                    ),
+                )
+                .changed();
+            changed |= ui
+                .checkbox(
                     &mut draft.auto_hide,
                     loc::t("Автоматично приховувати панель", "Automatically hide the taskbar"),
                 )
@@ -7494,6 +7554,72 @@ fn paint_settings_panel(ui: &mut egui::Ui, settings: &Settings) -> BarCmd {
             {
                 cmd = BarCmd::OpenLiteShellDir;
             }
+            ui.add_space(8.0);
+            ui.colored_label(
+                chrome::muted(),
+                loc::t("Shell (B0 / B1)", "Shell (B0 / B1)"),
+            );
+            if ui
+                .add(
+                    Button::new(loc::t(
+                        "Зробити LiteShell Shell (B1, експеримент)",
+                        "Make LiteShell the Shell (B1, experimental)",
+                    ))
+                    .fill(chrome::elevated())
+                    .sense(Sense::click()),
+                )
+                .on_hover_text(loc::t(
+                    "Лише тестовий профіль. Sign out обов’язковий. Поки Explorer ще живий — подвійний shell лагає; Tray до B2. Краще лишити Explorer, доки B2/B3 не готові.",
+                    "Test profile only. Sign-out required. While Explorer still runs, dual-shell lags; tray needs B2. Prefer Explorer until B2/B3.",
+                ))
+                .clicked()
+            {
+                cmd = BarCmd::SetLiteShellShell;
+            }
+            if ui
+                .add(
+                    Button::new(loc::t(
+                        "Повернути Explorer як Shell",
+                        "Restore Explorer as Shell",
+                    ))
+                    .fill(chrome::elevated())
+                    .sense(Sense::click()),
+                )
+                .on_hover_text(loc::t(
+                    "HKCU Winlogon Shell → explorer.exe і запуск Explorer. Panic / відкат B1.",
+                    "Sets HKCU Winlogon Shell → explorer.exe and starts Explorer. Panic / B1 rollback.",
+                ))
+                .clicked()
+            {
+                cmd = BarCmd::RestoreExplorerShell;
+            }
+            if let Some(current) = crate::shell_swap::read_shell() {
+                ui.label(
+                    RichText::new(format!(
+                        "{}: {current}",
+                        loc::t("Поточний Shell", "Current Shell")
+                    ))
+                    .color(chrome::muted())
+                    .small(),
+                );
+            } else {
+                ui.label(
+                    RichText::new(loc::t(
+                        "Поточний Shell: (за замовчуванням explorer.exe)",
+                        "Current Shell: (default explorer.exe)",
+                    ))
+                    .color(chrome::muted())
+                    .small(),
+                );
+            }
+            ui.label(
+                RichText::new(loc::t(
+                    "Після зміни Shell — Sign out. Не видаляйте SystemApps. Panic: ця кнопка або scripts\\restore-explorer-shell.ps1.",
+                    "After changing Shell — sign out. Do not delete SystemApps. Panic: this button or scripts\\restore-explorer-shell.ps1.",
+                ))
+                .color(chrome::muted())
+                .small(),
+            );
             ui.label(
                 RichText::new(loc::t(
                     "Спливаючі вікна біля бару: Пуск біля launcher, статус — з протилежного боку.",
@@ -8836,7 +8962,9 @@ fn points_to_client(rect: Rect, ppp: f32) -> RECT {
 fn bar_geom(settings: &Settings) -> Option<(i32, i32, i32, i32, f32, RECT, RECT)> {
     let geom = monitor_geom(settings.bar_on_cursor_monitor)?;
     let mut bar = taskbar::bar_rect_edge(geom.monitor, geom.scale, 0.0, settings.edge);
-    bar = work_area::clip_bar_away_from_native(bar, work_area::native_taskbar_rect());
+    if work_area::explorer_taskbar_present() {
+        bar = work_area::clip_bar_away_from_native(bar, work_area::native_taskbar_rect());
+    }
     let width = bar.right - bar.left;
     let height = bar.bottom - bar.top;
     if width <= 0 || height <= 0 {
@@ -8881,7 +9009,9 @@ fn bar_geom_on_monitor(
         }
     };
     let mut bar = taskbar::bar_rect_edge(geom.monitor, geom.scale, 0.0, settings.edge);
-    bar = work_area::clip_bar_away_from_native(bar, work_area::native_taskbar_rect());
+    if work_area::explorer_taskbar_present() {
+        bar = work_area::clip_bar_away_from_native(bar, work_area::native_taskbar_rect());
+    }
     let width = bar.right - bar.left;
     let height = bar.bottom - bar.top;
     if width <= 0 || height <= 0 {

@@ -26,13 +26,16 @@ src/
 
 ```mermaid
 flowchart LR
-  A[A_control_surface] --> B0[B0_inventory_rollback]
-  B0 --> B1[B1_winlogon_shell]
+  A[A_control_surface] --> Cairo[Cairo_overlay_hide_tray]
+  Cairo --> B0[B0_inventory_rollback]
+  B0 --> B1[B1_winlogon_shell_test]
   B1 --> B2[B2_tray_NIM]
   B2 --> B3[B3_desktop]
   B3 --> B4[B4_files_min]
   B4 --> B5[B5_slim_hosts]
 ```
+
+Щоденний шлях до вимкнення видимого Explorer: **Cairo overlay** ([deploy-modes.md](./deploy-modes.md)). Повний Winlogon swap — тест після B2.
 
 Запуск: `cargo run --release` з MSVC. Якщо mutex зайнятий — завершити старий `liteshell.exe`. Лог: `%LOCALAPPDATA%\LiteShell\liteshell.log`. Кеш іконок: `%LOCALAPPDATA%\LiteShell\icon_cache\`. Mutex: `Local\LiteShell.StartMenu.MVP`. `HANDLE` mutex тримається в `OnceLock<isize>` до кінця процесу.
 
@@ -118,35 +121,36 @@ flowchart LR
 
 #### B0 — Інвентар, baseline RAM, panic rollback
 
-Мета: безпечна рампа перед будь-яким Winlogon.
+Мета: безпечна рампа перед будь-яким Winlogon. Деталі + виміри: [shell-replace-b0.md](./shell-replace-b0.md).
 
-- Baseline RSS на тестовому профілі: `explorer` + `StartMenuExperienceHost` + `SearchHost` + `ShellExperienceHost` + Widgets/WebView2 (якщо є) + `liteshell`.
-- Panic path: з Task Manager / Settings відновлює `Shell=explorer.exe` і стартує Explorer; без цього **не** вмикати B1.
-- Чеклист gaps Explorer у сесії (desktop icons, Autoplay, shell restart) → покриття в B3–B4.
+- [x] Baseline RSS (`scripts/measure-shell-rss.ps1`) — таблиця в shell-replace-b0.
+- [x] Panic path: Settings «Повернути Explorer як Shell» (`src/shell_swap.rs`) + `scripts/restore-explorer-shell.ps1` (Task Manager).
+- [x] Чеклист gaps Explorer → B3–B4 / B2 / B5 (у shell-replace-b0).
 
-**Exit:** rollback перевірено; таблиця baseline у docs.
+**Exit:** rollback перевірено на тестовому профілі **перед** першим B1; baseline зафіксовано. Без цього **не** вмикати B1.
 
 #### B1 — LiteShell = Winlogon Shell (без столу ще)
 
-Мета: сесія без shell-`explorer.exe`; бар + popouts покривають щодень.
+Мета: сесія без shell-`explorer.exe`; бар + popouts покривають щодень. Деталі: [shell-replace-b1.md](./shell-replace-b1.md).
 
-- Запис `HKCU\...\Winlogon\Shell` = шлях до release `liteshell.exe`.
-- Bootstrap: Run/RunOnce або tiny launcher, якщо Winlogon їх не тягне.
-- Shell exit: crash → relaunch LiteShell або logoff (не чорний екран); кнопка «Повернути Explorer».
-- Work area: єдиний власник `SPI_SETWORKAREA` / AppBar (`src/work_area.rs`) без другого taskbar.
-- Припинити overlay-боротьбу з Explorer taskbar; спростити `start_dismiss`, коли StartHost більше не піднімається.
+- [x] Opt-in: Settings / `scripts/set-liteshell-shell.ps1` → host.cmd у `%LOCALAPPDATA%\LiteShell` + `HKCU\...\Winlogon\Shell` (`src/shell_swap.rs`).
+- [x] Host relaunch на crash; exit **42** → restore Explorer (кнопка Settings).
+- [x] Work area: coexistence без dual AppBar (поки Explorer taskbar живий); sole shell — наш AppBar; SPI throttled.
+- [ ] Ручний тест: sign-out на **тестовому** профілі; RSS без shell-explorer; panic. **Не** основний профіль, доки B2 не закриє tray.
+- `start_dismiss` лишається до B5 (StartHost може ще з’являтись).
 
 **Ще не в B1:** власний `Shell_TrayWnd`, desktop icons, file manager.
 
-**Exit:** логін → лише LiteShell як shell; Task Manager + panic працюють; RSS без shell-explorer зафіксовано.
+**Exit:** логін → лише LiteShell як shell UI; Task Manager + panic працюють; RSS без shell-explorer зафіксовано. **Не** вмикати на основному профілі без перевіреного B0.
 
 #### B2 — Власний tray host (#34)
 
-Мета: після того як Explorer не тримає захищений `Shell_TrayWnd`.
+Мета: нативні меню NotifyIcon. У Cairo-режимі Explorer HWND ще існує (схований) — proxy/NIM + `TaskbarCreated` уже підключені (`tray::on_cairo_overlay`). Повний sole host — після B1 або коли CreateWindow `Shell_TrayWnd` реально ловить ADD.
 
-- Власний tray HWND + `NIM_ADD` / callback (`src/tray.rs`; зараз blocked).
-- Нативні ПКМ/ЛКМ NotifyIcon через `uCallbackMessage` (без GetRect/SendInput на системний tray).
-- Overflow LiteShell лишається UI; джерело іконок — живий host, не лише реєстр.
+- [x] Cairo: hide native + ABS_AUTOHIDE + TaskbarCreated broadcast
+- [x] `LiteShellTraySink` + inject `liteshell_tray_hook.dll` → forward Explorer `WM_COPYDATA`
+- [x] Лог `with_callback>0` / `hook=true` (Cairo, Explorer лишається shell)
+- Overflow LiteShell лишається UI; джерело — живий host, не лише реєстр
 
 **Exit:** типова tray-апка (Discord/Steam/etc.) показує меню ПКМ; corner pin працює.
 

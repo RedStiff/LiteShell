@@ -15,6 +15,9 @@
 | Макет тем, launcher, overflow-сітка, годинник+дата | [ui-appearance.md](./ui-appearance.md) |
 | Паритет нативного таскбару Win11 (матриця gap) | [native-taskbar-parity.md](./native-taskbar-parity.md) |
 | Заміна Explorer: фази B0–B5, інвентар хостів, #34 → B2 | [liteshell-plan.md](./liteshell-plan.md) (секція B) |
+| B0 baseline RSS + panic rollback | [shell-replace-b0.md](./shell-replace-b0.md) |
+| B1 Winlogon Shell = LiteShell (host.cmd) | [shell-replace-b1.md](./shell-replace-b1.md) |
+| Cairo overlay vs повний swap | [deploy-modes.md](./deploy-modes.md) |
 | Бар, положення, Wi-Fi/BT, хаб Control Panel | [control-surface.md](./control-surface.md) |
 | Відкат на `net10.0-windows` + WinForms (Acer Predator Tool) | [fallback-net10-winforms.md](./fallback-net10-winforms.md) |
 
@@ -27,7 +30,7 @@
 5. Кольори/радіуси/шрифт панелі — `shell-chrome` + `src/chrome.rs`. Макет Chrome OS Flex, позначка Пуск, дата — [ui-appearance.md](./ui-appearance.md).
 6. Піни / tray / Wi-Fi / BT / volume — `shell-chrome` + `src/pins.rs`, `src/tray.rs`, `src/status.rs`, `src/audio.rs`.
 7. Edge бару, SPI_SETWORKAREA, хаб CPL — [control-surface.md](./control-surface.md) + `src/settings.rs`, `src/work_area.rs`, `src/cpl.rs`.
-8. Заміна `explorer.exe` / Winlogon Shell / slim-хости — [liteshell-plan.md](./liteshell-plan.md) фази B0–B5; #34 NIM — B2 після B1.
+8. Заміна `explorer.exe` / Winlogon Shell / slim-хости — [liteshell-plan.md](./liteshell-plan.md) фази B0–B5; B0 baseline/panic — [shell-replace-b0.md](./shell-replace-b0.md); #34 NIM — B2 після B1.
 9. `fallback-net10-winforms` — лише якщо Rust об’єктивно блокує COM/hook/DPI; не як паралельний стек.
 
 Win32 `LISTBOX`/`EDIT` попап — **невдалий обхід**, не канон. Не повертати його як product UI.

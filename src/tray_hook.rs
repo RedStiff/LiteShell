@@ -11,6 +11,7 @@ use windows::core::{w, BOOL};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::DisableThreadLibraryCalls;
 use windows::Win32::System::SystemServices::{DLL_PROCESS_ATTACH, DLL_PROCESS_DETACH};
+use windows::Win32::System::Threading::CreateThread;
 use windows::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, FindWindowW, SendMessageW, SetWindowLongPtrW, GWLP_WNDPROC, WM_COPYDATA,
     WNDPROC,
@@ -29,7 +30,15 @@ pub extern "system" fn DllMain(
     match reason {
         DLL_PROCESS_ATTACH => unsafe {
             let _ = DisableThreadLibraryCalls(module.into());
-            subclass_shell_tray();
+            // Never subclass inside DllMain — loader lock. Defer to a worker thread.
+            let _ = CreateThread(
+                None,
+                0,
+                Some(subclass_thread),
+                None,
+                windows::Win32::System::Threading::THREAD_CREATION_FLAGS(0),
+                None,
+            );
             BOOL(1)
         },
         DLL_PROCESS_DETACH => {
@@ -40,20 +49,35 @@ pub extern "system" fn DllMain(
     }
 }
 
-fn subclass_shell_tray() {
+unsafe extern "system" fn subclass_thread(_param: *mut core::ffi::c_void) -> u32 {
+    // Brief settle so Shell_TrayWnd exists after explorer restart.
+    for _ in 0..20 {
+        if subclass_shell_tray() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    0
+}
+
+fn subclass_shell_tray() -> bool {
     unsafe {
+        if SUBCLASSED.load(Ordering::SeqCst) != 0 {
+            return true;
+        }
         let Ok(tray) = FindWindowW(w!("Shell_TrayWnd"), windows::core::PCWSTR::null()) else {
-            return;
+            return false;
         };
         if tray.0.is_null() {
-            return;
+            return false;
         }
         let prev = SetWindowLongPtrW(tray, GWLP_WNDPROC, tray_subclass_proc as *const () as isize);
         if prev == 0 {
-            return;
+            return false;
         }
         ORIG_WNDPROC.store(prev, Ordering::SeqCst);
         SUBCLASSED.store(tray.0 as isize, Ordering::SeqCst);
+        true
     }
 }
 

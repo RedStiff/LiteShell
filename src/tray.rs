@@ -9,16 +9,17 @@ use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows::core::{w, GUID, HRESULT, Interface, IUnknown, PWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL};
-use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Diagnostics::Debug::{ReadProcessMemory, WriteProcessMemory};
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Memory::{
     VirtualAllocEx, VirtualFreeEx, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE,
 };
 use windows::Win32::System::Threading::{
-    AttachThreadInput, GetCurrentThreadId, OpenProcess, PROCESS_QUERY_INFORMATION,
-    PROCESS_VM_OPERATION, PROCESS_VM_READ,
+    AttachThreadInput, CreateRemoteThread, GetCurrentThreadId, OpenProcess, WaitForSingleObject,
+    PROCESS_CREATE_THREAD, PROCESS_QUERY_INFORMATION, PROCESS_VM_OPERATION, PROCESS_VM_READ,
+    PROCESS_VM_WRITE,
 };
 use windows::Win32::UI::Controls::{TBBUTTON, TB_BUTTONCOUNT, TB_GETBUTTON, TB_GETBUTTONTEXTW};
 use windows::Win32::System::Registry::{
@@ -85,9 +86,13 @@ fn notify_targets() -> &'static Mutex<HashMap<String, (isize, u32, u32)>> {
 }
 
 static HOST_HWND: AtomicIsize = AtomicIsize::new(0);
+/// Message sink for tray_hook.dll forwards (class `LiteShellTraySink`).
+static SINK_HWND: AtomicIsize = AtomicIsize::new(0);
 /// Explorer Shell_TrayWnd we subclass while coexisting (not owned by LiteShell).
 static PROXY_HWND: AtomicIsize = AtomicIsize::new(0);
 static PROXY_WNDPROC: AtomicIsize = AtomicIsize::new(0);
+/// 1 = tray_hook.dll inject into explorer attempted/succeeded this session.
+static HOOK_INJECTED: AtomicU32 = AtomicU32::new(0);
 static TRAY_OBJ: AtomicIsize = AtomicIsize::new(0);
 static TRAY_COOKIE: AtomicU32 = AtomicU32::new(0);
 static LAST_LIST_LOG: AtomicU32 = AtomicU32::new(u32::MAX);
@@ -179,6 +184,19 @@ pub fn start() {
     });
 }
 
+/// B2 / Cairo: after native bar is hidden, ensure sink+hook and ask apps to NIM_ADD again.
+pub fn on_cairo_overlay(active: bool) {
+    start();
+    if active {
+        reset_taskbar_created_budget();
+        ensure_tray_ownership();
+        broadcast_taskbar_created();
+        logutil::info("tray: Cairo overlay on — TaskbarCreated broadcast");
+    } else {
+        logutil::info("tray: Cairo overlay off");
+    }
+}
+
 pub fn list_notify_icons() -> Vec<TrayIcon> {
     start();
     ensure_tray_ownership();
@@ -246,13 +264,14 @@ pub fn list_notify_icons() -> Vec<TrayIcon> {
         .wrapping_add(with_cb as u32);
     if LAST_LIST_LOG.swap(fingerprint, Ordering::Relaxed) != fingerprint {
         logutil::info(&format!(
-            "tray icons total={} host={} registry={} with_callback={} owned={} proxy={}",
+            "tray icons total={} host={} registry={} with_callback={} owned={} proxy={} hook={}",
             icons.len(),
             host_count,
             registry_count,
             with_cb,
             HOST_HWND.load(Ordering::Relaxed) != 0,
-            PROXY_HWND.load(Ordering::Relaxed) != 0
+            PROXY_HWND.load(Ordering::Relaxed) != 0,
+            HOOK_INJECTED.load(Ordering::Relaxed) != 0
         ));
     }
     icons
@@ -1464,11 +1483,35 @@ fn install_shell_tray_host() {
 
 const TRAY_SUBCLASS_ID: usize = 0x4C49_5445; // "LITE"
 
-/// Prefer subclassing Explorer's tray when possible. Otherwise create our own
-/// host for the day Explorer is gone. Do not fight DestroyWindow on Explorer —
-/// it fails (protected) and FindWindow stays on Explorer until we are the shell.
+/// Prefer in-process hook on Explorer's tray (Cairo). Cross-process subclass
+/// fails on Win11; own `Shell_TrayWnd` only helps once Explorer is not the shell.
 fn ensure_tray_ownership() {
     unsafe {
+        ensure_tray_sink();
+
+        let proxy = PROXY_HWND.load(Ordering::Relaxed);
+        if proxy != 0 {
+            let hwnd = HWND(proxy as *mut core::ffi::c_void);
+            if !IsWindow(Some(hwnd)).as_bool() {
+                PROXY_HWND.store(0, Ordering::Relaxed);
+                PROXY_WNDPROC.store(0, Ordering::Relaxed);
+            }
+        }
+
+        if let Ok(existing) = FindWindowW(w!("Shell_TrayWnd"), windows::core::PCWSTR::null()) {
+            if !existing.0.is_null() {
+                // Cross-process subclass rarely works on Win11; prefer inject once.
+                if HOOK_INJECTED.load(Ordering::Relaxed) == 0
+                    && PROXY_HWND.load(Ordering::Relaxed) == 0
+                {
+                    let _ = proxy_existing_tray(existing);
+                }
+                if inject_tray_hook(existing) {
+                    return;
+                }
+            }
+        }
+
         let ours = HOST_HWND.load(Ordering::Relaxed);
         if ours != 0 {
             let hwnd = HWND(ours as *mut core::ffi::c_void);
@@ -1477,27 +1520,191 @@ fn ensure_tray_ownership() {
             }
             HOST_HWND.store(0, Ordering::Relaxed);
         }
-        let proxy = PROXY_HWND.load(Ordering::Relaxed);
-        if proxy != 0 {
-            let hwnd = HWND(proxy as *mut core::ffi::c_void);
-            if IsWindow(Some(hwnd)).as_bool() {
-                return;
-            }
-            PROXY_HWND.store(0, Ordering::Relaxed);
-            PROXY_WNDPROC.store(0, Ordering::Relaxed);
-        }
-
-        if let Ok(existing) = FindWindowW(w!("Shell_TrayWnd"), windows::core::PCWSTR::null()) {
-            if !existing.0.is_null() && proxy_existing_tray(existing) {
-                return;
-            }
-        }
 
         let _ = create_own_tray_host();
         if HOST_HWND.load(Ordering::Relaxed) != 0 {
             broadcast_taskbar_created();
         }
     }
+}
+
+fn ensure_tray_sink() {
+    let existing = SINK_HWND.load(Ordering::Relaxed);
+    if existing != 0 {
+        let hwnd = HWND(existing as *mut core::ffi::c_void);
+        if unsafe { IsWindow(Some(hwnd)).as_bool() } {
+            return;
+        }
+        SINK_HWND.store(0, Ordering::Relaxed);
+    }
+    unsafe {
+        let class = w!("LiteShellTraySink");
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(tray_sink_wndproc),
+            hInstance: GetModuleHandleW(None).unwrap_or_default().into(),
+            lpszClassName: class,
+            ..Default::default()
+        };
+        let _ = RegisterClassW(&wc);
+        // Top-level hidden popup so FindWindowW from the injected DLL can resolve it.
+        // HWND_MESSAGE windows are not discoverable via FindWindow.
+        let hwnd = CreateWindowExW(
+            WINDOW_EX_STYLE::default(),
+            class,
+            w!("LiteShell tray sink"),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            None,
+            Some(HMENU::default()),
+            None,
+            None,
+        );
+        match hwnd {
+            Ok(hwnd) if !hwnd.0.is_null() => {
+                SINK_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
+                logutil::info(&format!("tray sink LiteShellTraySink hwnd={:?}", hwnd.0));
+            }
+            _ => logutil::info("tray sink CreateWindowExW failed"),
+        }
+    }
+}
+
+unsafe extern "system" fn tray_sink_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_COPYDATA {
+        static SEEN: AtomicU32 = AtomicU32::new(0);
+        if SEEN.fetch_add(1, Ordering::Relaxed) < 8 {
+            if lparam.0 != 0 {
+                #[repr(C)]
+                struct Cds {
+                    dw_data: usize,
+                    cb_data: u32,
+                    lp_data: *mut core::ffi::c_void,
+                }
+                let cds = unsafe { &*(lparam.0 as *const Cds) };
+                logutil::info(&format!(
+                    "tray sink WM_COPYDATA dwData={} cb={}",
+                    cds.dw_data, cds.cb_data
+                ));
+            }
+        }
+        handle_copydata(lparam);
+        return LRESULT(1);
+    }
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+fn inject_tray_hook(tray: HWND) -> bool {
+    if HOOK_INJECTED.load(Ordering::Relaxed) != 0 {
+        return true;
+    }
+    let dll_path = match tray_hook_dll_path() {
+        Some(p) => p,
+        None => {
+            logutil::info("tray hook: liteshell_tray_hook.dll not found next to exe");
+            return false;
+        }
+    };
+    unsafe {
+        let mut pid: u32 = 0;
+        let _ = GetWindowThreadProcessId(tray, Some(&mut pid));
+        if pid == 0 {
+            logutil::info("tray hook: explorer pid=0");
+            return false;
+        }
+        let access = PROCESS_CREATE_THREAD
+            | PROCESS_QUERY_INFORMATION
+            | PROCESS_VM_OPERATION
+            | PROCESS_VM_WRITE
+            | PROCESS_VM_READ;
+        let Ok(process) = OpenProcess(access, false, pid) else {
+            logutil::info(&format!("tray hook: OpenProcess pid={pid} failed"));
+            return false;
+        };
+        let wide: Vec<u16> = dll_path
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let bytes = wide.len() * 2;
+        let remote = VirtualAllocEx(
+            process,
+            None,
+            bytes,
+            MEM_COMMIT | MEM_RESERVE,
+            PAGE_READWRITE,
+        );
+        if remote.is_null() {
+            let _ = CloseHandle(process);
+            logutil::info("tray hook: VirtualAllocEx failed");
+            return false;
+        }
+        if WriteProcessMemory(
+            process,
+            remote,
+            wide.as_ptr() as *const _,
+            bytes,
+            None,
+        )
+        .is_err()
+        {
+            let _ = VirtualFreeEx(process, remote, 0, MEM_RELEASE);
+            let _ = CloseHandle(process);
+            logutil::info("tray hook: WriteProcessMemory failed");
+            return false;
+        }
+        let Ok(k32) = GetModuleHandleW(w!("kernel32.dll")) else {
+            let _ = VirtualFreeEx(process, remote, 0, MEM_RELEASE);
+            let _ = CloseHandle(process);
+            logutil::info("tray hook: GetModuleHandleW kernel32 failed");
+            return false;
+        };
+        let Some(load_library) = GetProcAddress(k32, windows::core::s!("LoadLibraryW")) else {
+            let _ = VirtualFreeEx(process, remote, 0, MEM_RELEASE);
+            let _ = CloseHandle(process);
+            logutil::info("tray hook: GetProcAddress LoadLibraryW failed");
+            return false;
+        };
+        let start: windows::Win32::System::Threading::LPTHREAD_START_ROUTINE =
+            Some(std::mem::transmute(load_library));
+        let thread = match CreateRemoteThread(process, None, 0, start, Some(remote), 0, None) {
+            Ok(t) => t,
+            Err(_) => {
+                let _ = VirtualFreeEx(process, remote, 0, MEM_RELEASE);
+                let _ = CloseHandle(process);
+                logutil::info("tray hook: CreateRemoteThread failed");
+                return false;
+            }
+        };
+        let _ = WaitForSingleObject(thread, 8_000);
+        let _ = CloseHandle(thread);
+        // Leave remote path allocated — LoadLibrary may still touch it briefly; leaked bytes ok.
+        let _ = CloseHandle(process);
+        HOOK_INJECTED.store(1, Ordering::Relaxed);
+        reset_taskbar_created_budget();
+        broadcast_taskbar_created();
+        logutil::info(&format!(
+            "tray hook: injected into explorer pid={pid} dll={}",
+            dll_path
+        ));
+        true
+    }
+}
+
+fn tray_hook_dll_path() -> Option<String> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    let candidate = dir.join("liteshell_tray_hook.dll");
+    if candidate.is_file() {
+        return Some(candidate.to_string_lossy().into_owned());
+    }
+    None
 }
 
 fn create_own_tray_host() -> bool {
@@ -1641,11 +1848,19 @@ fn broadcast_taskbar_created() {
     }
 }
 
-fn request_taskbar_created_once() {
+fn taskbar_created_asks() -> &'static AtomicU32 {
     static ASKED: AtomicU32 = AtomicU32::new(0);
-    // Retry a few times after proxy attach while host is still empty.
-    let n = ASKED.fetch_add(1, Ordering::Relaxed);
-    if n < 3 {
+    &ASKED
+}
+
+fn reset_taskbar_created_budget() {
+    taskbar_created_asks().store(0, Ordering::Relaxed);
+}
+
+fn request_taskbar_created_once() {
+    // Retry a few times after hook/proxy while host is still empty.
+    let n = taskbar_created_asks().fetch_add(1, Ordering::Relaxed);
+    if n < 5 {
         logutil::info(&format!(
             "tray host empty — rebroadcast TaskbarCreated ({})",
             n + 1

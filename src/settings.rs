@@ -88,6 +88,9 @@ pub struct Settings {
     /// Stable keys of NotifyIcons kept visible on the taskbar corner.
     #[serde(default)]
     pub corner_tray: Vec<String>,
+    /// Cairo-style: hide Explorer `Shell_TrayWnd` while LiteShell runs (Explorer stays shell).
+    #[serde(default = "default_true")]
+    pub hide_native_taskbar: bool,
 }
 
 fn default_true() -> bool {
@@ -117,6 +120,7 @@ impl Default for Settings {
             show_on_all_displays: false,
             taskbar_apps_on: TaskbarAppsOn::AllDisplays,
             corner_tray: Vec::new(),
+            hide_native_taskbar: true,
         }
     }
 }

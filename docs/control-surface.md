@@ -19,7 +19,7 @@
 
 Детальна матриця: [native-taskbar-parity.md](./native-taskbar-parity.md).
 
-Контекст **порожнього бару** (ПКМ): положення, тема, Налаштування оболонки, Control Panel hub.
+Контекст **порожнього бару** (ПКМ): положення, Налаштування оболонки, Control Panel hub.
 
 ### Вигляд
 
@@ -48,7 +48,7 @@
 
 ## Шар B — Налаштування оболонки
 
-Окремий HWND. Тема, положення, чіпи, Про, посилання на хаб CPL.
+Окремий HWND. Положення, чіпи, **приховати панель Explorer (Cairo)**, CPL, папка LiteShell. Shell B0/B1 experimental — [deploy-modes.md](./deploy-modes.md).
 
 ## Шар C — хаб Control Panel
 
@@ -68,7 +68,7 @@
 | Microsoft.Taskbar | Appearance | native settings HWND |
 | Microsoft.NetworkAndSharingCenter | Network | launch |
 | Microsoft.InternetOptions | Network | launch |
-| Microsoft.Firewall | Network | launch |
+| Microsoft.WindowsFirewall | Network | launch |
 | Microsoft.DateAndTime | Clock | launch |
 | Microsoft.RegionAndLanguage | Clock | launch |
 | Microsoft.UserAccounts | Accounts | launch |
@@ -97,6 +97,6 @@
 
 Запуск: `control.exe /name Microsoft.PowerOptions` (див. Learn). Не `SC_TASKLIST`.
 
-## Поза скоупом
+## Поза скоупом (шар A)
 
-`HKCU Winlogon Shell`, повний XAML-tray, WPA UI, per-app volume, Search/Task View як повноцінні панелі.
+Повний XAML-tray, WPA UI, per-app volume, Search/Task View як повноцінні панелі. `HKCU Winlogon Shell` = LiteShell — фази **B0–B5** у [liteshell-plan.md](./liteshell-plan.md) (не вмикати до закриття A + B0 panic).

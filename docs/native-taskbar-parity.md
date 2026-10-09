@@ -52,7 +52,7 @@
 | 32 | Folder tile 2×2 preview | `folder_preview_cell` | done |
 | 33 | Hover scale на іконках | `hover_scale` з попереднього кадру | done |
 | 33b | Hover thumbnail | Host+hide OK; live content later (зараз часто лише іконка / Explorer DWM) | partial |
-| 34 | **Власний NotifyIcon host + нативні меню ПКМ** | Поки `explorer.exe` тримає захищений `Shell_TrayWnd`, subclass/DestroyWindow/FindWindow-takeover **неможливі** — немає `uCallbackMessage`. Redirect на системний трей (GetRect/SendInput) **не робимо**. | **blocked → B2** (після B1 Winlogon Shell; див. [liteshell-plan.md](./liteshell-plan.md) B0–B5) |
+| 34 | **Власний NotifyIcon host + нативні меню ПКМ** | Cross-process subclass блокований. B2 Cairo-шлях: inject `liteshell_tray_hook.dll` у explorer → forward `WM_COPYDATA` на `LiteShellTraySink`. Redirect GetRect/SendInput **не робимо**. | **in progress → B2** ([liteshell-plan.md](./liteshell-plan.md)) |
 
 Не в scope зараз: Widgets, per-app volume, WPA UI, повний write `ICustomDestinationList`, Winlogon Shell.
 
@@ -78,7 +78,9 @@
 - [x] Tooltips з шорткатами (Start/Search/Task View/Desktop) + жести на плитках
 - [x] `show_search=false` → Win+S відкриває `ms-search:` (не LiteShell Start)
 - [ ] Hover thumbnail: справжній live content (не збільшена іконка)
-- [ ] **B2:** власний `Shell_TrayWnd` + `NIM_ADD` → PostMessage меню програм (див. #34; unblocks після B1, коли Explorer більше не власник tray)
+- [ ] **B2:** sink + `tray_hook` inject → `NIM_ADD` callback → PostMessage меню (див. #34). Cairo overlay уже ховає native bar + `TaskbarCreated`; verify `with_callback>0`
+- [x] Cairo overlay: hide `Shell_TrayWnd` + ABS_AUTOHIDE nudge ([deploy-modes.md](./deploy-modes.md))
+
 - [ ] #18 overlay icons — blocked (немає публічного read чужих overlays)
 - [ ] Jump list write `ICustomDestinationList` (full BeginList/Commit — out of scope; RemoveDestination уже є)
 

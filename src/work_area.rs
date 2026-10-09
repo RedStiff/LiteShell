@@ -1,7 +1,9 @@
 //! Shrink the desktop work area around the LiteShell bar; restore on exit.
-//! Explorer ignores a one-shot SPI_SETWORKAREA, so the bar is also an AppBar.
+//! Explorer ignores a one-shot SPI_SETWORKAREA, so the bar is also an AppBar —
+//! but only when Explorer's own taskbar is gone. Dual AppBars cause work-area thrash.
 
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, TRUE};
 use windows::Win32::Graphics::Gdi::{
@@ -23,6 +25,10 @@ const APPBAR_CALLBACK: u32 = WM_APP + 32;
 static SAVED: Mutex<Option<RECT>> = Mutex::new(None);
 static APPBAR_HWNDS: Mutex<Vec<isize>> = Mutex::new(Vec::new());
 static LAST_APPBARS: Mutex<Vec<(isize, RECT, BarEdge)>> = Mutex::new(Vec::new());
+static LAST_SPI: Mutex<Option<(RECT, Instant)>> = Mutex::new(None);
+
+/// Minimum gap between SPI_SETWORKAREA calls (Explorer reclaim / dual-shell thrash).
+const SPI_MIN_INTERVAL: Duration = Duration::from_millis(1500);
 
 pub fn save_current() {
     let Ok(mut guard) = SAVED.lock() else {
@@ -155,6 +161,22 @@ pub fn native_taskbar_rect() -> RECT {
     native_taskbar_pos().1
 }
 
+/// True when Explorer's taskbar is still a visible competitor for the edge.
+/// Hidden-by-us (Cairo overlay) or absent → false, so LiteShell can own AppBar/SPI.
+pub fn explorer_taskbar_present() -> bool {
+    if crate::explorer_bar::we_are_hiding_native() {
+        return false;
+    }
+    if !crate::explorer_bar::native_taskbar_visible() {
+        return false;
+    }
+    let (hwnd, rc) = native_taskbar_pos();
+    if hwnd == 0 {
+        return false;
+    }
+    (rc.right - rc.left) >= 8 && (rc.bottom - rc.top) >= 8
+}
+
 pub fn apply_for_bar_mode(
     hwnd: Option<HWND>,
     monitor: RECT,
@@ -163,7 +185,13 @@ pub fn apply_for_bar_mode(
     auto_hide: bool,
 ) {
     save_current();
-    let native = native_taskbar_rect();
+    let explorer_bar = explorer_taskbar_present();
+    let native = if explorer_bar {
+        native_taskbar_rect()
+    } else {
+        // Sole shell: no Explorer AppBar — LiteShell owns the edge.
+        RECT::default()
+    };
     let work = if auto_hide {
         // Full monitor (minus Explorer tray) — the LiteShell bar is not reserved.
         inset_occupied_edge(monitor, monitor, native)
@@ -177,8 +205,10 @@ pub fn apply_for_bar_mode(
     }
     let before = get_work_area().unwrap_or_default();
     if let Some(hwnd) = hwnd {
-        if auto_hide {
-            remove_appbar();
+        if auto_hide || explorer_bar {
+            // Coexistence with Explorer: never dual-AppBar — overlay TOPMOST only.
+            // Dual ABM_SETPOS + SPI fights cause desktop jump/lag (B1 transition).
+            remove_appbar_hwnd(hwnd.0 as isize);
         } else {
             set_appbar(hwnd, bar, edge);
         }
@@ -186,7 +216,22 @@ pub fn apply_for_bar_mode(
     if rects_eq(before, work) {
         return;
     }
+    // Explorer (even with a hidden bar) often reclaims work area; don't SPI-fight every tick.
+    if let Ok(guard) = LAST_SPI.lock() {
+        if let Some((last, at)) = *guard {
+            if rects_eq(last, work) {
+                // Already applied this rect — ignore churn from Explorer reclaim.
+                return;
+            }
+            if at.elapsed() < SPI_MIN_INTERVAL {
+                return;
+            }
+        }
+    }
     set_work_area(work);
+    if let Ok(mut guard) = LAST_SPI.lock() {
+        *guard = Some((work, Instant::now()));
+    }
 }
 
 pub fn restore() {

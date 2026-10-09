@@ -35,6 +35,7 @@ pub const ITEMS: &[CplItem] = &[
     CplItem { canonical: "Microsoft.System", title: "System", category: "System" },
     CplItem { canonical: "Microsoft.AdministrativeTools", title: "Administrative Tools", category: "System" },
     CplItem { canonical: "Microsoft.BitLockerDriveEncryption", title: "BitLocker", category: "System" },
+    CplItem { canonical: "Microsoft.BackupAndRestore", title: "Backup and Restore", category: "System" },
     CplItem { canonical: "Microsoft.Recovery", title: "Recovery", category: "System" },
     CplItem { canonical: "Microsoft.Troubleshooting", title: "Troubleshooting", category: "System" },
     CplItem { canonical: "Microsoft.StorageSpaces", title: "Storage Spaces", category: "System" },
