@@ -84,10 +84,11 @@ flowchart LR
 
 ### A. Добити панель керування (поточний інкремент)
 
-1. Закрити решту control-surface / CPL hub (категорії → `control.exe /name`, власні сторінки Taskbar/мережа/звук).
-2. Дрібні polish таскбару (live DWM thumbs — later; #18 overlay blocked API; #34 NIM — unblocks at **B2** після B1).
+1. [x] CPL hub: canonical `control.exe /name` (+ NotificationAreaIcons / Taskbar); власні Taskbar/мережа/звук у Settings / popouts.
+2. [~] Дрібні polish таскбару: #34 NIM sole-shell OK; live DWM thumbs / overlay icons — later; FG minimize-toggle уже в `taskbar::activate`.
 3. Недавні: read + RemoveDestination є; повний write `ICustomDestinationList` — out of scope.
 4. Fallback WinForms лише після зафіксованого блокера Rust.
+5. **Наступне:** Chrome OS folder-on-bar (drag іконки → папка 2×2) — test plan у native-taskbar-parity.
 
 ### B. Заміна Explorer — фази B0–B5
 
@@ -136,12 +137,13 @@ flowchart LR
 - [x] Opt-in: Settings / `scripts/set-liteshell-shell.ps1` → host.cmd у `%LOCALAPPDATA%\LiteShell` + `HKCU\...\Winlogon\Shell` (`src/shell_swap.rs`).
 - [x] Host relaunch на crash; exit **42** → restore Explorer (кнопка Settings).
 - [x] Work area: coexistence без dual AppBar (поки Explorer taskbar живий); sole shell — наш AppBar; SPI throttled.
-- [ ] Ручний тест: sign-out на **тестовому** профілі; RSS без shell-explorer; panic. **Не** основний профіль, доки B2 не закриє tray.
+- [x] RSS без shell-explorer зафіксовано (~354 MB shell-ish, 2026-10-10) — див. shell-replace-b0.
+- [x] Panic restore handoff: destroy desktop/`SetShellWindow` **перед** start Explorer (шпалери + Settings без logoff). Ручна перевірка кнопки.
 - `start_dismiss` спрощено в B5.2 (single-shot; StartHost рідко з’являється при swallow LWin).
 
-**Ще не в B1:** власний `Shell_TrayWnd`, desktop icons, file manager.
+**Після B1 зроблено:** B2 `Shell_TrayWnd` + NIM, B3 desktop, B4 Files, B5 slim hosts.
 
-**Exit:** логін → лише LiteShell як shell UI; Task Manager + panic працюють; RSS без shell-explorer зафіксовано. **Не** вмикати на основному профілі без перевіреного B0.
+**Exit:** логін → лише LiteShell як shell UI; Task Manager + panic працюють; RSS без shell-explorer зафіксовано.
 
 #### B2 — Власний tray host (#34)
 
@@ -153,7 +155,9 @@ flowchart LR
 - [x] Wire-парс 32-bit HWND/HICON (не x64 `NOTIFYICONDATAW`) + `NOTIFYICON_VERSION_4` кліки
 - Overflow LiteShell лишається UI; джерело — живий host, не лише реєстр
 
-**Exit:** типова tray-апка (Discord/Steam/etc.) показує меню ПКМ; corner pin працює. Ручна перевірка ПКМ після wire-fix.
+**Exit:** типова tray-апка (Discord/Steam/etc.) показує меню ПКМ; corner pin працює.
+- [x] Sole-shell: власний `Shell_TrayWnd` + NIM_ADD `with_callback>0` / `owned=true` (лог 2026-10-10).
+- [ ] Ручна перевірка ПКМ Discord/Steam на цій сесії.
 
 #### B3 — Власний desktop
 
@@ -162,7 +166,8 @@ flowchart LR
 - [x] `src/desktop.rs`: dormant поки є `Progman` (Cairo); surface коли Progman відсутній (B1+)
 - [x] Шпалери `SPI_GETDESKWALLPAPER` + JPEG/PNG blit; іконки Desktop KF; ПКМ Refresh / New Folder / Display
 - [x] Win+D → `desktop::show_desktop` (minimize-all + focus) або Explorer `ToggleDesktop`
-- [ ] Paste з clipboard; повніші New (shortcut); multi-monitor polish
+- [x] Paste з clipboard; повніші New (shortcut); multi-monitor polish (`WM_DISPLAYCHANGE`)
+- [x] Кліки / drag іконок; layout у work area (не під баром); кеш іконок + throttle SETTINGCHANGE
 
 **Exit:** логін без Explorer desktop window → шпалери + іконки LiteShell.
 
@@ -185,11 +190,13 @@ flowchart LR
 2. [x] `StartMenuExperienceHost`: single-shot dismiss + optional 1×200 ms retry only if `IAppVisibility` без HWND; без 10× EnumWindows (`start_dismiss.rs`).
 3. [x] `SearchHost` UI: HKCU `SearchboxTaskbarMode=0` + cache + `DisableSearchBoxSuggestions` / Bing off (`slim_hosts.rs`); бінарник не чіпаємо; WSearch indexer — окремо (B5.5).
 4. [x] `ShellHost` XAML tray: незалежність після B2 NIM — marker HKCU + одноразовий `SW_HIDE` видимих вікон `shellhost.exe` (**без** TerminateProcess / rename; `ShellExperienceHost` не чіпаємо).
-5. Опційно звузити індексатор Search — **окреме** рішення (не обов’язково для shell).
+5. [x] Опційно звузити індексатор WSearch — Setting `slim_search_indexer` (default off): stop + `DEMAND_START` якщо є права; інакше лише HKCU Windows Search policies (`slim_hosts.rs`). Не плутати з SearchHost UI (B5.3).
 
 **Ніколи в B5:** `dwm`, `sihost` (без тестів), `ctfmon` / `TextInputHost`, масове вбивство `RuntimeBroker`.
 
 **Exit:** стабільна сесія; RSS shell-стеку нижчий за baseline B0; panic rollback досі працює.
+- [x] Post-B1 shell-ish **~354 MB** vs B0 **~973 MB** (shell-replace-b0).
+- [x] Періодичний soft-hide `ShellHost` на reconcile (`rehide_shellhost_surfaces`); процес ~70 MB лишається (no kill).
 
 #### Зв’язок A → B
 

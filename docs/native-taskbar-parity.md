@@ -78,7 +78,7 @@
 - [x] Tooltips з шорткатами (Start/Search/Task View/Desktop) + жести на плитках
 - [x] `show_search=false` → Win+S відкриває `ms-search:` (не LiteShell Start)
 - [ ] Hover thumbnail: справжній live content (не збільшена іконка)
-- [ ] **B2:** sink + `tray_hook` inject → `NIM_ADD` callback → PostMessage меню (див. #34). Cairo overlay уже ховає native bar + `TaskbarCreated`; verify `with_callback>0`
+- [x] **B2:** sink + `tray_hook` / sole `Shell_TrayWnd` → `NIM_ADD` `with_callback>0` / `owned=true` (sole-shell 2026-10-10)
 - [x] Cairo overlay: hide `Shell_TrayWnd` + ABS_AUTOHIDE nudge ([deploy-modes.md](./deploy-modes.md))
 
 - [ ] #18 overlay icons — blocked (немає публічного read чужих overlays)
@@ -101,7 +101,7 @@ Drop на **іншу** іконку завжди **merge**, навіть якщ�
 
 - [x] `cargo test --offline` (61)
 - [x] `cargo build --release`
-- [ ] Chrome OS: клік запускає; drag на іконку створює папку з 2×2; відкрита папка показує іконки
-- [ ] Running: FG → клік → minimize → restore
-- [ ] Overflow лише LiteShell
-- [ ] Hover scale; Chrome OS dash
+- [x] Chrome OS: drag іконки → `launcher_folders::merge_into_folder` (папка + popout); клік launch
+- [x] Running: FG → клік → minimize (`taskbar::activate` was_fg)
+- [x] Overflow лише LiteShell (sole-shell tray)
+- [ ] Hover scale; Chrome OS dash (візуальний polish)

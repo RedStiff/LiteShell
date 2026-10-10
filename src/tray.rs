@@ -29,15 +29,15 @@ use windows::Win32::UI::Shell::{
     DefSubclassProc, SetWindowSubclass, SHGetKnownFolderPath, KF_FLAG_DEFAULT, NIF_GUID,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, CallWindowProcW, CopyIcon, CreateWindowExW, DefWindowProcW,
-    DestroyIcon, DestroyWindow, EnumWindows, FindWindowExW, FindWindowW, GetClassNameW,
-    GetCursorPos, GetWindowRect, GetWindowThreadProcessId, IsWindow, PostMessageW,
-    RegisterClassW, RegisterWindowMessageW, SendMessageW, SendNotifyMessageW,
-    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, CW_USEDEFAULT,
-    GWLP_USERDATA, GWLP_WNDPROC, HICON, HMENU, HWND_BROADCAST, HWND_TOPMOST, SWP_NOACTIVATE,
-    SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, WINDOW_EX_STYLE, WM_CONTEXTMENU, WM_COPYDATA,
-    WM_CREATE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_NCCREATE, WM_NULL, WM_RBUTTONDOWN, WM_RBUTTONUP,
-    WM_USER, WNDCLASSW, WNDPROC, WS_POPUP,
+    AllowSetForegroundWindow, CopyIcon, CreateWindowExW, DefWindowProcW, DestroyIcon,
+    DestroyWindow, EnumWindows, FindWindowExW, FindWindowW, GetClassNameW, GetCursorPos,
+    GetWindowRect, GetWindowThreadProcessId, IsWindow, PostMessageW, RegisterClassW,
+    RegisterWindowMessageW, SendMessageW, SendNotifyMessageW, SetForegroundWindow,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, CW_USEDEFAULT, GWLP_USERDATA, GWLP_WNDPROC,
+    HICON, HMENU, HWND_BROADCAST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE,
+    SW_SHOWNOACTIVATE, WINDOW_EX_STYLE, WM_CONTEXTMENU, WM_COPYDATA, WM_CREATE, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_NCCREATE, WM_NULL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_USER, WNDCLASSW,
+    WS_POPUP,
 };
 
 use crate::icons;
@@ -106,7 +106,6 @@ static HOST_HWND: AtomicIsize = AtomicIsize::new(0);
 static SINK_HWND: AtomicIsize = AtomicIsize::new(0);
 /// Explorer Shell_TrayWnd we subclass while coexisting (not owned by LiteShell).
 static PROXY_HWND: AtomicIsize = AtomicIsize::new(0);
-static PROXY_WNDPROC: AtomicIsize = AtomicIsize::new(0);
 /// 1 = tray_hook.dll inject into explorer attempted/succeeded this session.
 static HOOK_INJECTED: AtomicU32 = AtomicU32::new(0);
 static TRAY_OBJ: AtomicIsize = AtomicIsize::new(0);
@@ -562,10 +561,6 @@ pub fn open_native_overflow() -> bool {
     }
     logutil::info("tray native overflow window not found");
     false
-}
-
-pub fn click_notify_icon(icon: &TrayIcon) {
-    let _ = click_notify_icon_button(icon, false);
 }
 
 /// Activate a tray icon by posting to the owner window's uCallbackMessage.
@@ -1575,7 +1570,6 @@ fn ensure_tray_ownership() {
             let hwnd = HWND(proxy as *mut core::ffi::c_void);
             if !IsWindow(Some(hwnd)).as_bool() {
                 PROXY_HWND.store(0, Ordering::Relaxed);
-                PROXY_WNDPROC.store(0, Ordering::Relaxed);
             }
         }
 
@@ -1947,24 +1941,6 @@ fn request_taskbar_created_once() {
             n + 1
         ));
         broadcast_taskbar_created();
-    }
-}
-
-unsafe extern "system" fn tray_proxy_wndproc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    if msg == WM_COPYDATA {
-        handle_copydata(lparam);
-    }
-    let original = PROXY_WNDPROC.load(Ordering::Relaxed);
-    if original != 0 {
-        let proc: WNDPROC = unsafe { std::mem::transmute(original) };
-        unsafe { CallWindowProcW(proc, hwnd, msg, wparam, lparam) }
-    } else {
-        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
     }
 }
 

@@ -1553,7 +1553,7 @@ mod tests {
         let (tray_w1, tray_h1) = tray_overflow_size(1, 36.0, 8.0, tray_overflow_cols(1, 4), 72.0);
         assert!((tray_w2 - tray_w1).abs() < 0.1); // both clamped to min content width
         assert!((tray_h2 - tray_h1).abs() < 0.1);
-        let (tray_w8, tray_h8) = tray_overflow_size(8, 36.0, 8.0, tray_overflow_cols(8, 4), 72.0);
+        let (_tray_w8, tray_h8) = tray_overflow_size(8, 36.0, 8.0, tray_overflow_cols(8, 4), 72.0);
         assert!(tray_h8 > tray_h2);
         let (ax, ay) = popout_at_chip(
             (0, 1000, 1920, 1048),

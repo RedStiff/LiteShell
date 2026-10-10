@@ -24,7 +24,7 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Gdi::{
     ClientToScreen, CombineRgn, CreateRectRgn, CreateRoundRectRgn, CreateSolidBrush, DeleteObject,
-    FillRect, GetMonitorInfoW, MonitorFromPoint, SetWindowRgn, HDC, MONITORINFO,
+    FillRect, GetMonitorInfoW, MonitorFromPoint, ScreenToClient, SetWindowRgn, HDC, MONITORINFO,
     MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, RGN_OR,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
@@ -32,8 +32,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, BringWindowToTop, CallWindowProcW, DefWindowProcW, GetClientRect,
     GetCursorPos, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, SetForegroundWindow,
-    SetWindowLongPtrW, SetWindowPos, ASFW_ANY, GWLP_WNDPROC, HWND_TOPMOST, SWP_NOACTIVATE,
-    SWP_NOREDRAW, SWP_SHOWWINDOW, WM_ERASEBKGND, WM_NCACTIVATE, WM_NCPAINT, WNDPROC,
+    SetWindowLongPtrW, SetWindowPos, ASFW_ANY, GWLP_WNDPROC, HTTRANSPARENT, HWND_TOPMOST,
+    SWP_NOACTIVATE, SWP_NOREDRAW, SWP_SHOWWINDOW, WM_ERASEBKGND, WM_NCACTIVATE, WM_NCHITTEST,
+    WM_NCPAINT, WNDPROC,
 };
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use winit::application::ApplicationHandler;
@@ -824,6 +825,9 @@ impl ShellApp {
         crate::explorer_bar::sync_with_setting(self.settings.hide_native_taskbar);
         if self.settings.declutter_shell_hosts {
             crate::slim_hosts::apply_taskbar_declutter();
+        }
+        if self.settings.slim_search_indexer {
+            crate::slim_hosts::apply_indexer_slim();
         }
         crate::desktop::sync();
         self.place_bar();
@@ -1971,51 +1975,65 @@ impl ShellApp {
         let geom = (x, y, width, height);
         let size = PhysicalSize::new(width as u32, height as u32);
         let pos = PhysicalPosition::new(x, y);
-        let Some(bar) = self.bar.as_mut() else {
-            return;
+        let (geom_stable, bar_hwnd) = {
+            let Some(bar) = self.bar.as_mut() else {
+                return;
+            };
+            bar.set_locked_geom(pos, size);
+            let bar_hwnd = bar.hwnd();
+            let window = bar.window();
+            window.set_resizable(false);
+            window.set_min_inner_size(Some(size));
+            window.set_max_inner_size(Some(size));
+            let geom_stable = self.last_bar_geom == Some(geom) && window.inner_size() == size;
+            if !geom_stable {
+                self.last_bar_geom = Some(geom);
+                if window.inner_size() != size {
+                    let _ = window.request_inner_size(size);
+                }
+                window.set_outer_position(pos);
+                window.set_window_level(WindowLevel::AlwaysOnTop);
+                window.set_visible(true);
+                if let Some(hwnd) = bar_hwnd {
+                    unsafe {
+                        let _ = SetWindowPos(
+                            hwnd,
+                            Some(HWND_TOPMOST),
+                            x,
+                            y,
+                            width,
+                            height,
+                            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                        );
+                    }
+                }
+            }
+            (geom_stable, bar_hwnd)
         };
-        bar.set_locked_geom(pos, size);
-        let window = bar.window();
-        window.set_resizable(false);
-        window.set_min_inner_size(Some(size));
-        window.set_max_inner_size(Some(size));
-        if self.last_bar_geom == Some(geom) && window.inner_size() == size {
+        if geom_stable {
             // Geom stable: do not SPI/AppBar every place_bar (was thrashing with Explorer).
             const RECONCILE: Duration = Duration::from_secs(2);
             if self.last_work_area_reconcile.elapsed() >= RECONCILE {
                 self.last_work_area_reconcile = Instant::now();
                 // Explorer may re-show its bar after explorer.exe restart / Win11 nudge.
                 crate::explorer_bar::sync_with_setting(self.settings.hide_native_taskbar);
-                crate::desktop::sync();
                 work_area::apply_for_bar_mode(
-                    bar.hwnd(),
+                    bar_hwnd,
                     monitor,
                     bar_rect,
                     self.settings.edge,
                     self.settings.auto_hide,
                 );
+                if self.settings.declutter_shell_hosts {
+                    let n = crate::slim_hosts::rehide_shellhost_surfaces();
+                    if n > 0 {
+                        logutil::info(&format!("slim_hosts: re-hid {n} ShellHost window(s)"));
+                    }
+                }
+                self.publish_bar_click_through(overflow);
+                crate::desktop::sync();
             }
             return;
-        }
-        self.last_bar_geom = Some(geom);
-        if window.inner_size() != size {
-            let _ = window.request_inner_size(size);
-        }
-        window.set_outer_position(pos);
-        window.set_window_level(WindowLevel::AlwaysOnTop);
-        window.set_visible(true);
-        if let Some(hwnd) = bar.hwnd() {
-            unsafe {
-                let _ = SetWindowPos(
-                    hwnd,
-                    Some(HWND_TOPMOST),
-                    x,
-                    y,
-                    width,
-                    height,
-                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                );
-            }
         }
         logutil::info(&format!(
             "ui bar pos=({x},{y}) size={width}x{height} scale={scale:.2} edge={:?} auto_hide={} revealed={} SPI_SETWORKAREA",
@@ -2024,7 +2042,7 @@ impl ShellApp {
             self.auto_hide_revealed,
         ));
         work_area::apply_for_bar_mode(
-            bar.hwnd(),
+            bar_hwnd,
             monitor,
             bar_rect,
             self.settings.edge,
@@ -2032,6 +2050,21 @@ impl ShellApp {
         );
         self.last_work_area_reconcile = Instant::now();
         self.place_extra_bars_geom();
+        self.publish_bar_click_through(overflow);
+        crate::desktop::sync();
+    }
+
+    fn publish_bar_click_through(&self, overflow_px: i32) {
+        let mut hwnds = Vec::new();
+        if let Some(hwnd) = self.bar.as_ref().and_then(GlowSurface::hwnd) {
+            hwnds.push(hwnd.0 as isize);
+        }
+        for bar in &self.extra_bars {
+            if let Some(hwnd) = bar.hwnd() {
+                hwnds.push(hwnd.0 as isize);
+            }
+        }
+        set_bar_click_through(self.settings.edge, overflow_px, &hwnds);
     }
 
     fn secondary_monitors(&self) -> Vec<RECT> {
@@ -2744,35 +2777,41 @@ impl ShellApp {
             let mut overflow_fail = HashSet::new();
             if let Some(pop) = self.overflow.as_ref() {
                 let ctx = pop.surface.egui_glow.egui_ctx.clone();
+                let mut live_overflow: HashSet<String> = HashSet::new();
                 match self.overflow_panel {
                     OverflowPanel::Windows => {
                         for slot in &self.bar_overflow {
-                    ensure_bar_icon(
-                        &ctx,
+                            live_overflow.insert(icons::texture_key(&slot.exe, slot.hwnd));
+                            ensure_bar_icon(
+                                &ctx,
                                 &mut self.overflow_textures,
                                 &mut overflow_fail,
                                 &slot.exe,
                                 slot.hwnd,
-                        px,
-                    );
-                }
+                                px,
+                            );
+                        }
                     }
                     OverflowPanel::Tray => {
                         for task in &overflow {
-                    ensure_bar_icon(
-                        &ctx,
+                            live_overflow.insert(icons::texture_key(&task.exe_path, task.hwnd));
+                            ensure_bar_icon(
+                                &ctx,
                                 &mut self.overflow_textures,
                                 &mut overflow_fail,
                                 &task.exe_path,
                                 task.hwnd,
-                        px,
-                    );
+                                px,
+                            );
                         }
                         for icon in &self.tray_icons {
+                            live_overflow.insert(icon.texture_key());
                             ensure_tray_icon(&ctx, &mut self.overflow_textures, icon, px);
                         }
                     }
                 }
+                self.overflow_textures
+                    .retain(|key, _| live_overflow.contains(key));
             }
             self.redraw_overflow_with(event_loop, overflow);
             return;
@@ -3057,10 +3096,11 @@ impl ShellApp {
         let seat_overflow_open = self.popout_visible(PopoutId::Overflow)
             && self.overflow_panel == OverflowPanel::Windows;
         let px = chrome::BAR_ICON_SIZE as i32;
+        // Slower poll once LiteShell owns the tray host — cuts EnumWindows/clone churn.
         let tray_interval = if self.settings.corner_tray.is_empty() {
-            Duration::from_secs(1)
+            Duration::from_secs(2)
         } else {
-            Duration::from_millis(500)
+            Duration::from_millis(800)
         };
         if self.tray_icons.is_empty() || self.last_tray_refresh.elapsed() >= tray_interval {
             self.tray_icons = tray::list_notify_icons();
@@ -3088,6 +3128,7 @@ impl ShellApp {
         self.bar_textures.retain(|key, _| {
             live_keys.contains(key) || key.starts_with("tray:") || key.starts_with("tray-i:")
         });
+        self.icon_failed.retain(|key| live_keys.contains(key));
         {
             let Some(bar) = self.bar.as_ref() else {
                 return;
@@ -3609,6 +3650,8 @@ impl ShellApp {
             }
             BarCmd::RestoreExplorerShell => {
                 self.hide_all_popouts(event_loop);
+                // restore_explorer_shell tears down desktop/SetShellWindow + work area
+                // before starting Explorer; then exit 42 stops the host loop.
                 crate::shell_swap::restore_explorer_shell();
                 if crate::shell_swap::pending_exit_code().is_some() {
                     event_loop.exit();
@@ -3664,6 +3707,10 @@ impl ShellApp {
                     self.settings.hide_native_taskbar != next.hide_native_taskbar;
                 let declutter_on = next.declutter_shell_hosts
                     && !self.settings.declutter_shell_hosts;
+                let indexer_on =
+                    next.slim_search_indexer && !self.settings.slim_search_indexer;
+                let indexer_off =
+                    !next.slim_search_indexer && self.settings.slim_search_indexer;
                 self.settings = next;
                 if auto_hide_changed {
                     self.auto_hide_revealed = false;
@@ -3678,6 +3725,11 @@ impl ShellApp {
                 }
                 if declutter_on {
                     crate::slim_hosts::apply_taskbar_declutter();
+                }
+                if indexer_on {
+                    crate::slim_hosts::apply_indexer_slim();
+                } else if indexer_off {
+                    crate::slim_hosts::restore_indexer();
                 }
                 self.persist_settings();
                 if hide_native_changed {
@@ -7751,6 +7803,15 @@ fn paint_settings_panel(ui: &mut egui::Ui, settings: &Settings) -> BarCmd {
                 .changed();
             changed |= ui
                 .checkbox(
+                    &mut draft.slim_search_indexer,
+                    loc::t(
+                        "Звузити індексатор WSearch (B5.5, потрібні права адміна)",
+                        "Slim WSearch indexer (B5.5, admin rights needed)",
+                    ),
+                )
+                .changed();
+            changed |= ui
+                .checkbox(
                     &mut draft.auto_hide,
                     loc::t("Автоматично приховувати панель", "Automatically hide the taskbar"),
                 )
@@ -9553,6 +9614,70 @@ fn suppress_window_flash(hwnd: HWND) {
 static FRAMELESS_WNDPROC_ORIG: std::sync::Mutex<Vec<(isize, isize)>> =
     std::sync::Mutex::new(Vec::new());
 
+/// Bar HWNDs expand inward for the magnify wave; that band must click-through to desktop.
+#[derive(Clone, Copy, Debug)]
+struct BarClickThrough {
+    edge: BarEdge,
+    overflow_px: i32,
+}
+
+static BAR_CLICK_THROUGH: std::sync::Mutex<Option<BarClickThrough>> = std::sync::Mutex::new(None);
+static BAR_HIT_HWNDS: std::sync::Mutex<Vec<isize>> = std::sync::Mutex::new(Vec::new());
+
+fn set_bar_click_through(edge: BarEdge, overflow_px: i32, hwnds: &[isize]) {
+    if let Ok(mut guard) = BAR_CLICK_THROUGH.lock() {
+        *guard = Some(BarClickThrough {
+            edge,
+            overflow_px: overflow_px.max(0),
+        });
+    }
+    if let Ok(mut guard) = BAR_HIT_HWNDS.lock() {
+        *guard = hwnds.to_vec();
+    }
+    // Wave band is HTTRANSPARENT → desktop receives drags there. Do not carve the
+    // full overflow out of icon layout (that left a huge dead strip under the bar).
+    // SPI work area already excludes the resting bar strip.
+    crate::desktop::set_bar_reserve(edge, 0);
+}
+
+fn bar_overflow_is_click_through(hwnd: HWND, screen_x: i32, screen_y: i32) -> bool {
+    let is_bar = BAR_HIT_HWNDS
+        .lock()
+        .map(|h| h.contains(&(hwnd.0 as isize)))
+        .unwrap_or(false);
+    if !is_bar {
+        return false;
+    }
+    let Some(band) = BAR_CLICK_THROUGH.lock().ok().and_then(|g| *g) else {
+        return false;
+    };
+    if band.overflow_px <= 0 {
+        return false;
+    }
+    unsafe {
+        let mut pt = POINT {
+            x: screen_x,
+            y: screen_y,
+        };
+        if !ScreenToClient(hwnd, &mut pt as *mut POINT).as_bool() {
+            return false;
+        }
+        let mut rc = RECT::default();
+        if GetClientRect(hwnd, &mut rc).is_err() {
+            return false;
+        }
+        let cw = rc.right - rc.left;
+        let ch = rc.bottom - rc.top;
+        match band.edge {
+            // expand_bar_inward grows client toward the work area; overflow is that inward strip.
+            BarEdge::Bottom => pt.y < band.overflow_px,
+            BarEdge::Top => pt.y > ch - band.overflow_px,
+            BarEdge::Left => pt.x > cw - band.overflow_px,
+            BarEdge::Right => pt.x < band.overflow_px,
+        }
+    }
+}
+
 unsafe extern "system" fn frameless_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -9571,6 +9696,14 @@ unsafe extern "system" fn frameless_wnd_proc(
     let Some(original) = original else {
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     };
+
+    if msg == WM_NCHITTEST {
+        let sx = (lparam.0 & 0xffff) as i16 as i32;
+        let sy = ((lparam.0 >> 16) & 0xffff) as i16 as i32;
+        if bar_overflow_is_click_through(hwnd, sx, sy) {
+            return LRESULT(HTTRANSPARENT as isize);
+        }
+    }
 
     let shellhook = crate::attention::shellhook_msg();
     if shellhook != 0 && msg == shellhook {

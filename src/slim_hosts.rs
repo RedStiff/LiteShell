@@ -2,14 +2,21 @@
 //! B5.1: Widgets / Feeds / Copilot.
 //! B5.3: hide taskbar Search UI (SearchHost).
 //! B5.4: independence from ShellHost XAML tray — soft-hide surfaces, keep binary.
+//! B5.5: optional WSearch indexer slim (opt-in Setting; needs admin for service change).
 
 use std::path::Path;
 
-use windows::core::{w, PWSTR};
+use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, MAX_PATH, TRUE};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE,
     REG_DWORD, REG_OPTION_NON_VOLATILE,
+};
+use windows::Win32::System::Services::{
+    ChangeServiceConfigW, CloseServiceHandle, ControlService, OpenSCManagerW, OpenServiceW,
+    StartServiceW, ENUM_SERVICE_TYPE, SC_MANAGER_CONNECT, SERVICE_AUTO_START, SERVICE_CHANGE_CONFIG,
+    SERVICE_CONTROL_STOP, SERVICE_DEMAND_START, SERVICE_ERROR, SERVICE_NO_CHANGE, SERVICE_QUERY_STATUS,
+    SERVICE_START, SERVICE_STATUS, SERVICE_STOP,
 };
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -89,7 +96,7 @@ fn apply_search_ui_block() {
 
 /// B5.4 — LiteShell owns NotifyIcon UI (B2). Never TerminateProcess / rename ShellHost.exe
 /// (Quick Settings / XAML islands may still need the binary). Soft-hide visible
-/// ShellHost top-level windows once; do **not** touch ShellExperienceHost.
+/// ShellHost top-level windows; do **not** touch ShellExperienceHost.
 fn apply_shellhost_independence() {
     // Marker for our own diagnostics / future rollback tooling.
     set_dword(
@@ -101,6 +108,11 @@ fn apply_shellhost_independence() {
     logutil::info(&format!(
         "slim_hosts: ShellHost independence (B2 NIM); soft-hid {hidden} window(s); binary kept"
     ));
+}
+
+/// Re-hide ShellHost surfaces that reappeared (safe on the UI reconcile tick).
+pub fn rehide_shellhost_surfaces() -> usize {
+    soft_hide_shellhost_windows()
 }
 
 fn soft_hide_shellhost_windows() -> usize {
@@ -164,6 +176,120 @@ fn process_basename(hwnd: HWND) -> String {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or(path)
+    }
+}
+
+/// B5.5 — narrow the Windows Search **indexer** (not SearchHost UI).
+/// Opt-in only. Stops `WSearch` and sets start type to demand-start when elevated;
+/// always applies light HKCU policies that cut cloud/web search load.
+pub fn apply_indexer_slim() {
+    apply_indexer_hkcu_policies();
+    match configure_wsearch(WsearchMode::Slim) {
+        Ok(msg) => logutil::info(&format!("slim_hosts: indexer slim — {msg}")),
+        Err(err) => logutil::info(&format!(
+            "slim_hosts: indexer slim — service change skipped ({err}); HKCU policies applied"
+        )),
+    }
+}
+
+/// Restore automatic WSearch start (best-effort) when the Setting is turned off.
+pub fn restore_indexer() {
+    match configure_wsearch(WsearchMode::Restore) {
+        Ok(msg) => logutil::info(&format!("slim_hosts: indexer restore — {msg}")),
+        Err(err) => logutil::info(&format!("slim_hosts: indexer restore failed: {err}")),
+    }
+}
+
+fn apply_indexer_hkcu_policies() {
+    // Reduce indexer / cloud search work without disabling the service binary.
+    set_dword(
+        w!("Software\\Policies\\Microsoft\\Windows\\Windows Search"),
+        w!("AllowCloudSearch"),
+        0,
+    );
+    set_dword(
+        w!("Software\\Policies\\Microsoft\\Windows\\Windows Search"),
+        w!("DisableWebSearch"),
+        1,
+    );
+    set_dword(
+        w!("Software\\Policies\\Microsoft\\Windows\\Windows Search"),
+        w!("ConnectedSearchUseWeb"),
+        0,
+    );
+    set_dword(
+        w!("Software\\Policies\\Microsoft\\Windows\\Windows Search"),
+        w!("AllowCortana"),
+        0,
+    );
+    set_dword(
+        w!("Software\\LiteShell\\SlimHosts"),
+        w!("IndexerSlim"),
+        1,
+    );
+}
+
+enum WsearchMode {
+    Slim,
+    Restore,
+}
+
+fn configure_wsearch(mode: WsearchMode) -> Result<&'static str, String> {
+    unsafe {
+        let scm = OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT)
+            .map_err(|e| format!("OpenSCManager: {e}"))?;
+        let access = SERVICE_QUERY_STATUS | SERVICE_STOP | SERVICE_START | SERVICE_CHANGE_CONFIG;
+        let svc = match OpenServiceW(scm, w!("WSearch"), access) {
+            Ok(h) => h,
+            Err(err) => {
+                let _ = CloseServiceHandle(scm);
+                return Err(format!("OpenService WSearch: {err}"));
+            }
+        };
+
+        let result = match mode {
+            WsearchMode::Slim => {
+                let mut status = SERVICE_STATUS::default();
+                let _ = ControlService(svc, SERVICE_CONTROL_STOP, &mut status);
+                ChangeServiceConfigW(
+                    svc,
+                    ENUM_SERVICE_TYPE(SERVICE_NO_CHANGE),
+                    SERVICE_DEMAND_START,
+                    SERVICE_ERROR(SERVICE_NO_CHANGE),
+                    PCWSTR::null(),
+                    PCWSTR::null(),
+                    None,
+                    PCWSTR::null(),
+                    PCWSTR::null(),
+                    PCWSTR::null(),
+                    PCWSTR::null(),
+                )
+                .map_err(|e| format!("ChangeServiceConfig DEMAND_START: {e}"))?;
+                Ok("WSearch stopped + DEMAND_START")
+            }
+            WsearchMode::Restore => {
+                ChangeServiceConfigW(
+                    svc,
+                    ENUM_SERVICE_TYPE(SERVICE_NO_CHANGE),
+                    SERVICE_AUTO_START,
+                    SERVICE_ERROR(SERVICE_NO_CHANGE),
+                    PCWSTR::null(),
+                    PCWSTR::null(),
+                    None,
+                    PCWSTR::null(),
+                    PCWSTR::null(),
+                    PCWSTR::null(),
+                    PCWSTR::null(),
+                )
+                .map_err(|e| format!("ChangeServiceConfig AUTO_START: {e}"))?;
+                let _ = StartServiceW(svc, None);
+                Ok("WSearch AUTO_START + StartService attempted")
+            }
+        };
+
+        let _ = CloseServiceHandle(svc);
+        let _ = CloseServiceHandle(scm);
+        result
     }
 }
 

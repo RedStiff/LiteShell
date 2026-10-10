@@ -92,7 +92,8 @@
 | Microsoft.ColorManagement | Appearance | launch |
 | Microsoft.FolderOptions | Programs | launch |
 | Microsoft.IndexingOptions | Programs | launch |
-| Microsoft.NotificationAreaIcons | Appearance | later |
+| Microsoft.NotificationAreaIcons | Appearance | launch |
+| Microsoft.Taskbar | Appearance | launch (+ native LiteShell Settings) |
 | Microsoft.WorkFolders | Network | launch |
 
 Запуск: `control.exe /name Microsoft.PowerOptions` (див. Learn). Не `SC_TASKLIST`.

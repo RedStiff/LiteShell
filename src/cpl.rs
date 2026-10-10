@@ -18,6 +18,8 @@ pub const ITEMS: &[CplItem] = &[
     CplItem { canonical: "Microsoft.Personalization", title: "Personalization", category: "Appearance" },
     CplItem { canonical: "Microsoft.Fonts", title: "Fonts", category: "Appearance" },
     CplItem { canonical: "Microsoft.ColorManagement", title: "Color Management", category: "Appearance" },
+    CplItem { canonical: "Microsoft.NotificationAreaIcons", title: "Notification Area Icons", category: "Appearance" },
+    CplItem { canonical: "Microsoft.Taskbar", title: "Taskbar and Navigation", category: "Appearance" },
     CplItem { canonical: "Microsoft.NetworkAndSharingCenter", title: "Network and Sharing Center", category: "Network" },
     CplItem { canonical: "Microsoft.InternetOptions", title: "Internet Options", category: "Network" },
     CplItem { canonical: "Microsoft.WindowsFirewall", title: "Windows Firewall", category: "Network" },

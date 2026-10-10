@@ -32,7 +32,7 @@
 
 ## Exit B1
 
-- [ ] Логін з Shell = host.cmd, лише LiteShell як shell UI
-- [ ] Panic restore повертає Explorer
-- [ ] RSS без shell-explorer зафіксовано (`measure-shell-rss.ps1`)
-- [ ] Не вмикати на основному профілі без перевіреного B0 panic
+- [x] Логін з Shell = host.cmd, лише LiteShell як shell UI (сесія 2026-10-10)
+- [ ] Panic restore повертає Explorer (ручна перевірка кнопки / скрипта)
+- [x] RSS без shell-explorer зафіксовано — **~354 MB** shell-ish (таблиця в [shell-replace-b0.md](./shell-replace-b0.md))
+- [ ] Не вмикати на основному профілі без перевіреного B0 panic *(вже на основному — rollback знати)*

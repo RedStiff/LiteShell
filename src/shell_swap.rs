@@ -1,7 +1,9 @@
 //! B0/B1: HKCU Winlogon Shell read/write, panic restore, opt-in LiteShell shell + host relaunch.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::ERROR_SUCCESS;
@@ -22,6 +24,9 @@ const HOST_FILE_NAME: &str = "liteshell-shell-host.cmd";
 pub const EXIT_RESTORE_EXPLORER: i32 = 42;
 
 static PENDING_EXIT: AtomicI32 = AtomicI32::new(0);
+/// Throttle for taskkill while LiteShell is registered Shell but Progman lingered.
+static LAST_EXPLORER_DISMISS_MS: AtomicU64 = AtomicU64::new(0);
+const EXPLORER_DISMISS_INTERVAL_MS: u64 = 2_500;
 
 fn wide_z(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -153,14 +158,55 @@ pub fn is_liteshell_shell_registered() -> bool {
     read_shell().is_some_and(|v| looks_like_liteshell_shell(&v))
 }
 
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// When LiteShell is the registered Winlogon Shell but Explorer still hosts Progman
+/// (leftover from panic restore / pre-logoff), stop explorer so B3 can own the desk.
+/// No-op in Cairo overlay mode (Shell still explorer.exe).
+pub fn dismiss_explorer_shell_if_needed() {
+    if !is_liteshell_shell_registered() {
+        return;
+    }
+    if !crate::desktop::progman_present() {
+        return;
+    }
+    let now = now_ms();
+    let last = LAST_EXPLORER_DISMISS_MS.load(Ordering::Relaxed);
+    if now.saturating_sub(last) < EXPLORER_DISMISS_INTERVAL_MS {
+        return;
+    }
+    LAST_EXPLORER_DISMISS_MS.store(now, Ordering::Relaxed);
+    logutil::info(
+        "shell_swap: LiteShell is Shell but Progman present — stopping explorer.exe for B3 desktop",
+    );
+    let _ = std::process::Command::new("taskkill")
+        .args(["/F", "/IM", "explorer.exe"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
 fn write_host_script(exe: &Path) -> Result<PathBuf, String> {
     let path = host_path();
     let exe_str = exe.to_string_lossy();
+    // Copy restore script next to host.cmd so exit-42 path works offline.
+    let restore_src = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/restore-explorer-shell.ps1");
+    let restore_dst = logutil::app_dir().join("restore-explorer-shell.ps1");
+    if restore_src.is_file() {
+        let _ = std::fs::copy(&restore_src, &restore_dst);
+    }
     let body = format!(
         r#"@echo off
 setlocal
 rem LiteShell B1 host: relaunch on crash; exit code {exit_code} restores Explorer.
 set "LITESHELL={exe}"
+set "RESTORE=%LOCALAPPDATA%\LiteShell\restore-explorer-shell.ps1"
 :loop
 if not exist "%LITESHELL%" (
   echo LiteShell binary missing: %LITESHELL%
@@ -172,8 +218,13 @@ if "%EC%"=="{exit_code}" goto restore
 timeout /t 2 /nobreak >nul
 goto loop
 :restore
-reg add "HKCU\Software\Microsoft\Windows NT\CurrentVersion\Winlogon" /v Shell /t REG_SZ /d explorer.exe /f >nul
-start "" explorer.exe
+if exist "%RESTORE%" (
+  powershell -NoProfile -ExecutionPolicy Bypass -File "%RESTORE%"
+) else (
+  reg add "HKCU\Software\Microsoft\Windows NT\CurrentVersion\Winlogon" /v Shell /t REG_SZ /d explorer.exe /f >nul
+  timeout /t 1 /nobreak >nul
+  start "" "%WINDIR%\explorer.exe"
+)
 exit /b 0
 "#,
         exe = exe_str,
@@ -197,9 +248,16 @@ pub fn set_liteshell_shell() -> Result<PathBuf, String> {
     Ok(host)
 }
 
-/// B0/B1 panic: Shell → explorer.exe, start Explorer; if we were custom shell, exit 42 for host.
+/// B0/B1 panic: tear down LiteShell surfaces, Shell → explorer.exe, exit 42.
+/// Explorer is started by **host.cmd after this process exits** — starting it while
+/// LiteShell still lives often yields a folder window without Progman (needs logoff).
 pub fn restore_explorer_shell() {
     let was_custom = is_custom_shell();
+
+    crate::desktop::shutdown_for_explorer_restore();
+    crate::work_area::restore();
+    crate::explorer_bar::show_native_taskbars();
+
     match write_shell(EXPLORER_SHELL) {
         Ok(()) => logutil::info("shell_swap: HKCU Winlogon Shell -> explorer.exe"),
         Err(err) => {
@@ -207,13 +265,16 @@ pub fn restore_explorer_shell() {
             return;
         }
     }
-    taskbar::open_uri("explorer.exe");
-    logutil::info("shell_swap: launched explorer.exe (panic restore)");
+
     if was_custom {
         PENDING_EXIT.store(EXIT_RESTORE_EXPLORER, Ordering::SeqCst);
         logutil::info(&format!(
-            "shell_swap: pending process exit {EXIT_RESTORE_EXPLORER} (host stop)"
+            "shell_swap: pending exit {EXIT_RESTORE_EXPLORER} — host will start Explorer/Progman"
         ));
+    } else {
+        // Not under host.cmd — best-effort launch (may still need sign-out if slot stuck).
+        taskbar::open_uri("explorer.exe");
+        logutil::info("shell_swap: launched explorer.exe (no host handoff)");
     }
 }
 

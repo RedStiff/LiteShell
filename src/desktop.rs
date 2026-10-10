@@ -1,47 +1,73 @@
 //! B3: own desktop surface when Explorer `Progman` is absent (full shell swap).
 //! In Cairo overlay mode Progman stays — this module stays dormant.
 
+use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
-use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use serde::{Deserialize, Serialize};
+use windows::core::{w, Interface, PCWSTR};
+use windows::Win32::Foundation::{COLORREF, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, CreateSolidBrush, DeleteDC,
-    DeleteObject, EndPaint, FillRect, GetStockObject, InvalidateRect, SelectObject, SetBkMode,
-    SetTextColor, StretchBlt, TextOutW, UpdateWindow, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-    BLACK_BRUSH, DIB_RGB_COLORS, HBRUSH, HDC, PAINTSTRUCT, SRCCOPY, TRANSPARENT,
+    DeleteObject, EndPaint, FillRect, FrameRect, GetStockObject, InvalidateRect, SelectObject,
+    SetBkMode, SetTextColor, StretchBlt, TextOutW, UpdateWindow, BITMAPINFO, BITMAPINFOHEADER,
+    BI_RGB, BLACK_BRUSH, DIB_RGB_COLORS, HBRUSH, HDC, PAINTSTRUCT, SRCCOPY, TRANSPARENT,
+};
+use windows::Win32::System::Com::{CoCreateInstance, IPersistFile, CLSCTX_INPROC_SERVER};
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Ole::CF_HDROP;
 use windows::Win32::System::Threading::GetCurrentProcessId;
-use windows::Win32::UI::Shell::FOLDERID_Desktop;
+use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
+use windows::Win32::UI::Shell::{
+    DragQueryFileW, FOLDERID_Desktop, HDROP, IShellLinkW, ShellLink,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     EnumWindows, FindWindowW, GetClassNameW, GetClientRect, GetCursorPos, GetSystemMetrics,
     GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
     IsWindow, IsWindowVisible, LoadCursorW, RegisterClassW, SetForegroundWindow, SetWindowPos,
-    ShowWindow, SystemParametersInfoW, TrackPopupMenu, GWL_EXSTYLE, HWND_BOTTOM, IDC_ARROW,
-    MF_POPUP, MF_SEPARATOR, MF_STRING, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-    SM_YVIRTUALSCREEN, SPI_GETDESKWALLPAPER, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_MINIMIZE,
-    SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, TPM_LEFTALIGN,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK, WM_PAINT,
-    WM_RBUTTONUP, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+    ShowWindow, SystemParametersInfoW, TrackPopupMenu, CS_DBLCLKS, GWL_EXSTYLE, HWND_BOTTOM,
+    IDC_ARROW, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, SM_CXVIRTUALSCREEN,
+    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SPI_GETDESKWALLPAPER,
+    SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_FORCEMINIMIZE, SW_HIDE,
+    SW_RESTORE, SW_SHOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, TPM_LEFTALIGN, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, WM_COMMAND, WM_DESTROY, WM_DISPLAYCHANGE, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_SETTINGCHANGE, WNDCLASSW,
+    WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 use crate::icons;
 use crate::logutil;
+use crate::settings::BarEdge;
 use crate::taskbar;
 
 const CLASS: windows::core::PCWSTR = w!("LiteShellDesktop");
 const ICON_PX: i32 = 48;
 const CELL_PX: i32 = 80;
 const PAD_PX: i32 = 16;
+const DRAG_THRESHOLD_PX: i32 = 4;
+const SETTING_CHANGE_MIN_INTERVAL: Duration = Duration::from_secs(2);
+const LAYOUT_FILE: &str = "desktop-layout.json";
+
+// user32 SetShellWindow — not wrapped in windows 0.61; required so clicks hit our desktop.
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn SetShellWindow(hwnd: HWND) -> windows::core::BOOL;
+}
 
 const CMD_REFRESH: u32 = 1;
 const CMD_NEW_FOLDER: u32 = 2;
 const CMD_DISPLAY: u32 = 3;
 const CMD_OPEN: u32 = 4;
+const CMD_PASTE: u32 = 5;
+const CMD_NEW_SHORTCUT: u32 = 6;
 
 static DESKTOP_HWND: AtomicIsize = AtomicIsize::new(0);
 static LAST_SYNC_LOG: AtomicU32 = AtomicU32::new(u32::MAX);
@@ -53,11 +79,36 @@ pub struct DesktopItem {
     pub is_dir: bool,
 }
 
+struct DragState {
+    path: PathBuf,
+    grab_dx: i32,
+    grab_dy: i32,
+    start: (i32, i32),
+    moved: bool,
+}
+
 struct DesktopState {
     items: Vec<DesktopItem>,
     wallpaper: Option<PathBuf>,
     /// Cached wallpaper as 32bpp BGRA for BitBlt (w, h, pixels).
     wallpaper_bgra: Option<(i32, i32, Vec<u8>)>,
+    /// Per-path icon BGRA cache (ICON_PX).
+    icon_bgra: HashMap<PathBuf, Vec<u8>>,
+    /// Icon top-left in desktop client coords (keyed by full path).
+    positions: HashMap<String, (i32, i32)>,
+    /// Layout area in client coords (excludes taskbar / work-area chrome).
+    work_client: RECT,
+    selected: Option<PathBuf>,
+    drag: Option<DragState>,
+    last_setting_refresh: Option<Instant>,
+    /// Extra inset beyond SPI work area: bar HWND expands inward by this many px (wave).
+    bar_edge: BarEdge,
+    bar_overflow_px: i32,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct LayoutFile {
+    positions: HashMap<String, [i32; 2]>,
 }
 
 fn state() -> &'static Mutex<DesktopState> {
@@ -67,8 +118,44 @@ fn state() -> &'static Mutex<DesktopState> {
             items: Vec::new(),
             wallpaper: None,
             wallpaper_bgra: None,
+            icon_bgra: HashMap::new(),
+            positions: load_layout(),
+            work_client: RECT {
+                left: PAD_PX,
+                top: PAD_PX,
+                right: 1920,
+                bottom: 1080,
+            },
+            selected: None,
+            drag: None,
+            last_setting_refresh: None,
+            bar_edge: BarEdge::Bottom,
+            bar_overflow_px: 0,
         })
     })
+}
+
+/// Optional extra inset beyond SPI work area (resting bar already excluded by SPI).
+/// Wave overflow must stay 0 here — click-through on the bar HWND covers that band.
+pub fn set_bar_reserve(edge: BarEdge, overflow_px: i32) {
+    let overflow_px = overflow_px.max(0);
+    let mut changed = false;
+    if let Ok(mut guard) = state().lock() {
+        if guard.bar_edge != edge || guard.bar_overflow_px != overflow_px {
+            guard.bar_edge = edge;
+            guard.bar_overflow_px = overflow_px;
+            changed = true;
+        }
+    }
+    if changed {
+        if let Some(h) = hwnd() {
+            update_work_client(h);
+            refresh_content(true);
+        }
+        logutil::info(&format!(
+            "desktop B3: bar reserve edge={edge:?} overflow_px={overflow_px}"
+        ));
+    }
 }
 
 pub fn hwnd() -> Option<HWND> {
@@ -87,9 +174,21 @@ pub fn hwnd() -> Option<HWND> {
 
 pub fn progman_present() -> bool {
     unsafe {
-        FindWindowW(w!("Progman"), PCWSTR::null())
+        if FindWindowW(w!("Progman"), PCWSTR::null())
             .ok()
             .is_some_and(|h| !h.0.is_null())
+        {
+            return true;
+        }
+        // Fallback: some sessions keep a live Progman as GetShellWindow even when
+        // FindWindow briefly fails during explorer teardown.
+        let shell = windows::Win32::UI::WindowsAndMessaging::GetShellWindow();
+        if shell.0.is_null() || !IsWindow(Some(shell)).as_bool() {
+            return false;
+        }
+        let mut class = [0u16; 64];
+        let n = GetClassNameW(shell, &mut class);
+        n > 0 && String::from_utf16_lossy(&class[..n as usize]) == "Progman"
     }
 }
 
@@ -151,8 +250,16 @@ pub fn list_items() -> Vec<DesktopItem> {
 
 /// Create / destroy / refresh the surface. Safe to call from the UI tick.
 pub fn sync() {
+    // Registered Shell + leftover Progman (Explorer started while Shell=LiteShell).
+    crate::shell_swap::dismiss_explorer_shell_if_needed();
     if should_own() {
         ensure_surface();
+        if let Some(h) = hwnd() {
+            update_work_client(h);
+            // Claim shell slot so Win+E folder explorer does not recreate Progman.
+            // Handoff clears this by destroying our HWND then exiting before Explorer starts.
+            claim_shell_window(h);
+        }
         refresh_content(false);
     } else {
         destroy_surface();
@@ -163,22 +270,40 @@ pub fn sync() {
     }
 }
 
+fn claim_shell_window(hwnd: HWND) {
+    unsafe {
+        let current = windows::Win32::UI::WindowsAndMessaging::GetShellWindow();
+        if !current.0.is_null() && current.0 == hwnd.0 {
+            return;
+        }
+        if !current.0.is_null() && IsWindow(Some(current)).as_bool() {
+            // Live foreign shell window — dismiss_explorer_shell_if_needed handles Progman.
+            return;
+        }
+        let ok = SetShellWindow(hwnd).as_bool();
+        logutil::info(&format!(
+            "desktop B3: SetShellWindow({:?}) ok={ok}",
+            hwnd.0
+        ));
+    }
+}
+
 pub fn show_desktop() {
     if let Some(h) = hwnd() {
-        // Own desktop (no Progman): minimize other apps, keep our PID windows.
+        // Own desktop: minimize apps (no animation ghosts), focus wallpaper surface.
+        // Never un-hide LiteShell popouts — that created empty "halo" frames over the desk.
         minimize_foreign_windows();
         unsafe {
             let _ = SetForegroundWindow(h);
             let _ = ShowWindow(h, SW_SHOW);
         }
-        restore_our_windows();
+        restore_bar_windows_only();
         logutil::info("desktop B3: show_desktop focused own surface");
     } else {
-        // Explorer still owns the desktop — use Shell ToggleDesktop, then un-minimize us.
-        // Never EnumWindows-minimize first: winit bars are class "Window Class", not LiteShell*.
+        // Explorer owns the desktop — ToggleDesktop; keep only our bar visible.
         taskbar::toggle_desktop_shell();
-        restore_our_windows();
-        logutil::info("desktop: Win+D via Explorer ToggleDesktop; restored LiteShell windows");
+        restore_bar_windows_only();
+        logutil::info("desktop: Win+D via Explorer ToggleDesktop; restored bar only");
     }
 }
 
@@ -189,6 +314,7 @@ fn ensure_surface() {
     unsafe {
         let instance = GetModuleHandleW(None).unwrap_or_default();
         let wc = WNDCLASSW {
+            style: CS_DBLCLKS,
             lpfnWndProc: Some(desktop_wndproc),
             hInstance: instance.into(),
             lpszClassName: CLASS,
@@ -203,8 +329,9 @@ fn ensure_surface() {
         let w = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1);
         let h = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1);
 
+        // Shell desktop: must accept activation for clicks. TOOLWINDOW hides from Alt-Tab.
         let created = CreateWindowExW(
-            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            WS_EX_TOOLWINDOW,
             CLASS,
             w!("LiteShell Desktop"),
             WS_POPUP,
@@ -220,17 +347,10 @@ fn ensure_surface() {
         match created {
             Ok(hwnd) if !hwnd.0.is_null() => {
                 DESKTOP_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
-                let _ = SetWindowPos(
-                    hwnd,
-                    Some(HWND_BOTTOM),
-                    x,
-                    y,
-                    w,
-                    h,
-                    SWP_SHOWWINDOW | SWP_NOACTIVATE,
-                );
+                pin_desktop_zorder(hwnd);
                 let _ = ShowWindow(hwnd, SW_SHOW);
                 let _ = UpdateWindow(hwnd);
+                update_work_client(hwnd);
                 logutil::info(&format!(
                     "desktop B3: surface hwnd={:?} {}x{} @ {},{}",
                     hwnd.0, w, h, x, y
@@ -241,9 +361,28 @@ fn ensure_surface() {
     }
 }
 
+fn pin_desktop_zorder(hwnd: HWND) {
+    unsafe {
+        let x = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let y = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        let w = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1);
+        let h = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1);
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_BOTTOM),
+            x,
+            y,
+            w,
+            h,
+            SWP_SHOWWINDOW | SWP_NOACTIVATE,
+        );
+    }
+}
+
 fn destroy_surface() {
     if let Some(h) = hwnd() {
         unsafe {
+            let _ = ReleaseCapture();
             let _ = ShowWindow(h, SW_HIDE);
             let _ = DestroyWindow(h);
         }
@@ -252,17 +391,59 @@ fn destroy_surface() {
     }
 }
 
+/// Panic / B1 rollback: destroy our wallpaper surface before the process exits.
+/// Explorer must be started **after** this process dies (host.cmd) so it can
+/// create Progman. Destroying our HWND releases SetShellWindow; do not start
+/// Explorer while this process still holds the slot.
+pub fn shutdown_for_explorer_restore() {
+    let had = hwnd();
+    if let Some(h) = had {
+        unsafe {
+            let shell = windows::Win32::UI::WindowsAndMessaging::GetShellWindow();
+            if !shell.0.is_null() && shell.0 == h.0 {
+                let _ = SetShellWindow(HWND::default());
+            }
+        }
+    }
+    destroy_surface();
+    pump_ui_messages_briefly();
+    unsafe {
+        let shell = windows::Win32::UI::WindowsAndMessaging::GetShellWindow();
+        if !shell.0.is_null() && !IsWindow(Some(shell)).as_bool() {
+            let _ = SetShellWindow(HWND::default());
+        }
+        let after = windows::Win32::UI::WindowsAndMessaging::GetShellWindow();
+        logutil::info(&format!(
+            "desktop B3: restore handoff had_surface={} GetShellWindow_after={:?}",
+            had.is_some(),
+            after.0
+        ));
+    }
+}
+
+fn pump_ui_messages_briefly() {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, PeekMessageW, TranslateMessage, MSG, PM_REMOVE, WM_QUIT,
+    };
+    unsafe {
+        let mut msg = MSG::default();
+        for _ in 0..32 {
+            if !PeekMessageW(&mut msg as *mut MSG, None, 0, 0, PM_REMOVE).as_bool() {
+                break;
+            }
+            if msg.message == WM_QUIT {
+                break;
+            }
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
 fn refresh_content(force_repaint: bool) {
     let wall = wallpaper_path();
     let items = list_items();
-    let fingerprint = (items.len() as u32)
-        .wrapping_mul(31)
-        .wrapping_add(
-            wall
-                .as_ref()
-                .map(|p| p.to_string_lossy().len() as u32)
-                .unwrap_or(0),
-        );
+    let fingerprint = items_fingerprint(&items, wall.as_ref());
     let changed = LAST_SYNC_LOG.swap(fingerprint, Ordering::Relaxed) != fingerprint;
 
     if let Ok(mut guard) = state().lock() {
@@ -271,11 +452,26 @@ fn refresh_content(force_repaint: bool) {
             guard.wallpaper = wall.clone();
             guard.wallpaper_bgra = wall.as_ref().and_then(|p| load_wallpaper_bgra(p));
         }
+        // Drop icon cache entries for removed paths.
+        guard
+            .icon_bgra
+            .retain(|path, _| items.iter().any(|item| &item.path == path));
+        let live_keys: Vec<String> = items
+            .iter()
+            .map(|item| item.path.to_string_lossy().into_owned())
+            .collect();
+        guard.positions.retain(|key, _| live_keys.iter().any(|k| k == key));
+        ensure_default_positions(&mut guard, &items);
+        if let Some(sel) = guard.selected.as_ref() {
+            if !items.iter().any(|item| &item.path == sel) {
+                guard.selected = None;
+            }
+        }
         guard.items = items;
     }
     if (changed || force_repaint) && let Some(h) = hwnd() {
         unsafe {
-            let _ = InvalidateRect(Some(h), None, true);
+            let _ = InvalidateRect(Some(h), None, false);
         }
         if changed {
             logutil::info(&format!(
@@ -288,6 +484,20 @@ fn refresh_content(force_repaint: bool) {
             ));
         }
     }
+}
+
+fn items_fingerprint(items: &[DesktopItem], wall: Option<&PathBuf>) -> u32 {
+    let mut h = items.len() as u32;
+    for item in items {
+        for b in item.path.to_string_lossy().as_bytes() {
+            h = h.wrapping_mul(16777619) ^ u32::from(*b);
+        }
+        h = h.wrapping_add(if item.is_dir { 1 } else { 0 });
+    }
+    if let Some(wall) = wall {
+        h = h.wrapping_mul(31).wrapping_add(wall.to_string_lossy().len() as u32);
+    }
+    h
 }
 
 fn load_wallpaper_bgra(path: &Path) -> Option<(i32, i32, Vec<u8>)> {
@@ -311,28 +521,167 @@ fn load_wallpaper_bgra(path: &Path) -> Option<(i32, i32, Vec<u8>)> {
     Some((w, h, bgra))
 }
 
+fn primary_work_area_screen() -> RECT {
+    let mut rect = RECT::default();
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            Some(&mut rect as *mut RECT as *mut core::ffi::c_void),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    };
+    if ok.is_err() {
+        unsafe {
+            let x = GetSystemMetrics(SM_XVIRTUALSCREEN);
+            let y = GetSystemMetrics(SM_YVIRTUALSCREEN);
+            let w = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1);
+            let h = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1);
+            return RECT {
+                left: x,
+                top: y,
+                right: x + w,
+                bottom: y + h,
+            };
+        }
+    }
+    rect
+}
+
+fn update_work_client(hwnd: HWND) {
+    let screen = primary_work_area_screen();
+    let origin_x = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
+    let origin_y = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
+    let mut client = RECT {
+        left: screen.left - origin_x,
+        top: screen.top - origin_y,
+        right: screen.right - origin_x,
+        bottom: screen.bottom - origin_y,
+    };
+    // Keep a small pad so icons never sit flush under the bar edge.
+    client.left += PAD_PX;
+    client.top += PAD_PX;
+    client.right = client.right.saturating_sub(PAD_PX);
+    client.bottom = client.bottom.saturating_sub(PAD_PX);
+
+    // Optional extra inset (normally 0). Wave zone stays usable via HTTRANSPARENT.
+    let (edge, overflow) = state()
+        .lock()
+        .map(|g| (g.bar_edge, g.bar_overflow_px))
+        .unwrap_or((BarEdge::Bottom, 0));
+    if overflow > 0 {
+        match edge {
+            BarEdge::Bottom => {
+                client.bottom = (client.bottom - overflow).max(client.top + CELL_PX)
+            }
+            BarEdge::Top => client.top = (client.top + overflow).min(client.bottom - CELL_PX),
+            BarEdge::Left => client.left = (client.left + overflow).min(client.right - CELL_PX),
+            BarEdge::Right => {
+                client.right = (client.right - overflow).max(client.left + CELL_PX)
+            }
+        }
+    }
+
+    if client.right <= client.left + CELL_PX {
+        client.right = client.left + CELL_PX * 4;
+    }
+    if client.bottom <= client.top + CELL_PX {
+        client.bottom = client.top + CELL_PX * 4;
+    }
+    if let Ok(mut guard) = state().lock() {
+        if guard.work_client != client {
+            guard.work_client = client;
+            // Clamp stored positions into the new work area.
+            for pos in guard.positions.values_mut() {
+                *pos = clamp_pos(*pos, &client);
+            }
+            unsafe {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+        }
+    }
+}
+
+fn clamp_pos(pos: (i32, i32), work: &RECT) -> (i32, i32) {
+    let max_x = (work.right - CELL_PX).max(work.left);
+    let max_y = (work.bottom - CELL_PX).max(work.top);
+    (pos.0.clamp(work.left, max_x), pos.1.clamp(work.top, max_y))
+}
+
+fn ensure_default_positions(guard: &mut DesktopState, items: &[DesktopItem]) {
+    let work = guard.work_client;
+    let cols = ((work.right - work.left) / CELL_PX).max(1);
+    let mut slot = 0i32;
+    for item in items {
+        let key = item.path.to_string_lossy().into_owned();
+        if guard.positions.contains_key(&key) {
+            continue;
+        }
+        let col = slot % cols;
+        let row = slot / cols;
+        let pos = (
+            work.left + col * CELL_PX,
+            work.top + row * CELL_PX,
+        );
+        guard.positions.insert(key, clamp_pos(pos, &work));
+        slot += 1;
+    }
+}
+
+fn layout_path() -> PathBuf {
+    logutil::app_dir().join(LAYOUT_FILE)
+}
+
+fn load_layout() -> HashMap<String, (i32, i32)> {
+    let Ok(bytes) = std::fs::read(layout_path()) else {
+        return HashMap::new();
+    };
+    let Ok(file) = serde_json::from_slice::<LayoutFile>(&bytes) else {
+        return HashMap::new();
+    };
+    file.positions
+        .into_iter()
+        .map(|(k, v)| (k, (v[0], v[1])))
+        .collect()
+}
+
+fn save_layout(positions: &HashMap<String, (i32, i32)>) {
+    let file = LayoutFile {
+        positions: positions
+            .iter()
+            .map(|(k, (x, y))| (k.clone(), [*x, *y]))
+            .collect(),
+    };
+    let path = layout_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(&file) {
+        let _ = std::fs::write(path, json);
+    }
+}
+
+fn item_position(guard: &DesktopState, item: &DesktopItem) -> (i32, i32) {
+    let key = item.path.to_string_lossy();
+    guard
+        .positions
+        .get(key.as_ref())
+        .copied()
+        .unwrap_or((guard.work_client.left, guard.work_client.top))
+}
+
 fn item_at(x: i32, y: i32) -> Option<DesktopItem> {
     let Ok(guard) = state().lock() else {
         return None;
     };
-    let cols = ((client_width().saturating_sub(PAD_PX)) / CELL_PX).max(1);
-    let col = (x - PAD_PX) / CELL_PX;
-    let row = (y - PAD_PX) / CELL_PX;
-    if col < 0 || row < 0 {
-        return None;
+    // Topmost in z-paint order = last in list wins for overlap; walk reverse.
+    for item in guard.items.iter().rev() {
+        let (ix, iy) = item_position(&guard, item);
+        if x >= ix && x < ix + CELL_PX && y >= iy && y < iy + CELL_PX {
+            return Some(item.clone());
+        }
     }
-    let index = (row * cols + col) as usize;
-    guard.items.get(index).cloned()
-}
-
-fn client_width() -> i32 {
-    hwnd()
-        .and_then(|h| {
-            let mut rc = RECT::default();
-            unsafe { GetClientRect(h, &mut rc) }.ok()?;
-            Some(rc.right - rc.left)
-        })
-        .unwrap_or(1920)
+    None
 }
 
 unsafe extern "system" fn desktop_wndproc(
@@ -344,6 +693,24 @@ unsafe extern "system" fn desktop_wndproc(
     match msg {
         WM_PAINT => {
             paint(hwnd);
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN => {
+            let x = (lparam.0 & 0xffff) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xffff) as i16 as i32;
+            on_lbutton_down(hwnd, x, y);
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            let x = (lparam.0 & 0xffff) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xffff) as i16 as i32;
+            on_mouse_move(hwnd, x, y);
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            let x = (lparam.0 & 0xffff) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xffff) as i16 as i32;
+            on_lbutton_up(hwnd, x, y);
             LRESULT(0)
         }
         WM_LBUTTONDBLCLK => {
@@ -358,7 +725,37 @@ unsafe extern "system" fn desktop_wndproc(
             let x = (lparam.0 & 0xffff) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xffff) as i16 as i32;
             let hit = item_at(x, y);
+            if let Some(item) = hit.as_ref() {
+                if let Ok(mut guard) = state().lock() {
+                    guard.selected = Some(item.path.clone());
+                }
+            }
             show_context_menu(hwnd, hit.as_ref());
+            LRESULT(0)
+        }
+        WM_DISPLAYCHANGE => {
+            resize_to_virtual_screen(hwnd);
+            update_work_client(hwnd);
+            pin_desktop_zorder(hwnd);
+            refresh_content(true);
+            LRESULT(0)
+        }
+        WM_SETTINGCHANGE => {
+            let mut allow = true;
+            if let Ok(mut guard) = state().lock() {
+                if let Some(last) = guard.last_setting_refresh {
+                    if last.elapsed() < SETTING_CHANGE_MIN_INTERVAL {
+                        allow = false;
+                    }
+                }
+                if allow {
+                    guard.last_setting_refresh = Some(Instant::now());
+                }
+            }
+            if allow {
+                update_work_client(hwnd);
+                refresh_content(true);
+            }
             LRESULT(0)
         }
         WM_COMMAND => {
@@ -376,6 +773,87 @@ unsafe extern "system" fn desktop_wndproc(
     }
 }
 
+fn on_lbutton_down(hwnd: HWND, x: i32, y: i32) {
+    unsafe {
+        let _ = SetForegroundWindow(hwnd);
+        let _ = SetCapture(hwnd);
+    }
+    let hit = item_at(x, y);
+    if let Ok(mut guard) = state().lock() {
+        match hit {
+            Some(item) => {
+                let (ix, iy) = item_position(&guard, &item);
+                guard.selected = Some(item.path.clone());
+                guard.drag = Some(DragState {
+                    path: item.path,
+                    grab_dx: x - ix,
+                    grab_dy: y - iy,
+                    start: (x, y),
+                    moved: false,
+                });
+            }
+            None => {
+                guard.selected = None;
+                guard.drag = None;
+            }
+        }
+    }
+    unsafe {
+        let _ = InvalidateRect(Some(hwnd), None, false);
+    }
+}
+
+fn on_mouse_move(hwnd: HWND, x: i32, y: i32) {
+    let mut dirty = false;
+    if let Ok(mut guard) = state().lock() {
+        let Some(drag) = guard.drag.as_mut() else {
+            return;
+        };
+        if !drag.moved {
+            let dx = (x - drag.start.0).abs();
+            let dy = (y - drag.start.1).abs();
+            if dx < DRAG_THRESHOLD_PX && dy < DRAG_THRESHOLD_PX {
+                return;
+            }
+            drag.moved = true;
+        }
+        let key = drag.path.to_string_lossy().into_owned();
+        let grab_dx = drag.grab_dx;
+        let grab_dy = drag.grab_dy;
+        let work = guard.work_client;
+        let pos = clamp_pos((x - grab_dx, y - grab_dy), &work);
+        guard.positions.insert(key, pos);
+        dirty = true;
+    }
+    if dirty {
+        unsafe {
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+    }
+}
+
+fn on_lbutton_up(hwnd: HWND, _x: i32, _y: i32) {
+    unsafe {
+        let _ = ReleaseCapture();
+    }
+    let mut save = false;
+    if let Ok(mut guard) = state().lock() {
+        if let Some(drag) = guard.drag.take() {
+            if drag.moved {
+                save = true;
+            }
+        }
+        if save {
+            save_layout(&guard.positions);
+        }
+    }
+    if save {
+        unsafe {
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+    }
+}
+
 fn paint(hwnd: HWND) {
     unsafe {
         let mut ps = PAINTSTRUCT::default();
@@ -390,29 +868,44 @@ fn paint(hwnd: HWND) {
             if let Some((ww, wh, pixels)) = guard.wallpaper_bgra.as_ref() {
                 blit_bgra(hdc, cw, ch, *ww, *wh, pixels);
             } else {
-                let brush = CreateSolidBrush(windows::Win32::Foundation::COLORREF(0x0020_2018));
+                let brush = CreateSolidBrush(COLORREF(0x0020_2018));
                 let _ = FillRect(hdc, &rc, brush);
                 let _ = DeleteObject(brush.into());
             }
         }
 
         let _ = SetBkMode(hdc, TRANSPARENT);
-        let _ = SetTextColor(hdc, windows::Win32::Foundation::COLORREF(0x00FF_FFFF));
+        let _ = SetTextColor(hdc, COLORREF(0x00FF_FFFF));
 
-        if let Ok(guard) = state().lock() {
-            let cols = ((cw - PAD_PX) / CELL_PX).max(1);
-            for (i, item) in guard.items.iter().enumerate() {
-                let col = (i as i32) % cols;
-                let row = (i as i32) / cols;
-                let cx = PAD_PX + col * CELL_PX;
-                let cy = PAD_PX + row * CELL_PX;
-                draw_item_icon(hdc, item, cx, cy);
+        if let Ok(mut guard) = state().lock() {
+            let selected = guard.selected.clone();
+            let items: Vec<DesktopItem> = guard.items.clone();
+            for item in &items {
+                let (cx, cy) = item_position(&guard, item);
+                if selected.as_ref() == Some(&item.path) {
+                    draw_selection(hdc, cx, cy);
+                }
+                draw_item_icon(hdc, &mut guard, item, cx, cy);
                 let label = truncate_label(&item.name, 12);
                 let wide: Vec<u16> = label.encode_utf16().chain(std::iter::once(0)).collect();
                 let _ = TextOutW(hdc, cx, cy + ICON_PX + 4, &wide[..wide.len() - 1]);
             }
         }
         let _ = EndPaint(hwnd, &ps);
+    }
+}
+
+fn draw_selection(hdc: HDC, x: i32, y: i32) {
+    unsafe {
+        let rect = RECT {
+            left: x,
+            top: y,
+            right: x + CELL_PX - 4,
+            bottom: y + CELL_PX - 4,
+        };
+        let brush = CreateSolidBrush(COLORREF(0x00C0_A060));
+        let _ = FrameRect(hdc, &rect, brush);
+        let _ = DeleteObject(brush.into());
     }
 }
 
@@ -450,27 +943,34 @@ fn blit_bgra(hdc: HDC, cw: i32, ch: i32, ww: i32, wh: i32, pixels: &[u8]) {
     }
 }
 
-fn draw_item_icon(hdc: HDC, item: &DesktopItem, x: i32, y: i32) {
-    let Some(rgba) = icons::rgba_from_path(&item.path, ICON_PX) else {
-        return;
-    };
-    // rgba is top-down RGBA; convert to bottom-up BGRA for DIB.
-    let w = ICON_PX;
-    let h = ICON_PX;
-    let mut bgra = Vec::with_capacity((w * h * 4) as usize);
-    for row in (0..h).rev() {
-        for col in 0..w {
-            let i = ((row * w + col) * 4) as usize;
-            if i + 3 >= rgba.len() {
-                bgra.extend_from_slice(&[0, 0, 0, 0]);
-            } else {
-                bgra.push(rgba[i + 2]);
-                bgra.push(rgba[i + 1]);
-                bgra.push(rgba[i]);
-                bgra.push(rgba[i + 3]);
+fn draw_item_icon(hdc: HDC, guard: &mut DesktopState, item: &DesktopItem, x: i32, y: i32) {
+    let bgra = if let Some(cached) = guard.icon_bgra.get(&item.path) {
+        cached.clone()
+    } else {
+        let Some(rgba) = icons::rgba_from_path(&item.path, ICON_PX) else {
+            return;
+        };
+        let w = ICON_PX;
+        let h = ICON_PX;
+        let mut bgra = Vec::with_capacity((w * h * 4) as usize);
+        for row in (0..h).rev() {
+            for col in 0..w {
+                let i = ((row * w + col) * 4) as usize;
+                if i + 3 >= rgba.len() {
+                    bgra.extend_from_slice(&[0, 0, 0, 0]);
+                } else {
+                    bgra.push(rgba[i + 2]);
+                    bgra.push(rgba[i + 1]);
+                    bgra.push(rgba[i]);
+                    bgra.push(rgba[i + 3]);
+                }
             }
         }
-    }
+        guard.icon_bgra.insert(item.path.clone(), bgra.clone());
+        bgra
+    };
+    let w = ICON_PX;
+    let h = ICON_PX;
     unsafe {
         let mem = CreateCompatibleDC(Some(hdc));
         let info = BITMAPINFO {
@@ -522,10 +1022,17 @@ fn show_context_menu(hwnd: HWND, hit: Option<&DesktopItem>) {
             let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN as usize, w!("Open"));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         }
+        let paste_flags = if clipboard_has_files() {
+            MF_STRING
+        } else {
+            MF_STRING | MF_GRAYED
+        };
+        let _ = AppendMenuW(menu, paste_flags, CMD_PASTE as usize, w!("Paste"));
         let _ = AppendMenuW(menu, MF_STRING, CMD_REFRESH as usize, w!("Refresh"));
         let new_menu = CreatePopupMenu().ok();
         if let Some(sub) = new_menu {
             let _ = AppendMenuW(sub, MF_STRING, CMD_NEW_FOLDER as usize, w!("Folder"));
+            let _ = AppendMenuW(sub, MF_STRING, CMD_NEW_SHORTCUT as usize, w!("Shortcut"));
             let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, w!("New"));
         }
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
@@ -563,25 +1070,196 @@ fn show_context_menu(hwnd: HWND, hit: Option<&DesktopItem>) {
 fn handle_command(cmd: u32) {
     match cmd {
         CMD_REFRESH => refresh_content(true),
+        CMD_PASTE => paste_clipboard_files(),
         CMD_NEW_FOLDER => {
             if let Some(root) = desktop_folder() {
-                let mut path = root.join("New folder");
-                let mut n = 2;
-                while path.exists() {
-                    path = root.join(format!("New folder ({n})"));
-                    n += 1;
-                }
+                let path = unique_child_path(&root, "New folder", None);
                 if std::fs::create_dir(&path).is_ok() {
                     logutil::info(&format!("desktop B3: created {}", path.display()));
                     refresh_content(true);
                 }
             }
         }
+        CMD_NEW_SHORTCUT => create_new_shortcut(),
         CMD_DISPLAY => {
             let _ = taskbar::shell_execute_open("ms-settings:display");
         }
         _ => {}
     }
+}
+
+fn resize_to_virtual_screen(hwnd: HWND) {
+    unsafe {
+        let x = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let y = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        let w = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1);
+        let h = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1);
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            x,
+            y,
+            w,
+            h,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+    }
+}
+
+fn clipboard_has_files() -> bool {
+    unsafe { IsClipboardFormatAvailable(CF_HDROP.0 as u32).is_ok() }
+}
+
+fn paste_clipboard_files() {
+    let Some(root) = desktop_folder() else {
+        return;
+    };
+    let paths = match read_clipboard_hdrop_paths() {
+        Some(p) if !p.is_empty() => p,
+        _ => {
+            logutil::info("desktop B3: Paste — clipboard has no CF_HDROP files");
+            return;
+        }
+    };
+    let mut pasted = 0u32;
+    for src in paths {
+        if !src.exists() {
+            continue;
+        }
+        let name = src
+            .file_name()
+            .map(|n| n.to_os_string())
+            .unwrap_or_else(|| OsStr::new("item").to_os_string());
+        let dest = unique_child_path(&root, &name.to_string_lossy(), src.extension());
+        let ok = if src.is_dir() {
+            copy_dir_recursive(&src, &dest).is_ok()
+        } else {
+            std::fs::copy(&src, &dest).is_ok()
+        };
+        if ok {
+            pasted += 1;
+            logutil::info(&format!(
+                "desktop B3: pasted {} → {}",
+                src.display(),
+                dest.display()
+            ));
+        }
+    }
+    if pasted > 0 {
+        refresh_content(true);
+    }
+}
+
+fn read_clipboard_hdrop_paths() -> Option<Vec<PathBuf>> {
+    unsafe {
+        OpenClipboard(None).ok()?;
+        let result = (|| -> Option<Vec<PathBuf>> {
+            let handle: HANDLE = GetClipboardData(CF_HDROP.0 as u32).ok()?;
+            if handle.0.is_null() {
+                return None;
+            }
+            let hdrop = HDROP(handle.0);
+            let count = DragQueryFileW(hdrop, 0xFFFF_FFFF, None);
+            if count == 0 {
+                return Some(Vec::new());
+            }
+            let mut paths = Vec::with_capacity(count as usize);
+            for i in 0..count {
+                let needed = DragQueryFileW(hdrop, i, None);
+                if needed == 0 {
+                    continue;
+                }
+                let mut buf = vec![0u16; needed as usize + 1];
+                let written = DragQueryFileW(hdrop, i, Some(&mut buf));
+                if written == 0 {
+                    continue;
+                }
+                let end = buf.iter().position(|&c| c == 0).unwrap_or(written as usize);
+                paths.push(PathBuf::from(String::from_utf16_lossy(&buf[..end])));
+            }
+            Some(paths)
+        })();
+        let _ = CloseClipboard();
+        result
+    }
+}
+
+fn copy_dir_recursive(src: &Path, dest: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dest)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let from = entry.path();
+        let to = dest.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_dir_recursive(&from, &to)?;
+        } else {
+            std::fs::copy(&from, &to)?;
+        }
+    }
+    Ok(())
+}
+
+/// Unique path under `root`: `"Name"`, then `"Name (2)"`, …; preserves extension when given.
+fn unique_child_path(root: &Path, base_name: &str, ext: Option<&OsStr>) -> PathBuf {
+    let stem = Path::new(base_name)
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| base_name.to_string());
+    let extension = ext
+        .or_else(|| Path::new(base_name).extension())
+        .map(|e| format!(".{}", e.to_string_lossy()))
+        .unwrap_or_default();
+    let mut path = root.join(format!("{stem}{extension}"));
+    let mut n = 2;
+    while path.exists() {
+        path = root.join(format!("{stem} ({n}){extension}"));
+        n += 1;
+    }
+    path
+}
+
+fn create_new_shortcut() {
+    let Some(root) = desktop_folder() else {
+        return;
+    };
+    // Prefer the classic New Shortcut wizard when available.
+    let wizard = std::process::Command::new("rundll32.exe")
+        .arg("appwiz.cpl,NewLinkHere")
+        .arg(root.as_os_str())
+        .spawn();
+    if wizard.is_ok() {
+        logutil::info(&format!(
+            "desktop B3: New Shortcut wizard → {}",
+            root.display()
+        ));
+        return;
+    }
+    // Fallback: drop a .lnk pointing at explorer.exe.
+    let dest = unique_child_path(&root, "New Shortcut.lnk", Some(OsStr::new("lnk")));
+    if create_shell_link(&dest, r"C:\Windows\explorer.exe").is_ok() {
+        logutil::info(&format!("desktop B3: created {}", dest.display()));
+        refresh_content(true);
+    } else {
+        logutil::info("desktop B3: New Shortcut failed");
+    }
+}
+
+fn create_shell_link(lnk_path: &Path, target: &str) -> windows::core::Result<()> {
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+        let target_wide: Vec<u16> = target.encode_utf16().chain(std::iter::once(0)).collect();
+        link.SetPath(PCWSTR(target_wide.as_ptr()))?;
+        let desc: Vec<u16> = "New Shortcut".encode_utf16().chain(std::iter::once(0)).collect();
+        let _ = link.SetDescription(PCWSTR(desc.as_ptr()));
+        let persist: IPersistFile = link.cast()?;
+        let path_wide: Vec<u16> = lnk_path
+            .to_string_lossy()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        persist.Save(PCWSTR(path_wide.as_ptr()), true)?;
+    }
+    Ok(())
 }
 
 fn open_item(item: &DesktopItem) {
@@ -597,11 +1275,16 @@ fn minimize_foreign_windows() {
     }
 }
 
-fn restore_our_windows() {
+/// Keep only the taskbar HWND(s) visible after show-desktop — never popouts.
+fn restore_bar_windows_only() {
     let pid = unsafe { GetCurrentProcessId() };
     unsafe {
-        let _ = EnumWindows(Some(enum_restore_ours), LPARAM(pid as isize));
+        let _ = EnumWindows(Some(enum_restore_bars), LPARAM(pid as isize));
     }
+}
+
+fn is_liteshell_bar_title(title: &str) -> bool {
+    title == "LiteShellBar" || title.starts_with("LiteShellBar ")
 }
 
 fn window_pid(hwnd: HWND) -> u32 {
@@ -622,25 +1305,24 @@ fn window_title(hwnd: HWND) -> String {
     }
 }
 
-fn is_liteshell_window(hwnd: HWND, self_pid: u32) -> bool {
-    if window_pid(hwnd) == self_pid {
-        return true;
-    }
-    let title = window_title(hwnd);
-    title.starts_with("LiteShell")
-}
-
 unsafe extern "system" fn enum_minimize(hwnd: HWND, lparam: LPARAM) -> windows::core::BOOL {
     let self_pid = lparam.0 as u32;
     unsafe {
         if !IsWindowVisible(hwnd).as_bool() {
             return windows::core::BOOL(1);
         }
-        if is_liteshell_window(hwnd, self_pid) {
-            return windows::core::BOOL(1);
-        }
         let desktop = DESKTOP_HWND.load(Ordering::Relaxed);
         if desktop != 0 && hwnd.0 as isize == desktop {
+            return windows::core::BOOL(1);
+        }
+        let title = window_title(hwnd);
+        // Keep the bar; hide LiteShell popouts (Wifi/Volume/Settings/…) — restoring
+        // those empty frames was the "halo" pile over the desktop.
+        if window_pid(hwnd) == self_pid || title.starts_with("LiteShell") {
+            if is_liteshell_bar_title(&title) || title == "LiteShell Desktop" {
+                return windows::core::BOOL(1);
+            }
+            let _ = ShowWindow(hwnd, SW_HIDE);
             return windows::core::BOOL(1);
         }
         let mut class = [0u16; 64];
@@ -663,22 +1345,26 @@ unsafe extern "system" fn enum_minimize(hwnd: HWND, lparam: LPARAM) -> windows::
                 return windows::core::BOOL(1);
             }
         }
-        let _ = ShowWindow(hwnd, SW_MINIMIZE);
+        // FORCEMINIMIZE avoids Win11 peek/halo frames from animated SW_MINIMIZE.
+        let _ = ShowWindow(hwnd, SW_FORCEMINIMIZE);
     }
     windows::core::BOOL(1)
 }
 
-unsafe extern "system" fn enum_restore_ours(hwnd: HWND, lparam: LPARAM) -> windows::core::BOOL {
+unsafe extern "system" fn enum_restore_bars(hwnd: HWND, lparam: LPARAM) -> windows::core::BOOL {
     let self_pid = lparam.0 as u32;
     unsafe {
-        if !is_liteshell_window(hwnd, self_pid) {
+        if window_pid(hwnd) != self_pid {
+            return windows::core::BOOL(1);
+        }
+        let title = window_title(hwnd);
+        if !is_liteshell_bar_title(&title) {
             return windows::core::BOOL(1);
         }
         if IsIconic(hwnd).as_bool() {
             let _ = ShowWindow(hwnd, SW_RESTORE);
-        } else if !IsWindowVisible(hwnd).as_bool() {
-            // ToggleDesktop can hide shell-adjacent windows without iconic state.
-            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        } else {
+            let _ = ShowWindow(hwnd, SW_SHOW);
         }
     }
     windows::core::BOOL(1)
@@ -698,5 +1384,31 @@ mod tests {
     fn truncate_keeps_short_names() {
         assert_eq!(truncate_label("Notes.txt", 12), "Notes");
         assert!(truncate_label("VeryLongDesktopShortcutName.lnk", 12).ends_with('…'));
+    }
+
+    #[test]
+    fn unique_child_keeps_extension() {
+        let dir = std::env::temp_dir().join("liteshell_desktop_unique_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = unique_child_path(&dir, "notes.txt", Some(OsStr::new("txt")));
+        std::fs::write(&first, b"a").unwrap();
+        let second = unique_child_path(&dir, "notes.txt", Some(OsStr::new("txt")));
+        assert_eq!(first.file_name().unwrap(), "notes.txt");
+        assert_eq!(second.file_name().unwrap(), "notes (2).txt");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clamp_keeps_inside_work() {
+        let work = RECT {
+            left: 10,
+            top: 20,
+            right: 400,
+            bottom: 300,
+        };
+        let p = clamp_pos((-5, 1000), &work);
+        assert_eq!(p.0, 10);
+        assert_eq!(p.1, 300 - CELL_PX);
     }
 }

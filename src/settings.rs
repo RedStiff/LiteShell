@@ -94,6 +94,9 @@ pub struct Settings {
     /// B5.1–B5.4: Widgets/Feeds/Copilot + Search UI + ShellHost soft-hide (no kills).
     #[serde(default = "default_true")]
     pub declutter_shell_hosts: bool,
+    /// B5.5: opt-in — stop WSearch / DEMAND_START + HKCU indexer policies (needs admin for service).
+    #[serde(default)]
+    pub slim_search_indexer: bool,
 }
 
 fn default_true() -> bool {
@@ -125,6 +128,7 @@ impl Default for Settings {
             corner_tray: Vec::new(),
             hide_native_taskbar: true,
             declutter_shell_hosts: true,
+            slim_search_indexer: false,
         }
     }
 }
