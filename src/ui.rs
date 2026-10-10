@@ -289,6 +289,8 @@ enum BarCmd {
     FilesOpen(std::path::PathBuf),
     FilesGoUp,
     FilesOpenExplorer,
+    /// Navigate Files browser to an absolute path (breadcrumb / address bar).
+    FilesGoto(std::path::PathBuf),
     OpenWinX,
     OpenControlPanel,
     SetLiteShellShell,
@@ -3188,6 +3190,7 @@ impl ShellApp {
                     bar_hwnd,
                     &mut hidden_slots,
                     &tray_icons,
+                    self.last_app_hwnd.unwrap_or(0),
                 );
             }) {
                 logutil::error(&err);
@@ -3332,6 +3335,7 @@ impl ShellApp {
                     bar_hwnd,
                     &mut hidden,
                     &tray_icons,
+                    self.last_app_hwnd.unwrap_or(0),
                 );
             }) {
                 logutil::error(&err);
@@ -3628,6 +3632,13 @@ impl ShellApp {
             BarCmd::FilesEnter(path) => self.files_enter(path, event_loop),
             BarCmd::FilesOpen(path) => crate::files::open_path(&path),
             BarCmd::FilesGoUp => self.files_go_up(event_loop),
+            BarCmd::FilesGoto(path) => {
+                if path.is_dir() {
+                    self.files_enter(path, event_loop);
+                } else if path.exists() {
+                    crate::files::open_path(&path);
+                }
+            }
             BarCmd::FilesOpenExplorer => {
                 if let Some(cwd) = self.files_cwd.clone() {
                     crate::files::open_in_explorer(&cwd);
@@ -5004,6 +5015,7 @@ fn paint_bar(
     hwnd: Option<HWND>,
     hidden_slots: &mut Vec<BarSlot>,
     tray_icons: &[TrayIcon],
+    fg_hwnd: isize,
 ) -> BarCmd {
     let mut cmd = BarCmd::None;
     egui::CentralPanel::default()
@@ -5027,7 +5039,10 @@ fn paint_bar(
                 }),
         )
         .show(ctx, |ui| {
-            ui.memory_mut(|m| m.data.remove::<Vec<Rect>>(Id::new("bar-shape")));
+            ui.memory_mut(|m| {
+                m.data.remove::<Vec<Rect>>(Id::new("bar-shape"));
+                m.data.insert_temp(Id::new("fg-hwnd"), fg_hwnd);
+            });
             ui.spacing_mut().button_padding = Vec2::splat(4.0);
             if edge.is_vertical() {
                 paint_bar_vertical(
@@ -5370,20 +5385,18 @@ fn paint_slot_strip(
                     Id::new(("task-wave", slot.hwnd, slot.exe.as_str())),
                     target,
                 );
-                                    if let Some(next) =
-                    paint_task_button(
-                        ui,
-                        slot,
-                        textures,
-                        icon_only,
-                        index,
-                        &mut pin_hits,
-                        task_nav == Some(index),
-                        scale,
-                        vertical,
-                        settings.edge,
-                    )
-                {
+                if let Some(next) = paint_task_button(
+                    ui,
+                    slot,
+                    textures,
+                    icon_only,
+                    index,
+                    &mut pin_hits,
+                    task_nav == Some(index),
+                    scale,
+                    vertical,
+                    settings.edge,
+                ) {
                     *cmd = next;
                 }
             }
@@ -6436,11 +6449,14 @@ fn paint_task_tile(
     };
     ui.memory_mut(|m| m.data.insert_temp(hover_id, button.hovered()));
     if slot.running {
-        let (x, y, w, h) = bar_logic::chromeos_running_bar(
+        let fg = ui.memory(|m| m.data.get_temp::<isize>(Id::new("fg-hwnd")).unwrap_or(0));
+        let active = slot.hwnd != 0 && (slot.hwnd == fg || slot.group_hwnds.contains(&fg));
+        let (x, y, w, h) = bar_logic::chromeos_running_bar_ex(
             button.rect.left(),
             button.rect.top(),
             button.rect.width(),
             button.rect.height(),
+            active,
         );
         ui.painter().rect_filled(
             Rect::from_min_size(Pos2::new(x, y), Vec2::new(w, h)),
@@ -6996,27 +7012,100 @@ fn paint_files_panel(
         });
     });
     ui.add_space(4.0);
-    let path_label = cwd
+
+    // Address bar + Up (C4.1).
+    let addr_id = Id::new("files-address-draft");
+    let path_text = cwd
         .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|| loc::t("Відомі папки", "Known folders").to_string());
-    ui.label(RichText::new(path_label).color(chrome::muted()).size(12.0));
-    ui.add_space(6.0);
-    if cwd.is_some() {
-        if ui
+        .unwrap_or_default();
+    ui.horizontal(|ui| {
+        if cwd.is_some() {
+            if ui
+                .add(
+                    Button::new(loc::t("↑", "↑"))
+                        .fill(chrome::elevated())
+                        .min_size(Vec2::new(36.0, 28.0))
+                        .sense(Sense::click()),
+                )
+                .on_hover_text(loc::t("Вгору", "Up"))
+                .clicked()
+            {
+                cmd = BarCmd::FilesGoUp;
+            }
+        }
+        let mut draft = ui.memory(|m| {
+            m.data
+                .get_temp::<String>(addr_id)
+                .unwrap_or_else(|| path_text.clone())
+        });
+        // Sync draft when navigation changed cwd from outside the edit.
+        let prev_cwd = ui.memory(|m| {
+            m.data
+                .get_temp::<String>(Id::new("files-address-cwd"))
+                .unwrap_or_default()
+        });
+        if prev_cwd != path_text {
+            draft = path_text.clone();
+            ui.memory_mut(|m| {
+                m.data
+                    .insert_temp(Id::new("files-address-cwd"), path_text.clone());
+            });
+        }
+        let edit = ui.add(
+            egui::TextEdit::singleline(&mut draft)
+                .desired_width(ui.available_width() - 72.0)
+                .hint_text(loc::t("Шлях…", "Path…")),
+        );
+        ui.memory_mut(|m| m.data.insert_temp(addr_id, draft.clone()));
+        let go = ui
             .add(
-                Button::new(RichText::new(loc::t("↑ Вгору", "↑ Up")).color(chrome::text()))
+                Button::new(loc::t("Перейти", "Go"))
                     .fill(chrome::elevated())
-                    .min_size(Vec2::new(ui.available_width(), 32.0))
                     .sense(Sense::click()),
             )
-            .clicked()
-        {
-            cmd = BarCmd::FilesGoUp;
+            .clicked();
+        if go || (edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))) {
+            let trimmed = draft.trim();
+            if !trimmed.is_empty() {
+                cmd = BarCmd::FilesGoto(std::path::PathBuf::from(trimmed));
+            }
         }
+    });
+
+    // Breadcrumbs under the address bar.
+    if let Some(cwd) = cwd {
         ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            let crumbs = crate::files::breadcrumbs(cwd);
+            for (i, crumb) in crumbs.iter().enumerate() {
+                if i > 0 {
+                    ui.label(RichText::new("›").color(chrome::muted()));
+                }
+                let btn = ui.add(
+                    Button::new(RichText::new(&crumb.name).color(chrome::text()).size(12.0))
+                        .fill(if i + 1 == crumbs.len() {
+                            chrome::selected()
+                        } else {
+                            chrome::elevated()
+                        })
+                        .sense(Sense::click())
+                        .corner_radius(chrome::row_rounding()),
+                );
+                if btn.clicked() {
+                    cmd = BarCmd::FilesGoto(crumb.path.clone());
+                }
+            }
+        });
+    } else {
+        ui.label(
+            RichText::new(loc::t("Відомі папки", "Known folders"))
+                .color(chrome::muted())
+                .size(12.0),
+        );
     }
+    ui.add_space(6.0);
     egui::ScrollArea::vertical()
-        .max_height(FILES_HEIGHT_DIP - 120.0)
+        .max_height(FILES_HEIGHT_DIP - 150.0)
         .show(ui, |ui| {
             for entry in entries {
                 let label = if entry.is_dir {

@@ -33,6 +33,17 @@
 ## Exit B1
 
 - [x] Логін з Shell = host.cmd, лише LiteShell як shell UI (сесія 2026-10-10)
-- [ ] Panic restore повертає Explorer (ручна перевірка кнопки / скрипта)
+- [x] Panic restore повертає Explorer **без logoff** (panic.flag / Settings + watchdog + host exit 42) — **C1.1** 2026-10-10
 - [x] RSS без shell-explorer зафіксовано — **~354 MB** shell-ish (таблиця в [shell-replace-b0.md](./shell-replace-b0.md))
-- [ ] Не вмикати на основному профілі без перевіреного B0 panic *(вже на основному — rollback знати)*
+- [x] Handoff: exit 42 → host/watchdog стартує Explorer після смерті LiteShell; dismiss залишкового Progman при `Shell=LiteShell`
+- [~] Уже на основному профілі — reboot re-check **C1.4** (чеклист нижче)
+
+## C1.4 — Reboot checklist (sole-shell)
+
+Після Sign out / reboot з `Shell` = host.cmd перевір:
+
+1. Немає `Progman` / другого Explorer taskbar; є `LiteShellDesktop` + `LiteShellBar`.
+2. Іконки столу клікабельні; ПКМ: чекбокси сітки / автоупорядкування українською (якщо UI lang = uk).
+3. Tray: ПКМ Discord/Steam/Tailscale; у логу `owned=true` / `with_callback>0`.
+4. Win+E → LiteShell Files (не Progman); «У Explorer» → folder window, стіл LiteShell лишається.
+5. Settings → «Повернути Explorer» → Progman без logoff (C1.1).

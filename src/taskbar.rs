@@ -385,17 +385,20 @@ pub fn open_file_location(path: &str) {
     }
     let params = format!("/select,\"{reveal}\"");
     shell_execute("open", "explorer.exe", Some(&params), "open file location");
+    crate::desktop::after_thin_explorer_launch();
 }
 
-/// B4: Win+E — thin `explorer.exe` folder window (This PC), not shell.
+/// Thin `explorer.exe` folder window (This PC), not the desktop shell.
+/// Prefer LiteShell Files (Win+E); this is for «У Explorer» / `/select` paths.
 pub fn open_explorer_home() {
-    // CLSID_MyComputer — opens a normal Explorer window even when Explorer is not shell.
+    // `/n` = new single-pane window; avoids promoting explorer to Progman when we hold SetShellWindow.
     shell_execute(
         "open",
         "explorer.exe",
-        Some("shell:MyComputerFolder"),
+        Some("/n,shell:MyComputerFolder"),
         "open explorer",
     );
+    crate::desktop::after_thin_explorer_launch();
 }
 
 fn expand_env(raw: &str) -> String {
@@ -437,6 +440,11 @@ pub fn runas(file: &str) {
 
 pub fn shell_execute_open(file: &str) {
     shell_execute("open", file, None, "open");
+}
+
+/// Shell verb (e.g. `"properties"`) on a filesystem path.
+pub fn shell_execute_verb(verb: &str, file: &str) {
+    shell_execute(verb, file, None, verb);
 }
 
 fn shell_execute(verb: &str, file: &str, params: Option<&str>, label: &str) {

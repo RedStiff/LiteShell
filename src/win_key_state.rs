@@ -98,7 +98,7 @@ pub enum HostCmd {
     ToggleMenu,
     /// Win+S: open Start with the search box focused.
     OpenSearch,
-    /// Win+E: thin explorer.exe folder window (B4).
+    /// Win+E: LiteShell Files browser (B4); thin explorer via «У Explorer».
     OpenExplorer,
     /// Win+A: toggle Quick Settings (volume / radios / brightness).
     ToggleQuickSettings,

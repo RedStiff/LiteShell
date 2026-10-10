@@ -249,8 +249,8 @@ pub fn set_liteshell_shell() -> Result<PathBuf, String> {
 }
 
 /// B0/B1 panic: tear down LiteShell surfaces, Shell → explorer.exe, exit 42.
-/// Explorer is started by **host.cmd after this process exits** — starting it while
-/// LiteShell still lives often yields a folder window without Progman (needs logoff).
+/// Explorer is started **after** this process exits (host.cmd and/or restore watchdog).
+/// Starting Explorer while LiteShell still holds SetShellWindow often needs logoff.
 pub fn restore_explorer_shell() {
     let was_custom = is_custom_shell();
 
@@ -267,14 +267,49 @@ pub fn restore_explorer_shell() {
     }
 
     if was_custom {
+        // Watchdog covers Start-Process / non-host launches; host.cmd also runs restore on 42.
+        spawn_restore_watchdog();
         PENDING_EXIT.store(EXIT_RESTORE_EXPLORER, Ordering::SeqCst);
         logutil::info(&format!(
-            "shell_swap: pending exit {EXIT_RESTORE_EXPLORER} — host will start Explorer/Progman"
+            "shell_swap: pending exit {EXIT_RESTORE_EXPLORER} — host/watchdog starts Explorer/Progman"
         ));
     } else {
-        // Not under host.cmd — best-effort launch (may still need sign-out if slot stuck).
         taskbar::open_uri("explorer.exe");
         logutil::info("shell_swap: launched explorer.exe (no host handoff)");
+    }
+}
+
+/// After LiteShell exits, run restore-explorer-shell.ps1 (Progman without logoff).
+/// Idempotent with host.cmd exit-42 path.
+fn spawn_restore_watchdog() {
+    let pid = std::process::id();
+    let script = logutil::app_dir().join("restore-explorer-shell.ps1");
+    let script_src =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/restore-explorer-shell.ps1");
+    if !script.is_file() {
+        let _ = std::fs::copy(&script_src, &script);
+    }
+    if !script.is_file() {
+        logutil::error("shell_swap: restore watchdog — script missing");
+        return;
+    }
+    let script_str = script.to_string_lossy().replace('\'', "''");
+    let cmd = format!(
+        "Wait-Process -Id {pid} -ErrorAction SilentlyContinue; \
+         Start-Sleep -Milliseconds 400; \
+         powershell -NoProfile -ExecutionPolicy Bypass -File '{script_str}'"
+    );
+    match std::process::Command::new("powershell")
+        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &cmd])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(_) => logutil::info(&format!(
+            "shell_swap: restore watchdog armed for pid={pid}"
+        )),
+        Err(err) => logutil::error(&format!("shell_swap: restore watchdog spawn: {err}")),
     }
 }
 

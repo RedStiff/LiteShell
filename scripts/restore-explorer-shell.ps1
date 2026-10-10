@@ -1,5 +1,5 @@
 # B0 panic: HKCU Winlogon Shell -> explorer.exe, then start Explorer as desktop shell.
-# Prefer running AFTER LiteShell has exited (host.cmd exit 42). From Task Manager:
+# Prefer running AFTER LiteShell has exited (host.cmd exit 42 / restore watchdog).
 #   powershell -NoProfile -ExecutionPolicy Bypass -File "...\restore-explorer-shell.ps1"
 
 $ErrorActionPreference = "Stop"
@@ -7,28 +7,41 @@ $winlogon = "HKCU:\Software\Microsoft\Windows NT\CurrentVersion\Winlogon"
 Set-ItemProperty -Path $winlogon -Name Shell -Value "explorer.exe" -Type String
 Write-Host "HKCU Winlogon Shell -> explorer.exe"
 
-# Stop LiteShell so any prior SetShellWindow HWND is destroyed with the process.
 Get-Process liteshell -ErrorAction SilentlyContinue | Stop-Process -Force
 Start-Sleep -Seconds 1
 
 Add-Type @"
 using System;
 using System.Runtime.InteropServices;
+using System.Text;
 public class ShellHandoff {
   [DllImport("user32.dll", CharSet = CharSet.Unicode)]
   public static extern IntPtr FindWindow(string c, string t);
   [DllImport("user32.dll")]
   public static extern IntPtr GetShellWindow();
   [DllImport("user32.dll")]
-  public static extern int GetClassName(IntPtr h, System.Text.StringBuilder s, int n);
+  public static extern int GetClassName(IntPtr h, StringBuilder s, int n);
+  [DllImport("user32.dll")]
+  public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+  public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
 }
 "@
 
 function Test-Progman {
-    return [ShellHandoff]::FindWindow("Progman", $null) -ne [IntPtr]::Zero
+    $byName = [ShellHandoff]::FindWindow("Progman", [NullString]::Value)
+    if ($byName -ne [IntPtr]::Zero) { return $true }
+    $found = $false
+    $cb = [ShellHandoff+EnumWindowsProc]{
+        param($h, $lp)
+        $c = New-Object Text.StringBuilder 64
+        [void][ShellHandoff]::GetClassName($h, $c, 64)
+        if ($c.ToString() -eq "Progman") { $script:found = $true; return $false }
+        return $true
+    }
+    [void][ShellHandoff]::EnumWindows($cb, [IntPtr]::Zero)
+    return $found
 }
 
-# Drop folder-only explorer instances so a fresh shell process can create Progman.
 Get-Process explorer -ErrorAction SilentlyContinue | Stop-Process -Force
 Start-Sleep -Milliseconds 800
 
@@ -40,7 +53,7 @@ for ($i = 1; $i -le 15; $i++) {
     Start-Sleep -Milliseconds 400
     if (Test-Progman) {
         $sw = [ShellHandoff]::GetShellWindow()
-        $c = New-Object System.Text.StringBuilder 64
+        $c = New-Object Text.StringBuilder 64
         if ($sw -ne [IntPtr]::Zero) { [void][ShellHandoff]::GetClassName($sw, $c, 64) }
         Write-Host ("Progman present (attempt {0}), GetShellWindow class={1}" -f $i, $c.ToString())
         exit 0

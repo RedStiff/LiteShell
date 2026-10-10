@@ -100,4 +100,6 @@
 
 ## Поза скоупом (шар A)
 
-Повний XAML-tray, WPA UI, per-app volume, Search/Task View як повноцінні панелі. `HKCU Winlogon Shell` = LiteShell — фази **B0–B5** у [liteshell-plan.md](./liteshell-plan.md) (не вмикати до закриття A + B0 panic).
+Повний XAML-tray, WPA UI, per-app volume, Search/Task View як повноцінні панелі.
+
+**Shell:** фази **B0–B5** у коді закриті; sole-shell backlog (panic verify, desktop polish, live thumbs) — черга **C** у [liteshell-plan.md](./liteshell-plan.md).

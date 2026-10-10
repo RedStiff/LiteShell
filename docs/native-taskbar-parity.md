@@ -54,35 +54,19 @@
 | 33b | Hover thumbnail | Host+hide OK; live content later (зараз часто лише іконка / Explorer DWM) | partial |
 | 34 | **Власний NotifyIcon host + нативні меню ПКМ** | Inject `liteshell_tray_hook.dll` → `LiteShellTraySink`; wire NID = 32-bit HWND/HICON; кліки `NOTIFYICON_VERSION_4`. Redirect GetRect/SendInput **не робимо**. | **done → verify ПКМ** ([liteshell-plan.md](./liteshell-plan.md) B2) |
 
-Не в scope зараз: Widgets, per-app volume, WPA UI, повний write `ICustomDestinationList`, Winlogon Shell.
+Не в scope: Widgets, per-app volume, WPA UI, повний write `ICustomDestinationList`. Winlogon Shell — **B1 done** (sole-shell); backlog → [liteshell-plan.md](./liteshell-plan.md) черга **C**.
 
-## Далі
+## Далі (лише відкрите)
 
-- [x] Недавні файли в меню задачі: `ADLT_RECENT`+`ADLT_FREQUENT`, більше AppID-кандидатів, fallback `FOLDERID_Recent`
-- [x] ПКМ меню задачі: «Відкрити розташування файлу» (`explorer /select`)
-- [x] Popout UX: кліп контенту, вертикальні дії меню задачі, нове вікно ховає старе; **ЛКМ** на бар / зовні закриває контекст (ПКМ не закриває)
-- [x] ПКМ меню панелі (Settings): повторний ПКМ **перевідкриває** на новому місці (не toggle-close)
-- [x] Drag tray ↔ overflow (#20): drag або СКМ pin/unpin
-- [x] #24 Calendar / Notification Center: заголовок дати, клік по дню, Focus assist, ПКМ годинника → Win+N
-- [x] Known Folders (`FOLDERID_LocalAppData` для app dir) + `ShellExecuteEx` hInst reasons
-- [x] ПКМ меню задачі: «Запуск від імені адміністратора»
-- [x] #21 Win+A Quick Settings (уже в хуку; статус у матриці → done)
-- [x] Меню задачі: дії зверху, вікна/недавні знизу
-- [x] #18 partial: attention flash badge via `RegisterShellHookWindow` (overlay icons later)
-- [x] ПКМ меню задачі: «Відкрити нове вікно»
-- [x] Hover thumbnail: hide на leave/click/popout (temp take); live content — later
-- [x] Esc на барі закриває dismissible popouts + прев’ю
-- [x] Недавні: СКМ прибрати (`IApplicationDestinations::RemoveDestination`); ПКМ → розташування
-- [x] Меню задачі: прибрано зайвий «Скасувати» (закриття ЛКМ зовні)
-- [x] Alt+ЛКМ на плитці → меню задачі; Shift/Ctrl+Shift на «Недавніх»
-- [x] Tooltips з шорткатами (Start/Search/Task View/Desktop) + жести на плитках
-- [x] `show_search=false` → Win+S відкриває `ms-search:` (не LiteShell Start)
-- [ ] Hover thumbnail: справжній live content (не збільшена іконка)
-- [x] **B2:** sink + `tray_hook` / sole `Shell_TrayWnd` → `NIM_ADD` `with_callback>0` / `owned=true` (sole-shell 2026-10-10)
-- [x] Cairo overlay: hide `Shell_TrayWnd` + ABS_AUTOHIDE nudge ([deploy-modes.md](./deploy-modes.md))
+Матриця вище: майже все **done**. Відкрите:
 
-- [ ] #18 overlay icons — blocked (немає публічного read чужих overlays)
-- [ ] Jump list write `ICustomDestinationList` (full BeginList/Commit — out of scope; RemoveDestination уже є)
+- [x] **C1.3** Tray sole-shell `owned=true` / `with_callback>0` (spot-check ПКМ у UI)
+- [x] **C3.1** Hover thumbnail: DWM live path (host-first, GA_ROOT, uncloaked)
+- [x] **C3.2** Wave hover + ширший Chrome OS dash для FG
+- [ ] #18 overlay icons — **blocked** (немає публічного read чужих overlays)
+- [ ] Jump list write ICDL — **out of scope** (RemoveDestination уже є)
+
+Закрите (історія, не чіпати): недавні/ПКМ задачі, popout UX, drag tray, #24 calendar, Win+A, attention flash, Esc, tooltips, B2 sink+hook, Cairo hide tray.
 
 ## Жести (контракт, покритий unit-тестами)
 
@@ -104,4 +88,4 @@ Drop на **іншу** іконку завжди **merge**, навіть якщ�
 - [x] Chrome OS: drag іконки → `launcher_folders::merge_into_folder` (папка + popout); клік launch
 - [x] Running: FG → клік → minimize (`taskbar::activate` was_fg)
 - [x] Overflow лише LiteShell (sole-shell tray)
-- [ ] Hover scale; Chrome OS dash (візуальний polish)
+- [x] Hover scale; Chrome OS dash (FG dash wider) → **C3.2**

@@ -3,15 +3,21 @@
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, RECT, TRUE};
 use windows::Win32::Graphics::Dwm::{
-    DwmQueryThumbnailSourceSize, DwmRegisterThumbnail, DwmUnregisterThumbnail,
-    DwmUpdateThumbnailProperties, DWM_THUMBNAIL_PROPERTIES, DWM_TNP_OPACITY,
-    DWM_TNP_RECTDESTINATION, DWM_TNP_SOURCECLIENTAREAONLY, DWM_TNP_VISIBLE,
+    DwmGetWindowAttribute, DwmQueryThumbnailSourceSize, DwmRegisterThumbnail,
+    DwmUnregisterThumbnail, DwmUpdateThumbnailProperties, DWMWA_CLOAKED,
+    DWM_THUMBNAIL_PROPERTIES, DWM_TNP_OPACITY, DWM_TNP_RECTDESTINATION,
+    DWM_TNP_SOURCECLIENTAREAONLY, DWM_TNP_VISIBLE,
+};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FillRect, GetStockObject, BLACK_BRUSH,
+    HBRUSH, PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, IsWindow, RegisterClassW, SetWindowPos, ShowWindow,
-    CW_USEDEFAULT, HWND_TOPMOST, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE,
-    WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, HMENU,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetAncestor, IsIconic, IsWindow,
+    RegisterClassW, SetWindowPos, ShowWindow, CW_USEDEFAULT, GA_ROOT, HWND_TOPMOST, SWP_NOACTIVATE,
+    SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, WM_ERASEBKGND, WM_PAINT, WNDCLASSW,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, HMENU,
 };
 
 use crate::logutil;
@@ -38,6 +44,7 @@ impl ThumbPreview {
                 lpfnWndProc: Some(preview_wndproc),
                 hInstance: instance.into(),
                 lpszClassName: PREVIEW_CLASS,
+                hbrBackground: HBRUSH(GetStockObject(BLACK_BRUSH).0),
                 ..Default::default()
             };
             let _ = RegisterClassW(&wc);
@@ -71,7 +78,6 @@ impl ThumbPreview {
     pub fn hide(&mut self) {
         self.clear_thumbs();
         unsafe {
-            // SWP_HIDEWINDOW is more reliable than ShowWindow alone for TOPMOST popups.
             let _ = SetWindowPos(
                 self.host,
                 Some(HWND_TOPMOST),
@@ -97,10 +103,7 @@ impl ThumbPreview {
         let sources: Vec<isize> = sources
             .iter()
             .copied()
-            .filter(|&hwnd| hwnd != 0)
-            .filter(|&hwnd| unsafe {
-                IsWindow(Some(HWND(hwnd as *mut core::ffi::c_void))).as_bool()
-            })
+            .filter_map(|hwnd| resolve_preview_source(hwnd))
             .take(PREVIEW_MAX_WINDOWS)
             .collect();
         if sources.is_empty() {
@@ -113,6 +116,24 @@ impl ThumbPreview {
                 .iter()
                 .zip(sources.iter())
                 .all(|((src, _), want)| src == want);
+
+        // Host must be visible/composed before DWM will blit live pixels.
+        let provisional_w = PREVIEW_MAX_W + PREVIEW_PAD * 2;
+        let provisional_h = PREVIEW_MAX_H + PREVIEW_PAD * 2;
+        let (px, py) = place_host(anchor_screen, provisional_w, provisional_h, edge);
+        unsafe {
+            let _ = SetWindowPos(
+                self.host,
+                Some(HWND_TOPMOST),
+                px,
+                py,
+                provisional_w,
+                provisional_h,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+            let _ = ShowWindow(self.host, SW_SHOWNOACTIVATE);
+        }
+
         if !same {
             self.clear_thumbs();
             for &source in &sources {
@@ -137,10 +158,13 @@ impl ThumbPreview {
             let Ok(src_size) = (unsafe { DwmQueryThumbnailSourceSize(thumb) }) else {
                 continue;
             };
-            if src_size.cx <= 0 || src_size.cy <= 0 {
-                continue;
-            }
-            cells.push((thumb, fit_preview(src_size.cx, src_size.cy)));
+            let (sw, sh) = if src_size.cx > 0 && src_size.cy > 0 {
+                (src_size.cx, src_size.cy)
+            } else {
+                // Minimized / empty source size — still reserve a cell; DWM may stream later.
+                (PREVIEW_MAX_W, PREVIEW_MAX_H)
+            };
+            cells.push((thumb, fit_preview(sw, sh)));
         }
         if cells.is_empty() {
             self.hide();
@@ -151,10 +175,18 @@ impl ThumbPreview {
         let (content_w, content_h) = if horizontal {
             let w = cells.iter().map(|(_, (w, _))| *w).sum::<i32>()
                 + PREVIEW_GAP * (cells.len().saturating_sub(1) as i32);
-            let h = cells.iter().map(|(_, (_, h))| *h).max().unwrap_or(PREVIEW_MAX_H);
+            let h = cells
+                .iter()
+                .map(|(_, (_, h))| *h)
+                .max()
+                .unwrap_or(PREVIEW_MAX_H);
             (w, h)
         } else {
-            let w = cells.iter().map(|(_, (w, _))| *w).max().unwrap_or(PREVIEW_MAX_W);
+            let w = cells
+                .iter()
+                .map(|(_, (w, _))| *w)
+                .max()
+                .unwrap_or(PREVIEW_MAX_W);
             let h = cells.iter().map(|(_, (_, h))| *h).sum::<i32>()
                 + PREVIEW_GAP * (cells.len().saturating_sub(1) as i32);
             (w, h)
@@ -186,6 +218,8 @@ impl ThumbPreview {
                     cursor += dest_h + PREVIEW_GAP;
                     (left, top)
                 };
+                // Full window (not client-only) — client-only often yields a blank/icon
+                // frame on Win11 when the app uses DirectComposition / cloaked children.
                 let props = DWM_THUMBNAIL_PROPERTIES {
                     dwFlags: DWM_TNP_RECTDESTINATION
                         | DWM_TNP_VISIBLE
@@ -200,9 +234,11 @@ impl ThumbPreview {
                     rcSource: RECT::default(),
                     opacity: 255,
                     fVisible: TRUE,
-                    fSourceClientAreaOnly: TRUE,
+                    fSourceClientAreaOnly: false.into(),
                 };
-                let _ = DwmUpdateThumbnailProperties(thumb, &props);
+                if let Err(err) = DwmUpdateThumbnailProperties(thumb, &props) {
+                    logutil::info(&format!("DwmUpdateThumbnailProperties: {err}"));
+                }
             }
             let _ = ShowWindow(self.host, SW_SHOWNOACTIVATE);
         }
@@ -226,6 +262,41 @@ impl Drop for ThumbPreview {
             }
         }
     }
+}
+
+fn resolve_preview_source(hwnd: isize) -> Option<isize> {
+    if hwnd == 0 {
+        return None;
+    }
+    unsafe {
+        let mut h = HWND(hwnd as *mut core::ffi::c_void);
+        if !IsWindow(Some(h)).as_bool() {
+            return None;
+        }
+        let root = GetAncestor(h, GA_ROOT);
+        if !root.0.is_null() {
+            h = root;
+        }
+        if is_cloaked(h) {
+            return None;
+        }
+        // Iconic windows still have a DWM thumbnail (live last frame / iconic).
+        let _ = IsIconic(h);
+        Some(h.0 as isize)
+    }
+}
+
+fn is_cloaked(hwnd: HWND) -> bool {
+    let mut cloaked: u32 = 0;
+    let ok = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut u32 as *mut core::ffi::c_void,
+            std::mem::size_of::<u32>() as u32,
+        )
+    };
+    ok.is_ok() && cloaked != 0
 }
 
 fn place_host(
@@ -264,7 +335,26 @@ unsafe extern "system" fn preview_wndproc(
     wparam: windows::Win32::Foundation::WPARAM,
     lparam: windows::Win32::Foundation::LPARAM,
 ) -> windows::Win32::Foundation::LRESULT {
-    unsafe { windows::Win32::UI::WindowsAndMessaging::DefWindowProcW(hwnd, msg, wparam, lparam) }
+    unsafe {
+        match msg {
+            WM_ERASEBKGND => {
+                return windows::Win32::Foundation::LRESULT(1);
+            }
+            WM_PAINT => {
+                let mut ps = PAINTSTRUCT::default();
+                let hdc = BeginPaint(hwnd, &mut ps);
+                if !hdc.is_invalid() {
+                    let brush = CreateSolidBrush(windows::Win32::Foundation::COLORREF(0x0018_1818));
+                    let _ = FillRect(hdc, &ps.rcPaint, brush);
+                    let _ = DeleteObject(brush.into());
+                }
+                let _ = EndPaint(hwnd, &ps);
+                return windows::Win32::Foundation::LRESULT(0);
+            }
+            _ => {}
+        }
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
 }
 
 #[cfg(test)]

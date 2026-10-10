@@ -10,15 +10,21 @@
 src/
   main.rs           # mutex, DPI, COM STA, catalog.load, ui.run
   catalog.rs        # .lnk walk, StartGroup (first-level folders), PNG cache
-  ui.rs             # bar + окремі popout HWND (Start / Wi-Fi / Vol / BT / overflow / task)
+  ui.rs             # bar + popout HWND (Start / QS / Files / Settings / CPL / task…)
   hotkey.rs         # WH_KEYBOARD_LL, host HWND_MESSAGE, dummy vk, toggle
   win_key_state.rs  # solo vs chord machine (unit tests)
   start_dismiss.rs  # UI-thread close native Start (CoreWindow / IAppVisibility)
   logutil.rs        # %LOCALAPPDATA%\LiteShell\liteshell.log
-  taskbar.rs        # EnumWindows tasks, overflow windows, clock
+  taskbar.rs        # EnumWindows tasks, Win+D, thin explorer, clock helpers
   icons.rs          # WM_GETICON / GCLP / SHGetFileInfo (без LINKOVERLAY)
   pins.rs           # pinned.json + Quick Launch / User Pinned\TaskBar
-  tray.rs           # NotifyIcon list (registry + own host when possible); native ПКМ menus blocked while Explorer owns Shell_TrayWnd — see docs/native-taskbar-parity.md #34
+  launcher_folders.rs  # Chrome OS folder-on-bar 2×2
+  tray.rs / tray_hook.rs  # Shell_TrayWnd host + inject NIM forward (#34)
+  desktop.rs        # B3 wallpaper + icons; SetShellWindow; show_desktop
+  files.rs          # B4 Known Folders browser popout
+  shell_swap.rs     # B0/B1 Winlogon Shell + host.cmd + exit 42
+  explorer_bar.rs   # Cairo hide native taskbar
+  work_area.rs / slim_hosts.rs / cpl.rs / jumplist.rs / thumb_preview.rs
   status.rs         # wlanapi SSID list, radio on/off, BT
   audio.rs          # IAudioEndpointVolume slider 0–100 + mute
   chrome.rs         # Chrome OS Flex tokens, TILE_SIZE_DIP 36, MDL2 glyphs
@@ -33,9 +39,10 @@ flowchart LR
   B2 --> B3[B3_desktop]
   B3 --> B4[B4_files_min]
   B4 --> B5[B5_slim_hosts]
+  B5 --> C[C_backlog_polish_verify]
 ```
 
-Щоденний шлях до вимкнення видимого Explorer: **Cairo overlay** ([deploy-modes.md](./deploy-modes.md)). Повний Winlogon swap — тест після B2.
+**Статус 2026-10-10:** фази **B0–B5 у коді закриті** на sole-shell сесії (`Shell` = host.cmd, Progman відсутній, власний desktop + `Shell_TrayWnd`). Cairo overlay лишається режимом співіснування ([deploy-modes.md](./deploy-modes.md)). Далі — **черга C** (верифікація + polish), не нові літери B.
 
 Запуск: `cargo run --release` з MSVC. Якщо mutex зайнятий — завершити старий `liteshell.exe`. Лог: `%LOCALAPPDATA%\LiteShell\liteshell.log`. Кеш іконок: `%LOCALAPPDATA%\LiteShell\icon_cache\`. Mutex: `Local\LiteShell.StartMenu.MVP`. `HANDLE` mutex тримається в `OnceLock<isize>` до кінця процесу.
 
@@ -50,8 +57,8 @@ flowchart LR
 3. Фільтр substring у пам’яті; Enter/клік = `ShellExecuteW` абсолютного `.lnk`.
 4. Іконки: `SHGetFileInfoW` + `DrawIconEx` у DIB + PNG на диск.
 5. Ліва Win **ковтається** і тоглить наше меню **лише на keyup** (`win_key_state`); Win+E → Files (B4); акорди Win+R/D/L/Tab відтворюються. Права Win не перехоплюється. Після solo-toggle UI **одноразово** закриває рідний Пуск (`start_dismiss.rs`; 1× retry лише якщо `IAppVisibility` без HWND). Dummy `vkE8` лишається як маска хука.
-6. **Бар + окремі popout-вікна** (один EventLoop, **не** спільний Start-flyout): Start 480×640 зліва; Wi-Fi / Volume / BT / overflow справа над баром; ПКМ-меню задачі — окреме вікно. Бар **завжди 48 DIP**, `min=max`. Кнопки pinned/running — **лише іконки** (`TILE_SIZE_DIP` 36), tooltip = назва, без SHGFI_LINKOVERLAY. Wi-Fi чіп — гліф Segoe MDL2, не SSID; точка = connected. Wi-Fi панель: список SSID, refresh ~3 с + кнопка, `WlanSetInterface` radio, connect з профілем, settings як secondary. Volume: `IAudioEndpointVolume` слайдер 0–100 + mute (не ms-settings як primary). BT: маленька панель on/off + settings. Hide popout лише після `saw_focus` + grace ~400 мс і якщо FG не наш HWND (усі popout HWND у skip dismiss).
-7. **Не ставити** Winlogon `Shell`. **Не викликати** `SPI_SETWORKAREA` у цьому інкременті (Explorer лишається власником work area). Немає столу / Store-каталогу.
+6. **Бар + окремі popout-вікна** (один EventLoop, **не** спільний Start-flyout): Start 480×640 зліва; Wi-Fi / Volume / BT / overflow / Files / Settings / CPL справа над баром; ПКМ-меню задачі — окреме вікно. Бар **завжди 48 DIP**, `min=max`. Кнопки pinned/running — **лише іконки** (`TILE_SIZE_DIP` 36), tooltip = назва, без SHGFI_LINKOVERLAY. Wi-Fi чіп — гліф Segoe MDL2, не SSID; точка = connected. Wi-Fi панель: список SSID, refresh ~3 с + кнопка, `WlanSetInterface` radio, connect з профілем, settings як secondary. Volume: `IAudioEndpointVolume` слайдер 0–100 + mute (не ms-settings як primary). BT: paired/available + settings. Hide popout лише після `saw_focus` + grace ~400 мс і якщо FG не наш HWND.
+7. **Sole shell (B1+):** `HKCU\...\Winlogon\Shell` → host.cmd → `liteshell.exe`; `SPI_SETWORKAREA` під наш бар; `desktop.rs` + `SetShellWindow` коли немає Progman; залишковий `explorer.exe`/Progman гаситься якщо Shell уже LiteShell. **Cairo overlay:** Explorer лишається shell, Progman живий, desktop dormant.
 
 ## Сага Win-клавіші (відомі баги → фікси)
 
@@ -82,17 +89,72 @@ flowchart LR
 
 ## Наступна черга
 
-### A. Добити панель керування (поточний інкремент)
+### C. Залишок після B0–B5 (поточний фокус)
+
+Код фаз A + B0–B5 **є**. Нижче — що ще треба **зробити / перевірити**, у пріоритеті для sole-shell сесії.
+
+#### C1 — Верифікація sole-shell (блокує «готово до щодня»)
+
+| # | Що | Навіщо | Статус |
+|---|---|---|---|
+| C1.1 | Panic: Settings / `panic.flag` → Progman **без logoff** (+ watchdog якщо не host.cmd) | rollback | [x] 2026-10-10 |
+| C1.2 | Panic: `scripts/restore-explorer-shell.ps1` (host exit 42 / Task Manager) | offline path | [x] той самий handoff |
+| C1.3 | Tray sole-shell: `owned=true` + `with_callback>0` (ПКМ Discord/Steam — spot-check) | B2 exit | [x] лог; spot-check UI |
+| C1.4 | Логін після reboot: лише LiteShell, стіл + бар, без другого taskbar | B1 exit | [~] було OK; re-check після reboot |
+| C1.5 | Win+D / «Показати стіл»: hide popouts, FORCEMINIMIZE, лише бар | B3 | [x] код + prior fix |
+| C1.6 | Повторний `measure-shell-rss.ps1` на sole-shell після desktop+handoff | liteshell ~281; sum ~670 (hosts після panic) | [x] записано в b0 |
+
+#### C2 — Desktop B3 gaps (реалізація)
+
+| # | Що | Нотатки | Статус |
+|---|---|---|---|
+| C2.1 | ПКМ на іконці: Delete / Rename / Properties | Open + Delete (Recycle) + Rename (InputBox) + Properties | [x] 2026-10-10 |
+| C2.2 | Multi-select іконок + rubber-band | Ctrl+click; rubber-band; multi-drag/delete | [x] 2026-10-10 |
+| C2.3 | Auto-arrange / align to grid (опції-чекбокси) | ПКМ: MF_CHECKED для обох; snap після drag | [x] 2026-10-10 |
+| C2.4 | Drop файлів **на** стіл (із Explorer / інших HWND) | `WM_DROPFILES` + copy на Desktop KF | [x] 2026-10-10 |
+| C2.5 | Per-monitor wallpaper / правильний blit на >1 дисплеї | stretch wallpaper на кожен `rcMonitor` | [x] 2026-10-10 |
+
+#### C3 — Таскбар polish (шар A, не блокує shell)
+
+| # | Що | Нотатки | Статус |
+|---|---|---|---|
+| C3.1 | Hover thumbnail: **live** DWM content (не лише іконка) | show host first; GA_ROOT; skip cloaked; full-window thumb | [x] 2026-10-10; QA hover |
+| C3.2 | Візуальний polish hover-scale + Chrome OS dash | wave scale + ширший dash для FG вікна | [x] 2026-10-10 |
+| C3.3 | Folder-on-bar 2×2 | **зроблено** (`launcher_folders`); лиш візуальний QA | [~] |
+| C3.4 | Overlay icons на плитках (#18) | **blocked** — немає read API чужих SetOverlayIcon | skip / later |
+| C3.5 | Повний write `ICustomDestinationList` | out of scope; RemoveDestination є | skip |
+
+#### C4 — Files / hosts (тонкі gaps)
+
+| # | Що | Нотатки | Статус |
+|---|---|---|---|
+| C4.1 | Files: breadcrumbs / Up / адресний рядок | ↑ + TextEdit + Go + crumbs | [x] 2026-10-10 |
+| C4.2 | Thin `explorer.exe` після «У Explorer» не піднімає Progman | `/n` + `after_thin_explorer_launch` reclaim ticks | [x] 2026-10-10 |
+| C4.3 | `ShellHost` ~70 MB лишається | soft-hide only; kill/rename — never | accept |
+| C4.4 | `slim_hosts` RegSetValueEx failures у логу | `KEY_WRITE` + status у логу | [x] 2026-10-10 |
+| C4.5 | Store / UWP каталог у Start | не в scope MVP | skip |
+
+#### C5 — Інфра / якість
+
+| # | Що | Статус |
+|---|---|---|
+| C5.1 | `SHGetFileInfoW` / іконки на фоні (не блокувати UI start) | desktop prefetch thread; catalog PNG cache уже є | [x] 2026-10-10 |
+| C5.2 | Оновити `src/` дерево в шапці плану | [x] 2026-10-10 |
+| C5.3 | Fallback WinForms лише після зафіксованого блокера Rust | idle |
+
+**Зроблено 2026-10-10:** черга C майже закрита (C1.4 лишається reboot checklist у b1). **Далі після reboot:** пройти C1.4; інакше polish / C3.3 folder QA.
+
+### A. Панель керування (закрито як інкремент)
 
 1. [x] CPL hub: canonical `control.exe /name` (+ NotificationAreaIcons / Taskbar); власні Taskbar/мережа/звук у Settings / popouts.
-2. [~] Дрібні polish таскбару: #34 NIM sole-shell OK; live DWM thumbs / overlay icons — later; FG minimize-toggle уже в `taskbar::activate`.
-3. Недавні: read + RemoveDestination є; повний write `ICustomDestinationList` — out of scope.
-4. Fallback WinForms лише після зафіксованого блокера Rust.
-5. **Наступне:** Chrome OS folder-on-bar (drag іконки → папка 2×2) — test plan у native-taskbar-parity.
+2. [x] Chrome OS folder-on-bar (drag → папка 2×2) — код + unit tests; візуальний QA → C3.2/C3.3.
+3. [~] Дрібні polish таскбару → перенесено в **C3**.
+4. Недавні: read + RemoveDestination є; повний write ICDL — out of scope (C3.5).
+5. Fallback WinForms — C5.3.
 
-### B. Заміна Explorer — фази B0–B5
+### B. Заміна Explorer — фази B0–B5 (**код done**, лишилась ручна верифікація в C1)
 
-Мета: LiteShell як єдиний shell-процес користувача; поступово зняти залежність від `explorer.exe` і важких shell-хостів Win11 (RSS). Реалізація **після** стабільного шару A (control surface + щоденні жести таскбару без Explorer panel).
+Мета: LiteShell як єдиний shell-процес користувача; поступово зняти залежність від `explorer.exe` і важких shell-хостів Win11 (RSS).
 
 **Зафіксовані рішення**
 
@@ -138,12 +200,13 @@ flowchart LR
 - [x] Host relaunch на crash; exit **42** → restore Explorer (кнопка Settings).
 - [x] Work area: coexistence без dual AppBar (поки Explorer taskbar живий); sole shell — наш AppBar; SPI throttled.
 - [x] RSS без shell-explorer зафіксовано (~354 MB shell-ish, 2026-10-10) — див. shell-replace-b0.
-- [x] Panic restore handoff: destroy desktop/`SetShellWindow` **перед** start Explorer (шпалери + Settings без logoff). Ручна перевірка кнопки.
+- [x] Panic restore handoff: clear `SetShellWindow` + destroy desktop → `Shell=explorer` → **exit 42** → host/`restore-explorer-shell.ps1` стартує Explorer **після** смерті LiteShell; скрипт також гасить залишковий explorer перед Progman.
+- [x] Sole-shell: якщо Progman лишився при `Shell=LiteShell` — `dismiss_explorer_shell_if_needed` (taskkill) щоб B3 підняв стіл.
 - `start_dismiss` спрощено в B5.2 (single-shot; StartHost рідко з’являється при swallow LWin).
 
 **Після B1 зроблено:** B2 `Shell_TrayWnd` + NIM, B3 desktop, B4 Files, B5 slim hosts.
 
-**Exit:** логін → лише LiteShell як shell UI; Task Manager + panic працюють; RSS без shell-explorer зафіксовано.
+**Exit:** логін → лише LiteShell як shell UI; Task Manager + panic працюють; RSS без shell-explorer зафіксовано. Ручна перевірка panic → **C1.1–C1.2**.
 
 #### B2 — Власний tray host (#34)
 
@@ -157,17 +220,18 @@ flowchart LR
 
 **Exit:** типова tray-апка (Discord/Steam/etc.) показує меню ПКМ; corner pin працює.
 - [x] Sole-shell: власний `Shell_TrayWnd` + NIM_ADD `with_callback>0` / `owned=true` (лог 2026-10-10).
-- [ ] Ручна перевірка ПКМ Discord/Steam на цій сесії.
+- [ ] Ручна перевірка ПКМ Discord/Steam → **C1.3**.
 
 #### B3 — Власний desktop
 
 Мета: стіл без `Progman` / `WorkerW` Explorer.
 
 - [x] `src/desktop.rs`: dormant поки є `Progman` (Cairo); surface коли Progman відсутній (B1+)
-- [x] Шпалери `SPI_GETDESKWALLPAPER` + JPEG/PNG blit; іконки Desktop KF; ПКМ Refresh / New Folder / Display
-- [x] Win+D → `desktop::show_desktop` (minimize-all + focus) або Explorer `ToggleDesktop`
-- [x] Paste з clipboard; повніші New (shortcut); multi-monitor polish (`WM_DISPLAYCHANGE`)
-- [x] Кліки / drag іконок; layout у work area (не під баром); кеш іконок + throttle SETTINGCHANGE
+- [x] `SetShellWindow` на власний HWND (sole-shell); handoff знімає слот **до** старту Explorer
+- [x] Шпалери `SPI_GETDESKWALLPAPER` + JPEG/PNG blit; іконки Desktop KF; ПКМ Refresh / New Folder / Display / Paste / Shortcut
+- [x] Win+D → `desktop::show_desktop`: FORCEMINIMIZE чужих; hide LiteShell popouts; restore лише `LiteShellBar`
+- [x] Кліки / drag іконок; layout у work area (не під баром); кеш іконок + throttle SETTINGCHANGE; `WM_DISPLAYCHANGE`
+- Gaps (Delete/Rename/multi-select/…) → **C2**
 
 **Exit:** логін без Explorer desktop window → шпалери + іконки LiteShell.
 
@@ -198,11 +262,12 @@ flowchart LR
 - [x] Post-B1 shell-ish **~354 MB** vs B0 **~973 MB** (shell-replace-b0).
 - [x] Періодичний soft-hide `ShellHost` на reconcile (`rehide_shellhost_surfaces`); процес ~70 MB лишається (no kill).
 
-#### Зв’язок A → B
+#### Зв’язок A → B → C
 
-| A (зараз) | Відкриває |
-|---|---|
-| Control surface / CPL hub стабільні | B1 |
-| Таскбар жести без Explorer panel | B1 |
-| Tray UI overflow | B2 (після B1 swap) |
-| Desktop / file UI | B3–B4 |
+| Було | Відкрило | Далі |
+|---|---|---|
+| Control surface / CPL | B1 | C1 verify |
+| Таскбар жести | B1 | C3 polish |
+| Tray overflow + NIM | B2 | C1.3 ПКМ |
+| Desktop / Files | B3–B4 | C2 / C4 |
+| Slim hosts + RSS | B5 | C1.6 re-measure |

@@ -86,10 +86,46 @@ pub fn open_path(path: &Path) {
 
 pub fn open_in_explorer(path: &Path) {
     if path.is_dir() {
-        taskbar::shell_execute_open(&path.to_string_lossy());
+        // Folder window only — `/n` keeps Progman from replacing LiteShell (C4.2).
+        taskbar::open_cmd("explorer.exe", &format!("/n,\"{}\"", path.display()));
     } else {
         taskbar::open_file_location(&path.to_string_lossy());
     }
+    crate::desktop::after_thin_explorer_launch();
+}
+
+/// Path segments for the Files breadcrumb trail (drive/root → leaf).
+pub fn breadcrumbs(cwd: &Path) -> Vec<FileEntry> {
+    let mut chain = Vec::new();
+    let mut cur = Some(cwd.to_path_buf());
+    while let Some(path) = cur {
+        let name = if let Some(file) = path.file_name() {
+            file.to_string_lossy().into_owned()
+        } else {
+            // Drive root (`C:\`) or UNC prefix.
+            path.to_string_lossy().trim_end_matches('\\').to_string()
+        };
+        chain.push(FileEntry {
+            name,
+            path: path.clone(),
+            is_dir: true,
+        });
+        cur = path.parent().map(|p| p.to_path_buf());
+        if path.parent() == Some(path.as_path()) {
+            break;
+        }
+    }
+    chain.reverse();
+    // Prefer a friendly root label when it matches a Known Folder.
+    if let Some(first) = chain.first_mut() {
+        for root in roots() {
+            if root.path == first.path {
+                first.name = root.name;
+                break;
+            }
+        }
+    }
+    chain
 }
 
 #[cfg(test)]
@@ -101,5 +137,13 @@ mod tests {
         let r = roots();
         assert!(r.len() >= 3, "expected several Known Folder roots, got {}", r.len());
         assert!(r.iter().all(|e| e.is_dir && e.path.exists()));
+    }
+
+    #[test]
+    fn breadcrumbs_include_leaf() {
+        let dir = std::env::temp_dir();
+        let crumbs = breadcrumbs(&dir);
+        assert!(!crumbs.is_empty());
+        assert_eq!(crumbs.last().map(|c| c.path.as_path()), Some(dir.as_path()));
     }
 }

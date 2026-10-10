@@ -69,21 +69,25 @@
 
 **Shell-ish WS sum:** **~354 MB** (−~619 MB vs B0 baseline ~973). Hosts Start/Search/Widgets/SEH відсутні; лишається `ShellHost` (~71 MB, B5.4 soft-hide only).
 
-## Gaps Explorer у сесії (покриття пізніше)
+### Post-handoff re-measure (2026-10-10, після C1.1)
 
-| Gap | Фаза |
+Sole-shell знову: `explorer=0`, `liteshell` WS **~281 MB**, `owned=true`. Shell-ish sum **~670 MB** у цьому зрізі через пробудження SearchHost/SEH/Widgets після panic-циклу (не shell-explorer). Повторний declutter/логін має повернути ближче до ~354.
+
+## Gaps Explorer у сесії
+
+| Gap | Фаза / черга |
 |---|---|
-| Desktop icons / wallpaper / Progman | B3 |
-| Autoplay UI | B4+ / out of scope thin |
-| Shell restart після crash | B1 (relaunch / logoff) |
-| Власний `Shell_TrayWnd` + NIM ПКМ | B2 (#34) |
-| Folder windows без shell-explorer | B4 |
-| Гасіння StartMenuExperienceHost / SearchHost / Widgets | B5 |
+| Desktop icons / wallpaper / Progman | B3 **done** → polish **C2** у [liteshell-plan.md](./liteshell-plan.md) |
+| Autoplay UI | out of scope thin |
+| Shell restart після crash | B1 host relaunch **done** |
+| Власний `Shell_TrayWnd` + NIM ПКМ | B2 **done** → verify **C1.3** |
+| Folder windows без shell-explorer | B4 Files + thin explorer **done** |
+| Гасіння StartMenuExperienceHost / SearchHost / Widgets | B5 **done** |
 
 ## Exit B0
 
 - [x] Panic скрипт + кнопка Settings
 - [x] Baseline таблиця в цьому файлі
-- [ ] Ручна перевірка panic на тестовому профілі (обов’язково **перед** щоденним B1)
+- [ ] Ручна перевірка panic на sole-shell → **C1.1–C1.2** (план)
 
-Далі: [shell-replace-b1.md](./shell-replace-b1.md).
+Далі: [shell-replace-b1.md](./shell-replace-b1.md). Черга після B5: **C** у [liteshell-plan.md](./liteshell-plan.md).

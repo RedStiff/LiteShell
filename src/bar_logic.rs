@@ -865,10 +865,32 @@ pub fn expand_bar_inward(
 }
 
 /// Chrome OS shelf: short accent dash under a running tile (not a full-tile fill).
+/// `active` widens the dash for the foreground window (C3.2 polish).
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn chromeos_running_bar(tile_x: f32, tile_y: f32, tile_w: f32, tile_h: f32) -> (f32, f32, f32, f32) {
-    let x = tile_x + (tile_w - CHROMEOS_RUNNING_BAR_W) * 0.5;
+    chromeos_running_bar_ex(tile_x, tile_y, tile_w, tile_h, false)
+}
+
+pub fn chromeos_running_bar_ex(
+    tile_x: f32,
+    tile_y: f32,
+    tile_w: f32,
+    tile_h: f32,
+    active: bool,
+) -> (f32, f32, f32, f32) {
+    let bar_w = if active {
+        CHROMEOS_RUNNING_BAR_W * 1.75
+    } else {
+        CHROMEOS_RUNNING_BAR_W
+    };
+    let bar_h = if active {
+        CHROMEOS_RUNNING_BAR_H + 0.5
+    } else {
+        CHROMEOS_RUNNING_BAR_H
+    };
+    let x = tile_x + (tile_w - bar_w) * 0.5;
     let y = tile_y + tile_h - 5.0;
-    (x, y, CHROMEOS_RUNNING_BAR_W, CHROMEOS_RUNNING_BAR_H)
+    (x, y, bar_w, bar_h)
 }
 
 /// Preview grid side length: 2×2, then 3×3, then 4×4 as the folder fills.
@@ -1833,6 +1855,8 @@ mod tests {
         assert!(h < 4.0);
         assert!(x > 0.0 && x + w < 36.0);
         assert!(y > 20.0);
+        let (_, _, aw, _) = chromeos_running_bar_ex(0.0, 0.0, 36.0, 36.0, true);
+        assert!(aw > w);
     }
 
     #[test]

@@ -8,9 +8,10 @@ use std::path::Path;
 
 use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, MAX_PATH, TRUE};
+use windows::Win32::Foundation::ERROR_SUCCESS;
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE,
-    REG_DWORD, REG_OPTION_NON_VOLATILE,
+    RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_WRITE, REG_DWORD,
+    REG_OPTION_NON_VOLATILE,
 };
 use windows::Win32::System::Services::{
     ChangeServiceConfigW, CloseServiceHandle, ControlService, OpenSCManagerW, OpenServiceW,
@@ -294,26 +295,30 @@ fn configure_wsearch(mode: WsearchMode) -> Result<&'static str, String> {
 }
 
 fn set_dword(subkey: windows::core::PCWSTR, value_name: windows::core::PCWSTR, data: u32) {
+    // KEY_WRITE (not KEY_SET_VALUE alone) is required so RegCreateKeyEx can create
+    // missing intermediate keys under HKCU\Software\Policies\….
     unsafe {
         let mut key = HKEY::default();
         let mut disposition = 0u32;
-        if RegCreateKeyExW(
+        let create = RegCreateKeyExW(
             HKEY_CURRENT_USER,
             subkey,
             Some(0),
             None,
             REG_OPTION_NON_VOLATILE,
-            KEY_SET_VALUE,
+            KEY_WRITE,
             None,
             &mut key,
             Some(std::ptr::addr_of_mut!(disposition).cast()),
-        )
-        .is_err()
-        {
-            logutil::info("slim_hosts: RegCreateKeyEx failed");
+        );
+        if create != ERROR_SUCCESS {
+            logutil::info(&format!(
+                "slim_hosts: RegCreateKeyEx failed status={} (need KEY_WRITE / policy path)",
+                create.0
+            ));
             return;
         }
-        let ok = RegSetValueExW(
+        let set = RegSetValueExW(
             key,
             value_name,
             Some(0),
@@ -322,11 +327,13 @@ fn set_dword(subkey: windows::core::PCWSTR, value_name: windows::core::PCWSTR, d
                 (&data as *const u32).cast::<u8>(),
                 4,
             )),
-        )
-        .is_ok();
+        );
         let _ = RegCloseKey(key);
-        if !ok {
-            logutil::info("slim_hosts: RegSetValueEx failed");
+        if set != ERROR_SUCCESS {
+            logutil::info(&format!(
+                "slim_hosts: RegSetValueEx failed status={}",
+                set.0
+            ));
         }
     }
 }
