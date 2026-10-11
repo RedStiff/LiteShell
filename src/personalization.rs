@@ -4,26 +4,29 @@
 //! keeps it (`SPI_SETDESKWALLPAPER`, `HKCU\Control Panel\Desktop`, `COLOR_BACKGROUND`) —
 //! Explorer shows the same after a restore.
 //! The UI is the chrome-styled «Персоналізація» popout in `ui.rs`; this module only reads,
-//! applies and runs the two system pickers (file, colour).
+//! applies, feeds the in-app wallpaper picker (M3: places, folder listing, thumbnails) and
+//! runs the system colour picker.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
-use windows::core::{w, PCWSTR, PWSTR};
+use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, ERROR_SUCCESS, HWND};
 use windows::Win32::Graphics::Gdi::{GetSysColor, SetSysColors, COLOR_BACKGROUND};
 use windows::Win32::System::Registry::{
     RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ,
 };
+use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
 use windows::Win32::UI::Controls::Dialogs::{
-    ChooseColorW, GetOpenFileNameW, CC_ANYCOLOR, CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW,
-    OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST,
-    OPENFILENAMEW,
+    ChooseColorW, CC_ANYCOLOR, CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW,
 };
+use windows::Win32::UI::Shell::{FOLDERID_Desktop, FOLDERID_Downloads, FOLDERID_Pictures};
 use windows::Win32::UI::WindowsAndMessaging::{
     SystemParametersInfoW, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SPI_SETDESKWALLPAPER,
 };
 
+use crate::files::FileEntry;
+use crate::known_folders;
 use crate::loc;
 use crate::logutil;
 
@@ -246,40 +249,111 @@ pub fn readable_picture(path: &Path) -> bool {
     image::image_dimensions(path).is_ok()
 }
 
-/// System «Open» dialog for a wallpaper, starting in the folder of `current`. Modal on the
-/// calling thread — run it off the UI thread (COM initialised).
-pub fn pick_wallpaper(owner: Option<HWND>, current: Option<&Path>) -> Option<PathBuf> {
-    let folder = current
-        .and_then(Path::parent)
-        .map(|dir| wide(&dir.to_string_lossy()));
-    // Pairs of «label NUL pattern NUL», closed by one more NUL.
-    let filter = wide(&format!(
-        "{} (*.jpg;*.jpeg;*.png;*.bmp)\0*.jpg;*.jpeg;*.png;*.bmp\0{} (*.*)\0*.*\0",
-        loc::t("Зображення", "Pictures"),
-        loc::t("Усі файли", "All files"),
-    ));
-    let title = loc::wide("Вибір шпалер", "Choose a wallpaper");
-    let mut file = [0u16; 1024];
-    let mut dialog = OPENFILENAMEW {
-        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
-        hwndOwner: owner.unwrap_or_default(),
-        lpstrFilter: PCWSTR(filter.as_ptr()),
-        nFilterIndex: 1,
-        lpstrFile: PWSTR(file.as_mut_ptr()),
-        nMaxFile: file.len() as u32,
-        lpstrInitialDir: folder.as_ref().map_or(PCWSTR::null(), |dir| PCWSTR(dir.as_ptr())),
-        lpstrTitle: PCWSTR(title.as_ptr()),
-        Flags: OFN_EXPLORER
-            | OFN_FILEMUSTEXIST
-            | OFN_PATHMUSTEXIST
-            | OFN_HIDEREADONLY
-            | OFN_NOCHANGEDIR,
-        ..Default::default()
+/// What the wallpaper picker lists and the desktop can paint.
+const WALLPAPER_EXTENSIONS: [&str; 4] = ["jpg", "jpeg", "png", "bmp"];
+/// Thumbnails of the wallpaper picker fit this box (px) — twice the card, for scaled displays.
+const THUMB_BOX: (u32, u32) = (248, 156);
+/// `GetDriveTypeW` — a local hard disk.
+const DRIVE_FIXED: u32 = 3;
+
+pub fn is_wallpaper_file(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| {
+        WALLPAPER_EXTENSIONS
+            .iter()
+            .any(|known| ext.eq_ignore_ascii_case(known))
+    })
+}
+
+/// Shortcuts of the wallpaper picker (M3): Pictures / Desktop / Downloads, the wallpapers
+/// Windows ships and the fixed drives.
+pub fn wallpaper_places() -> Vec<FileEntry> {
+    let mut out = Vec::new();
+    let mut push = |name: String, path: Option<PathBuf>| {
+        if let Some(path) = path.filter(|path| path.is_dir()) {
+            out.push(FileEntry {
+                name,
+                path,
+                is_dir: true,
+            });
+        }
     };
-    if !unsafe { GetOpenFileNameW(&mut dialog) }.as_bool() {
-        return None;
+    push(
+        loc::t("Зображення", "Pictures").to_string(),
+        known_folders::known_folder(&FOLDERID_Pictures),
+    );
+    push(
+        loc::t("Робочий стіл", "Desktop").to_string(),
+        known_folders::known_folder(&FOLDERID_Desktop),
+    );
+    push(
+        loc::t("Завантаження", "Downloads").to_string(),
+        known_folders::known_folder(&FOLDERID_Downloads),
+    );
+    push(
+        loc::t("Шпалери Windows", "Windows wallpapers").to_string(),
+        std::env::var_os("SystemRoot").map(|root| PathBuf::from(root).join("Web")),
+    );
+    let drives = unsafe { GetLogicalDrives() };
+    for letter in b'A'..=b'Z' {
+        if drives & (1 << (letter - b'A')) == 0 {
+            continue;
+        }
+        let root = format!("{}:\\", letter as char);
+        let kind = unsafe { GetDriveTypeW(PCWSTR(wide(&root).as_ptr())) };
+        if kind == DRIVE_FIXED {
+            push(format!("{}:", letter as char), Some(PathBuf::from(root)));
+        }
     }
-    Some(PathBuf::from(from_wide(&file)))
+    out
+}
+
+/// Folder the wallpaper picker opens in: where the current picture lives, else the first
+/// place (Pictures).
+pub fn wallpaper_start_dir(current: Option<&Path>, places: &[FileEntry]) -> Option<PathBuf> {
+    current
+        .and_then(Path::parent)
+        .filter(|dir| dir.is_dir())
+        .map(Path::to_path_buf)
+        .or_else(|| places.first().map(|place| place.path.clone()))
+}
+
+/// `(subfolders, pictures)` of `dir`, each sorted by name.
+pub fn list_wallpaper_dir(dir: &Path) -> Result<(Vec<FileEntry>, Vec<FileEntry>), String> {
+    let (dirs, files): (Vec<_>, Vec<_>) = crate::files::list_dir(dir)?
+        .into_iter()
+        .partition(|entry| entry.is_dir);
+    let pictures = files
+        .into_iter()
+        .filter(|entry| is_wallpaper_file(&entry.path))
+        .collect();
+    Ok((dirs, pictures))
+}
+
+/// Small RGBA copy of a picture for the picker: `(width, height, pixels)`. Decodes the whole
+/// file — call it off the UI thread.
+pub fn wallpaper_thumb(path: &Path) -> Option<(usize, usize, Vec<u8>)> {
+    let thumb = image::open(path)
+        .ok()?
+        .thumbnail(THUMB_BOX.0, THUMB_BOX.1)
+        .to_rgba8();
+    let (width, height) = (thumb.width() as usize, thumb.height() as usize);
+    (width > 0 && height > 0).then(|| (width, height, thumb.into_raw()))
+}
+
+/// Texture part — `(u0, v0, u1, v1)` — that covers a `dw`×`dh` card with a `tw`×`th`
+/// thumbnail without distorting it: the overflow is cropped evenly.
+pub fn cover_uv(tw: f32, th: f32, dw: f32, dh: f32) -> (f32, f32, f32, f32) {
+    if tw <= 0.0 || th <= 0.0 || dw <= 0.0 || dh <= 0.0 {
+        return (0.0, 0.0, 1.0, 1.0);
+    }
+    let (image, card) = (tw / th, dw / dh);
+    if image > card {
+        let shown = card / image;
+        ((1.0 - shown) / 2.0, 0.0, (1.0 + shown) / 2.0, 1.0)
+    } else {
+        let shown = image / card;
+        (0.0, (1.0 - shown) / 2.0, 1.0, (1.0 + shown) / 2.0)
+    }
 }
 
 /// System colour dialog, starting at `color`. Modal on the calling thread.
@@ -349,6 +423,80 @@ fn from_wide(text: &[u16]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wallpaper_files_by_extension() {
+        for name in ["a.jpg", "a.JPEG", "b.Png", r"C:\Pics\c.bmp"] {
+            assert!(is_wallpaper_file(Path::new(name)), "{name}");
+        }
+        for name in ["a.gif", "a.webp", "jpg", "a.jpg.txt", "folder"] {
+            assert!(!is_wallpaper_file(Path::new(name)), "{name}");
+        }
+    }
+
+    #[test]
+    fn wallpaper_dir_lists_folders_and_pictures_only() {
+        let dir = std::env::temp_dir().join(format!("liteshell-m3-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Sub")).unwrap();
+        for name in ["b.png", "A.JPG", "notes.txt", "clip.gif"] {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+        let (dirs, pictures) = list_wallpaper_dir(&dir).unwrap();
+        assert_eq!(dirs.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["Sub"]);
+        assert_eq!(
+            pictures.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
+            ["A.JPG", "b.png"]
+        );
+        // Not a picture the decoder can read — no thumbnail, no panic.
+        assert!(wallpaper_thumb(&dir.join("b.png")).is_none());
+        assert!(list_wallpaper_dir(&dir.join("missing")).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wallpaper_thumb_fits_the_box() {
+        let dir = std::env::temp_dir().join(format!("liteshell-m3t-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("wide.png");
+        image::RgbaImage::from_pixel(992, 312, image::Rgba([10, 20, 30, 255]))
+            .save(&file)
+            .unwrap();
+        let (width, height, pixels) = wallpaper_thumb(&file).unwrap();
+        assert_eq!((width, height), (248, 78));
+        assert_eq!(pixels.len(), width * height * 4);
+        assert_eq!(&pixels[..4], [10, 20, 30, 255]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wallpaper_starts_next_to_the_current_picture() {
+        let places = vec![FileEntry {
+            name: "Pictures".into(),
+            path: PathBuf::from(r"C:\Pictures"),
+            is_dir: true,
+        }];
+        let temp = std::env::temp_dir();
+        assert_eq!(
+            wallpaper_start_dir(Some(&temp.join("wall.jpg")), &places),
+            Some(temp)
+        );
+        assert_eq!(
+            wallpaper_start_dir(Some(Path::new(r"Z:\gone\wall.jpg")), &places),
+            Some(PathBuf::from(r"C:\Pictures"))
+        );
+        assert_eq!(wallpaper_start_dir(None, &[]), None);
+    }
+
+    #[test]
+    fn cover_crops_the_overflowing_side() {
+        // 2:1 thumbnail on a 1:1 card: the middle half of the width.
+        assert_eq!(cover_uv(200.0, 100.0, 80.0, 80.0), (0.25, 0.0, 0.75, 1.0));
+        // 1:2 thumbnail on a 1:1 card: the middle half of the height.
+        assert_eq!(cover_uv(100.0, 200.0, 80.0, 80.0), (0.0, 0.25, 1.0, 0.75));
+        assert_eq!(cover_uv(160.0, 100.0, 80.0, 50.0), (0.0, 0.0, 1.0, 1.0));
+        assert_eq!(cover_uv(0.0, 100.0, 80.0, 50.0), (0.0, 0.0, 1.0, 1.0));
+    }
 
     #[test]
     fn colorref_round_trip() {

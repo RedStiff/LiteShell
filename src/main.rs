@@ -22,6 +22,7 @@ mod logutil;
 mod notifications;
 mod personalization;
 mod pins;
+mod popout_geom;
 mod settings;
 mod shell_ops;
 mod shell_swap;

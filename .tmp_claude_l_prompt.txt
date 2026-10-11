@@ -1,0 +1,36 @@
+You are in d:\Projects\LiteShell (sole-shell, UA). Queue **L** — after K (done). No commit. No installer. Implement, test, docs. End with summary + `L_EXIT=0|1`.
+
+## Already done (do not redo)
+- **K**: `floating_header` separate Close 32×32 / drag grip; Personalize 540×820; pills Персоналізація|Панель; bar RMB = tools (`paint_bar_tools_panel`).
+- Chrome OS QEMU notes in `docs/explorer-chromeos-gap.md` §3b + `research/chromeos-flex/README.md`.
+
+## L leftovers from aborted run
+Partial rename scaffolding may remain in `desktop.rs` (constants / fields) with **call sites removed** so the tree compiles (8 dead-code warnings). Either finish L1 properly or strip dead stubs — prefer **finish L1**.
+
+## L1 — In-place desktop rename (high)
+F2 / Rename → edit **on the icon cell** (not Win32 dialog as primary).
+- Enter commits (stem without ext for files; folders full name); Esc cancels; click-away: commit if non-empty valid else cancel.
+- Namespace icons: no rename. Multi-select: primary only. Keep position; update `positions` key after rename.
+- Dialog = fallback only if in-place cannot start (log once).
+- Unit tests for stem rules where pure.
+
+## L2 — Files → Free floating
+`PopoutId::Files` → `PopoutAnchor::Free` like Personalize; `floating_header` «Файли»; ~560×640; Win+E / breadcrumbs / Esc; don’t break sole-shell reclaim.
+
+## L3 — Settings cleanup
+Settings HWND now hosts tools menu — keep that. Remove any dead `paint_settings_panel` if superseded by `paint_bar_settings_cards` + `paint_bar_tools_panel`. One clear path.
+
+## L4 — Chrome OS script mirror (small)
+Mirror helper under `research/chromeos-flex/` that documents/launches via `D:\Projects\chromeos-vm\run-vm.ps1` (wrapper or copy of try-order). Do not require VM up. Gap doc §3b already has try order — extend if needed.
+
+## L5 — Plan
+**L** table + smoke in `docs/liteshell-plan.md`; update gap rows for rename / Files Free.
+
+## Constraints
+`cargo check` + `cargo test --bin liteshell`. UA loc::t. No Docker pull. No commit.
+
+## Smoke
+1. F2 on desktop file → on-icon edit; Enter/Esc; position kept.
+2. Win+E → Free Files; drag title; X closes.
+3. ПКМ bar tools + Personalize «Панель» still work.
+4. chromeos helper prints clear message if VM folder missing.

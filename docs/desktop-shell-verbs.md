@@ -96,14 +96,15 @@ Open / Properties — через shell parsing name або `IContextMenu` на P
 `IShellFolder` + `GetUIObjectOf` + `QueryContextMenu` / `TrackPopupMenu` / `InvokeCommand`.
 
 - Desktop: ПКМ на іконці → меню елемента (усе виділення, якщо іконка в ньому, інакше лише вона); ПКМ на порожньому місці знімає виділення → фонове меню
-- Files (`ui.rs` → `shell_ops::show_shell_context_menu`, owner = Files popout HWND): рядок cwd / корінь (вкл. `shell:MyComputerFolder`) + порожнє місце cwd; якщо меню не збирається — egui fallback (Open / Explorer / Rename / Delete / Properties)
+- Files (`ui.rs` → `shell_ops::show_shell_context_menu`, owner = Files popout HWND): рядок cwd / корінь (вкл. `shell:MyComputerFolder`) + порожнє місце cwd; якщо меню не збирається — egui fallback (Open / Explorer / Rename / Delete / Properties). Files — окреме Free-вікно з заголовком (L2), не flyout біля Start
 - LiteShell-only після separator (id `< SHELL_CMD_FIRST`): Refresh / Sort by name / Align to grid / Auto arrange, далі Display / Personalize / System — **лише у фоновому меню столу** (F3.2). Меню іконки = тільки shell verbs, або fallback Open / Rename / Delete / Properties, якщо `IContextMenu` не зібрався
 - **IContextMenu2/3 (F3.3):** каскади «Створити» / «Надіслати» / «Відкрити за допомогою» shell заповнює ліниво, по `WM_INITMENUPOPUP`; owner-draw пункти розширень потребують `WM_MEASUREITEM` / `WM_DRAWITEM`. `shell_ops::track_shell_menu` на час `TrackPopupMenu` сабкласить owner (`SetWindowSubclass`) і передає ці повідомлення + `WM_MENUCHAR` у `HandleMenuMsg2` (`IContextMenu3`) або `HandleMenuMsg` (`IContextMenu2`). Owner мусить належати потоку, що викликає; `InvokeCommand` іде до `DestroyMenu`
 - **ARW_HIDE (F3.1):** без Explorer згорнуті вікна лишаються заголовками внизу ліворуч. Поки LiteShell володіє столом, `desktop::set_minimized_hidden` робить GET `MINIMIZEDMETRICS` → `iArrange |= ARW_HIDE` → SET (лише сесія, без запису в реєстр); `shutdown_for_explorer_restore` знімає біт, якщо ставили ми
 - **F4 (polish):**
   - *Згорнуті вікна.* `ARW_HIDE` сам по собі в Win11 без таскбару Explorer заголовків не ховає. `desktop::park_minimized` переносить iconic-вікно на −32000,−32000 (`SWP_ASYNCWINDOWPOS`, щоб не зависнути на «мертвому» застосунку); вікно лишається `IsWindowVisible`, тому `taskbar::classify_window` не змінювався. Джерела: `taskbar::activate` (Minimize), sweep на старті поверхні та після Win+D, WinEvent-хук `EVENT_SYSTEM_MINIMIZESTART` (подія може випередити саме згортання — повтор на наступних тиках `sync`). Вікна з вищим integrity level перемістити не можна (UIPI).
   - *Клітинка кліку.* Фонове меню запамʼятовує точку ПКМ (`pending_place`, TTL 120 с — майстер ярлика, довге копіювання); скасування меню або пункт, що нічого не створює, її скидає. `ensure_default_positions` ставить нові ключі через `next_free_cell` — від клітинки кліку або від лівого верхнього кута, пропускаючи зайняті.
-  - *Rename.* Shell-меню збирається без `CMF_CANRENAME` і без DefView, тож власного Rename зазвичай немає (лише PowerRename). Для одного FS-елемента: якщо точний «Перейменувати» / «Rename» у shell-меню є — його id перехоплюється, інакше LiteShell вставляє свій пункт над «Властивості». Обидва ведуть у `shell_ops::rename_path` → `prompt_text_owned` (Win32-вікно, без PowerShell).
+  - *Rename.* Shell-меню збирається без `CMF_CANRENAME` і без DefView, тож власного Rename зазвичай немає (лише PowerRename). Для одного FS-елемента: якщо точний «Перейменувати» / «Rename» у shell-меню є — його id перехоплюється, інакше LiteShell вставляє свій пункт над «Властивості». Обидва ведуть у `desktop::rename_item` → `shell_ops::rename_path` → `prompt_text_owned` (Win32-вікно LiteShell, без PowerShell; імʼя без розширення виділене) — той самий діалог, що й у Files.
+  - *Rename = діалог (M4).* F2 або «Перейменувати» відкриває діалог; редактора на клітинці (L1) більше немає — вибір користувача. Порожнє, незмінене імʼя чи імʼя з `\ / : * ? " < > |` — без змін; наявний файл із таким імʼям — без змін (лог), зміна лише регістру дозволена. `positions` / виділення переходять на новий шлях (`rekey_renamed`) — іконка не зсувається. Namespace-іконки не перейменовуються; у мультивиділенні F2 бере іконку, клікнуту останньою (`rename_candidate`).
   - *Дублі фонового меню.* `background_dedupe` сканує верхній рівень shell-меню (`shell_ops::menu_labels`): Refresh — точний збіг, Display / Personalize / System — за початком слова («Підсистема…» ≠ «Система»). Знайдені shell-пункти Refresh / Display / Personalize виконує LiteShell (`ms-settings:` у sole-shell мертвий); System лише не дублюється.
 
 Learn: [IContextMenu](https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nn-shobjidl_core-icontextmenu).
@@ -113,9 +114,9 @@ Learn: [IContextMenu](https://learn.microsoft.com/en-us/windows/win32/api/shobji
 Фоновий `IContextMenu` (`CreateViewObject`) дає New / Paste / Properties + розширення. **View / Sort by / Refresh** додає DefView Explorer-а (`IShellView`), якого в sole-shell немає — тому shell-меню їх не містить, а якби й містило, вони б не керували вікном LiteShell.
 
 - **Refresh** — завжди в LiteShell-блоці (раніше лише у fallback).
-- **Sort by name** — разова дія, не прапорець: скидає `positions` і перепаковує сітку в порядку `list_items` (namespace → теки → файли за іменем), пише layout JSON. `auto_arrange` / `align_to_grid` не змінює. Сіре, коли Auto arrange увімкнено (порядок уже такий).
-- **View** (розмір іконок) — не реалізовано, іконки фіксовані 48 px → черга **H1** ([desktop-personalization.md](./desktop-personalization.md)).
-- Поза E6: in-place rename, злиття Public Desktop.
+- **Sort by** — cascade Name / Size / Type / Date (J2): разова дія, скидає `positions` і пакує сітку (namespace перші), пише layout JSON. Сіре при Auto arrange.
+- **View** — Small/Medium/Large (H1) + «Показати значки робочого столу» (J2).
+- Поза E6: злиття Public Desktop.
 
 ## E7 spot-check
 

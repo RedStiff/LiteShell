@@ -1,0 +1,20 @@
+# Chrome OS Flex in QEMU via Docker (dockurr/chromeos).
+# UI: http://localhost:8006 after `docker compose up -d`
+# Needs: Docker Desktop + nested virtualization, ~16 GB disk.
+services:
+  chromeos:
+    image: dockurr/chromeos
+    container_name: liteshell-chromeos-flex
+    environment:
+      VERSION: "stable"
+    devices:
+      - /dev/kvm
+      - /dev/net/tun
+    cap_add:
+      - NET_ADMIN
+    ports:
+      - "8006:8006"
+    volumes:
+      - ./storage:/storage
+    restart: unless-stopped
+    stop_grace_period: 2m

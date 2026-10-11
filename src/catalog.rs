@@ -4,6 +4,7 @@ use std::fs;
 use std::hash::{Hash, Hasher};
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use image::RgbaImage;
 use windows::core::{Interface, PCWSTR};
@@ -318,17 +319,39 @@ pub fn ensure_icon_cached(item: &StartItem) -> Option<PathBuf> {
     }
 }
 
+/// Paths whose extract already failed this process — skip retry + ERROR spam (J1).
+fn failed_icon_cache() -> &'static Mutex<HashSet<PathBuf>> {
+    static FAILED: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+    FAILED.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
 fn extract_and_cache_icon(source: &Path, lnk: &Path) -> PathBuf {
     let cache_path = cache_file_for(source, lnk);
     if cache_path.is_file() && png_has_visible_pixels(&cache_path) {
         return cache_path;
     }
+    if failed_icon_cache()
+        .lock()
+        .map(|failed| failed.contains(&cache_path))
+        .unwrap_or(false)
+    {
+        return cache_path;
+    }
     let _ = fs::remove_file(&cache_path);
 
     match extract_icon_png(source, lnk, &cache_path) {
-        Ok(()) => cache_path,
+        Ok(()) => {
+            if let Ok(mut failed) = failed_icon_cache().lock() {
+                failed.remove(&cache_path);
+            }
+            cache_path
+        }
         Err(err) => {
-            logutil::error(&format!("icon cache {}: {err}", lnk.display()));
+            if let Ok(mut failed) = failed_icon_cache().lock() {
+                if failed.insert(cache_path.clone()) {
+                    logutil::info(&format!("icon cache miss {}: {err}", lnk.display()));
+                }
+            }
             cache_path
         }
     }

@@ -1,0 +1,42 @@
+You are in d:\Projects\LiteShell (sole-shell, UA). Queue **K** — user-facing Personalize UX. No commit. No installer. No Docker. Maximize quality. `cargo check` + `cargo test --bin liteshell`. End with summary + `K_EXIT=0|1`.
+
+A premature Queue L session was killed — **K is NOT done yet** (PERSONALIZE still 440×720; `floating_header` still overlays drag on X). Do K fully. Do not start L.
+
+## User feedback (live, 2026-10-11)
+1. Personalize: drag zones feel wrong; **close (X) hard to hit**.
+2. Window should be **larger** so cards fit comfortably.
+3. Move **LiteShell settings** out of the **taskbar context menu** into **Personalization**; bar RMB popout keeps **tools only** (Task Manager, CPL, folder, shell restore/exit… — not edge/combine/checkboxes).
+
+## Root cause
+`floating_header` in `src/ui.rs` (~9310): after title + X it does `ui.interact(row.response.rect, … Sense::drag())` over the **entire** header → steals clicks from X and makes drag feel wrong.
+
+## K1 — Floating header (Personalize + Display share it)
+- Title-bar strip with clear regions:
+  - **Close** first on the right: hit ≥ 32×32 dip, hover fill, `GLYPH_CLOSE`, tooltip.
+  - **Drag** = title + remaining left/empty header space **excluding** close rect. Never layer drag over X.
+- Keep `drag_window()` via `PersonalizeCmd::Drag` / `DisplayCmd::Drag` → `start_popout_drag`.
+
+## K2 — Personalize size
+- Bump to ~540×820 (or similar). Update `PERSONALIZE_WIDTH_DIP` / `PERSONALIZE_HEIGHT_DIP` + `popout_fit_limits`.
+- Scroll body uses new height; header padding slightly larger if helpful.
+
+## K3 — LiteShell settings → Personalize; bar menu = tools
+- Today: bar empty RMB → `BarCmd::OpenSettings` → `paint_settings_panel` (`PopoutId::Settings`) ~8913 / ~5953.
+- Embed taskbar options into Personalize as section «Панель» / pills Personalization | Taskbar. Refactor shared body from `paint_settings_panel` that returns `BarCmd` (`ReplaceSettings`, `SetEdge`, shell buttons).
+- Bar RMB: **do not** open Settings-only flyout as primary. Open Personalize (optionally scroll to Панель) **or** a slim tools-only menu (Task Manager / CPL / LiteShell folder / shell B1 buttons / Exit). Prefer: tools stay on bar RMB; settings only inside Personalize.
+- Pass `&Settings` into `paint_personalize_panel`; wire cmds through `apply_bar_cmd`.
+
+## K4 — Docs
+- Add **K** table + smoke to `docs/liteshell-plan.md`.
+- Touch `docs/desktop-personalization.md` if needed.
+
+## Out of scope
+- Chrome OS QEMU (parent agent documents `D:\Projects\chromeos-vm`).
+- In-place rename / Files Free (Queue L later).
+- Commit.
+
+## Smoke
+1. ПКМ стіл → Personalize: X closes first try; drag title (not X) moves window.
+2. Wider/taller; readable cards.
+3. Edge / auto-hide / combine editable inside Personalize; bar RMB is tools, not full settings flyout.
+4. Display Free header X/drag still OK.

@@ -1,0 +1,48 @@
+You are in d:\Projects\LiteShell (sole-shell, UA). Queue **M**. No commit. Maximize quality. `cargo check` + `cargo test --bin liteshell`. End with summary + `M_EXIT=0|1`.
+
+## User feedback (live)
+1. Personalize still drags only near the «Персоналізація» **label**, not the whole window title-bar chrome.
+2. Add **resize**; size must **persist** across relaunch and reboot.
+3. Wallpaper «Огляд…» is still classic Win32 `GetOpenFileName` — want **chrome/egui** picker.
+4. Prefer **popup rename dialog** again — revert L1 in-place EDIT as primary.
+
+Chrome OS QEMU: **out of scope** (parent + OpenCode).
+
+## M1 — Real title-bar drag (+ resize hit) for Free windows
+Root: drag is only egui `floating_header` → `drag_window()`. Top `PAD_PANEL` margin and empty chrome feel dead; users expect OS title-bar behaviour.
+
+Do both (belt + suspenders):
+1. **Win32 `WM_NCHITTEST`** in `frameless_wnd_proc` (or Free-only subclass): for Free popouts (Personalize, Display, Files — detect via title class / stored hwnd set), if cursor in top caption band (~40–48 dip × scale) and **not** in close button zone (right ~40 dip), return **`HTCAPTION`**. On edges/corners return `HTLEFT`/`HTRIGHT`/`HTTOP`/… (8-way) so the user can size the window. Client area stays `HTCLIENT`.
+2. Keep egui ✕ working (close zone = HTCLIENT). Optionally keep egui Drag as backup.
+3. Visually treat the header as a full-width chrome strip (slightly taller / filled elevated bar) so the grip is obvious — not “just the text”.
+
+Mark Free hwnds when created (`make_popout` Free → register) so bar HWND does not get HTCAPTION.
+
+## M2 — Persist Free window size
+- `with_resizable(true)` for Free popouts (Personalize at least; Display + Files too if easy).
+- On `WindowEvent::Resized` / moved: update `width_dip`/`height_dip`, clamp with existing `popout_fit_limits`.
+- Persist in `%LOCALAPPDATA%\LiteShell\settings.json` (or small `popouts.json`): e.g. `personalize_size: [w,h]`, optional display/files. Load on create / first show.
+- Survive reboot = disk persist (not session-only). Default constants if missing.
+
+## M3 — Chrome wallpaper picker
+Replace `personalization::pick_wallpaper` / `GetOpenFileNameW` path used from Personalize Browse with an **in-app** picker:
+- egui Free popout or modal layer: list Pictures / Desktop / Downloads (KF), breadcrumbs, filter jpg/png/bmp/jpeg, double-click or «Вибрати» applies; Cancel closes.
+- Stay chrome-styled (cards, pills). No classic common-dialog as primary.
+- Keep `pick_color` Win32 for now unless trivial.
+
+## M4 — Rename = dialog again
+- `desktop::rename_item` / F2 / ПКМ Rename → `shell_ops::rename_path` (existing LiteShell prompt dialog) only.
+- Remove or disable in-place EDIT (`begin_inplace_rename`, subclass, WM_APP_RENAME_END). Prefer delete dead code so 0 warnings.
+- Update gap/plan docs: rename = dialog (user preference), not in-place.
+
+## M5 — Docs
+Short **M** table + smoke in `docs/liteshell-plan.md`; touch personalization docs.
+
+## Constraints
+Match style. No Docker. No commit. Tests green.
+
+## Smoke
+1. Drag Personalize by empty header chrome / title bar — whole band; ✕ still easy.
+2. Resize Personalize; restart LiteShell — same size.
+3. Browse wallpaper — egui picker, not Win32 OFN.
+4. F2 → rename dialog popup (not on-icon EDIT).

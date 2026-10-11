@@ -145,7 +145,8 @@ pub fn rename_path(owner: Option<HWND>, path: &Path) -> Option<PathBuf> {
     }
     let parent = path.parent()?;
     let dest = parent.join(new_name);
-    if dest.exists() {
+    // A case-only change «exists» as the item itself.
+    if dest.exists() && new_name.to_lowercase() != current.to_lowercase() {
         logutil::info(&format!(
             "shell_ops: rename aborted — exists {}",
             dest.display()

@@ -11,6 +11,8 @@ use crate::logutil;
 pub const COLOR_PANEL: Color32 = Color32::from_rgb(0x20, 0x21, 0x24);
 /// Elevated fill (chips, search pill, rows).
 pub const COLOR_ELEVATED: Color32 = Color32::from_rgb(0x3c, 0x40, 0x43);
+/// Title bar of a floating window — between the panel and its elevated cards.
+pub const COLOR_CAPTION: Color32 = Color32::from_rgb(0x2d, 0x2f, 0x33);
 /// Rounded-row hover.
 pub const COLOR_HOVER: Color32 = Color32::from_rgb(0x5f, 0x63, 0x68);
 /// Selected / Google Blue accent fill.
@@ -85,6 +87,9 @@ pub fn panel() -> Color32 {
 }
 pub fn elevated() -> Color32 {
     COLOR_ELEVATED
+}
+pub fn caption() -> Color32 {
+    COLOR_CAPTION
 }
 pub fn hover() -> Color32 {
     COLOR_HOVER

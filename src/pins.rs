@@ -3,6 +3,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 
@@ -14,6 +15,32 @@ pub struct Pin {
     #[serde(alias = "exe")]
     pub path: String,
     pub title: String,
+}
+
+/// A pin change asked for outside the UI thread (desktop drag / ПКМ, I3). The UI owns the
+/// live pin list, so it applies the request and saves.
+#[derive(Clone, Debug)]
+pub enum PinRequest {
+    /// Pin a `.lnk` / `.exe` (no-op if already pinned).
+    Pin(String),
+    Toggle { path: String, title: String },
+}
+
+type Requester = Box<dyn Fn(PinRequest) + Send + Sync>;
+
+static REQUESTER: OnceLock<Requester> = OnceLock::new();
+
+/// How `request` reaches the egui loop (an `EventLoopProxy` send).
+pub fn set_requester(requester: impl Fn(PinRequest) + Send + Sync + 'static) {
+    let _ = REQUESTER.set(Box::new(requester));
+}
+
+/// Safe from any thread.
+pub fn request(request: PinRequest) {
+    match REQUESTER.get() {
+        Some(requester) => requester(request),
+        None => logutil::info("pins: request ignored — UI not running yet"),
+    }
 }
 
 pub fn pins_path() -> PathBuf {
@@ -284,6 +311,14 @@ pub fn apply_pin_from_path(pins: &mut Vec<Pin>, path: &str) -> bool {
     }
     pins.push(Pin { path, title });
     true
+}
+
+pub fn is_pinned(pins: &[Pin], path: &str) -> bool {
+    let candidate = Pin {
+        path: path.to_string(),
+        title: String::new(),
+    };
+    pins.iter().any(|pin| pin_same(pin, &candidate))
 }
 
 pub fn apply_toggle(pins: &mut Vec<Pin>, path: String, title: String) -> bool {

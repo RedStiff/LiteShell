@@ -22,6 +22,7 @@ src/
   tray.rs / tray_hook.rs  # Shell_TrayWnd host + inject NIM forward (#34)
   desktop.rs        # B3 wallpaper + icons; SetShellWindow; show_desktop
   files.rs          # B4 Known Folders browser popout
+  popout_geom.rs    # M: Free-window title-bar / resize hit test + popouts.json sizes
   shell_swap.rs     # B0/B1 Winlogon Shell + host.cmd + exit 42
   explorer_bar.rs   # Cairo hide native taskbar
   work_area.rs /   slim_hosts.rs / cpl.rs / jumplist.rs / thumb_preview.rs
@@ -199,7 +200,69 @@ flowchart LR
 | G3 | Display scale change (розширення F2.3) | low | idle |
 | — | write ICDL / overlay #18 / WinForms | — | skip / blocked |
 
-### H — Desktop personalization (поточний фокус)
+### J — Optimization + desktop Sort/View gaps (поточний фокус)
+
+| # | Що | Пріоритет | Статус |
+|---|---|---|---|
+| J1 | Icon-cache: miss → info once + no retry spam; Free popout center log | high | [x] 2026-10-11 — `catalog` negative cache; `ui show Free … centered` |
+| J2 | Sort by Size/Type/Date + Show desktop icons | high | [x] 2026-10-11 — ПКМ Sort by / View toggle; `show_desktop_icons` у layout |
+| J3 | Live smoke J + Flex VM (коли підніме користувач) | med | [ ] smoke ПКМ Sort/View; Flex — deferred |
+
+### M — Free-вікна: заголовок, розмір, picker шпалер; rename = діалог (2026-10-11)
+
+| # | Що | Пріоритет | Статус |
+|---|---|---|---|
+| M1 | Справжній заголовок Free-вікон (Files, Personalize, Display): `WM_NCHITTEST` у `frameless_wnd_proc` → `HTCAPTION` на всій верхній смузі 48 dip, крім зони «✕» (48 dip праворуч, `HTCLIENT`); у Files і Personalize краї 6 dip / кути 16 dip → `HTLEFT`…`HTBOTTOMRIGHT`. Free-HWND реєструються в `make_popout_sized` (`FREE_POPOUT_HWNDS`) — бар і flyout-и лишаються `HTCLIENT`. Смуга зафарбована на всю ширину вікна (`chrome::caption()`), без верхнього поля. Подвійний клік / ПКМ по заголовку нічого не роблять (без maximize і системного меню); egui-grip лишився запасним шляхом | high | [~] код + unit (`popout_geom::frame_hit`); live smoke за користувачем |
+| M2 | Files і Personalize змінюють розмір за краї; розмір (DIP) зберігається в `%LOCALAPPDATA%\LiteShell\popouts.json` (`files_size`, `personalize_size`) після завершення перетягування (`WM_EXITSIZEMOVE` → `UserEvent::FloatingSettled`), а також при закритті вікна й виході. Межі: Files 420×320…1600×1600, Personalize 440×360…1400×1600, не більше work area. Вміст заповнює вікно, а не навпаки (`fit_popout_to_content` для них вимкнено). Display лишається фіксованим за вмістом | high | [~] код + unit; live smoke за користувачем |
+| M3 | «Огляд…» шпалер — picker у самому вікні Personalize замість `GetOpenFileNameW`: pills місць (Зображення / Робочий стіл / Завантаження / Шпалери Windows / фіксовані диски), «↑» + breadcrumbs, теки рядками, картки JPG / PNG / BMP з мініатюрами (декодуються у 3 фонових потоках, до 240 на теку). Клік — позначити, подвійний клік / «Вибрати» / Enter — застосувати, «Скасувати» / Esc — назад до сторінок. `pick_color` лишився Win32 | high | [~] код + unit; live smoke за користувачем |
+| M4 | Перейменування на столі — знову діалог: F2 / ПКМ «Перейменувати» → `desktop::rename_item` → `shell_ops::rename_path` (вікно LiteShell, імʼя без розширення виділене). In-place EDIT із L1 видалено разом із сабкласом і `WM_APP_RENAME_END` (вибір користувача). Заодно: зміна лише регістру імені більше не відхиляється як «вже існує» | high | [~] код; live smoke за користувачем |
+| M5 | Доки | low | [x] |
+
+Код M: `popout_geom.rs` (hit-test + `popouts.json`), `ui.rs` (`free_popout_hit`, `adopt_user_resize`, `save_popout_sizes`, `floating_header`, `paint_wallpaper_picker`, `spawn_wallpaper_thumbs`), `personalization.rs` (`wallpaper_places`, `list_wallpaper_dir`, `wallpaper_thumb`, `cover_uv`). Розмір під час перетягування належить користувачу: `enforce_locked_geom` не повертає його, поки триває системний цикл (`FREE_SIZEMOVE`).
+
+M smoke: (1) Personalize тягнеться за будь-яке місце верхньої смуги — текст, порожнє місце, край біля «✕»; «✕» закриває з першого кліку; те саме у Files і Display; подвійний клік по смузі не розгортає вікно; (2) потягнути край / кут Personalize → вміст перебудовується; закрити й відкрити — той самий розмір; рестарт LiteShell і перезавантаження — той самий (`popouts.json`, лог `ui popout sizes saved`); Files — так само; Display краями не тягнеться; (3) «Огляд…» → у тому ж вікні «Вибір шпалер» із мініатюрами, без класичного діалогу Windows; pills і breadcrumbs переходять між теками; подвійний клік по картці — стіл змінюється, вікно повертається до сторінок; Esc — назад без змін; (4) F2 на іконці столу → вікно «Перейменувати» (не поле на іконці), Enter зберігає, іконка лишається у своїй клітинці; ПКМ → «Перейменувати» — те саме вікно.
+
+### L — In-place rename + Files Free (2026-10-11)
+
+| # | Що | Пріоритет | Статус |
+|---|---|---|---|
+| L1 | Перейменування на клітинці іконки столу: F2 / «Перейменувати» ставить EDIT на місці підпису (`desktop::begin_inplace_rename`). Enter — зберегти, Esc — скасувати, клік деінде / втрата фокуса — зберегти, якщо імʼя непорожнє й коректне, інакше скасувати. Файли редагуються без розширення (воно повертається), теки — повним імʼям. Namespace-іконки не перейменовуються; у мультивиділенні — лише іконка, клікнута останньою. Позиція лишається (`positions` переходить на новий шлях). Win32-діалог — тільки якщо редактор не створився (разовий лог) | high | замінено M4 — знову діалог (вибір користувача); in-place EDIT видалено |
+| L2 | Files — Free-вікно, як Personalize / Display: `PopoutAnchor::Free`, `floating_header` «Файли» («✕» + drag), 560×640 dip (було 420×520 біля Start), список сталої висоти. Win+E, breadcrumbs, адресний рядок, Esc (вгору / закрити в корені) — без змін; закривається лише явно, клік по бару його не ховає | high | [~] код; live smoke за користувачем |
+| L3 | Settings HWND: один шлях — `paint_bar_tools_panel` (меню інструментів) + `paint_bar_settings_cards` (Personalize → «Панель»). `paint_settings_panel` у дереві вже немає — прибирати нічого | low | [x] перевірено (0 warnings) |
+| L4 | `research/chromeos-flex/run-flex-vm.ps1` — перевіряє теку VM і викликає `D:\Projects\chromeos-vm\run-vm.ps1`; без VM — зрозуміле повідомлення, exit 1 | low | [x] `-Check` / `-TryOrder` / відсутня тека перевірено; сама VM не запускалась |
+| L5 | Доки | low | [x] |
+
+Код L1 (історія): in-place редактор (`begin_inplace_rename`, `rename_edit_proc`, `WM_APP_RENAME_END`, `renamed_file_name`, `rename_edit_rect`) видалено в M4. Лишились `rename_candidate` (хто перейменовується з F2) і `rekey_renamed` (іконка тримає клітинку під новим шляхом).
+
+L smoke: (1) перейменування — див. M smoke (4); (2) Win+E → «Файли» по центру (`ui show Free Files centered`), тягнеться за заголовок, «✕» закриває, клік по бару чи відкриття Start його не ховає; Esc у теці — вгору, в корені — закрити; (3) ПКМ бару — меню інструментів, «Параметри панелі…» → Personalize «Панель»; (4) `research\chromeos-flex\run-flex-vm.ps1 -VmRoot D:\nope` → «VM folder not found», exit 1.
+
+### K — Personalize UX (2026-10-11)
+
+| # | Що | Пріоритет | Статус |
+|---|---|---|---|
+| K1 | Заголовок Free-вікон (`floating_header`, спільний для Personalize і Display): смуга 40 dip, «✕» праворуч із хіт-зоною 32×32 + hover + підказка; drag — лише заголовок і порожнє місце ліворуч, прямокутники не перетинаються | high | [~] код; live smoke за користувачем |
+| K2 | Personalize 540×820 dip (було 440×720); висота тіла однакова на обох сторінках — вікно не стрибає | high | [~] код |
+| K3 | Параметри панелі → Personalize, сторінка «Панель» (pills «Персоналізація» / «Панель»): положення, автоприховування, дисплеї, об'єднання кнопок, елементи, годинник, система. ПКМ бару — лише інструменти: Диспетчер завдань, Панель керування, Папка LiteShell, «Параметри панелі…» (відкриває сторінку «Панель»), Shell B1 / Повернути Explorer | high | [~] код |
+| K4 | Доки | low | [x] |
+
+Код K3: `paint_bar_tools_panel` (`PopoutId::Settings`, 320 dip, висота за вмістом), `paint_bar_settings_cards` → `BarCmd::SetEdge` / `ReplaceSettings` через `apply_bar_cmd`; `BarCmd::OpenBarSettings` → `open_personalize(PersonalizeTab::Taskbar)`. Окремого пункту «Вийти» в меню бару немає — у sole-shell це лишило б сесію без оболонки; вихід = «Повернути Explorer як Shell».
+
+K smoke: (1) ПКМ столу → Персоналізація: «✕» закриває з першого кліку; тягнути за заголовок (не за «✕») — вікно рухається; (2) вікно ширше / вище, картки читаються без тісноти; (3) pill «Панель» → положення / автоприховування / об'єднання кнопок змінюються одразу; ПКМ порожнього місця бару — коротке меню інструментів без прапорців, «Параметри панелі…» відкриває Personalize на «Панель»; (4) ПКМ столу → Display: «✕» і drag заголовка працюють так само.
+
+J smoke: (1) ПКМ → Sort by → Size/Type/Date — сітка зліва зверху, namespace перші, лог `desktop J2: sort by …`; Auto arrange → Sort сірий; (2) View → Show desktop icons off — іконки зникають, wallpaper лишається, після рестарту так само; on — назад; (3) Start Apps без ERROR-спаму `icon cache` (лише разовий `icon cache miss`); (4) Personalize/Display — `ui show Free … centered`.
+
+### I — Gaps + floating chrome + pin/drag
+
+Інвентар Explorer / Chrome OS Flex: [explorer-chromeos-gap.md](./explorer-chromeos-gap.md).
+
+| # | Що | Пріоритет | Статус |
+|---|---|---|---|
+| I0 | Gap-doc + Docker Flex compose | high | [x] 2026-10-11 — [explorer-chromeos-gap.md](./explorer-chromeos-gap.md), `research/chromeos-flex/` |
+| I1 | Personalize — floating chrome (не StatusRight біля бару) | high | [x] 2026-10-11 — `PopoutAnchor::Free`, drag title; live: Free centered |
+| I2 | Display — floating chrome + orientation | high | [x] 2026-10-11 — egui Free window; Win32 UI removed from path |
+| I3 | Desktop drag→bar pin + Pin у ПКМ столу / тек Start | high | [x] 2026-10-11 — live: `desktop I3: pin from desktop drag` |
+
+### H — Desktop personalization
 
 Детальна матриця Windows↔LiteShell: [desktop-personalization.md](./desktop-personalization.md).
 

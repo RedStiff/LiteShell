@@ -24,10 +24,10 @@
 | 4 | Search box / icon / hide | Кнопка Search + Win+S | done |
 | 5 | Task View кнопка | Кнопка + Win+Tab inject | done |
 | 6 | Widgets / Copilot | Не робимо | skip |
-| 7 | Pin з Start / з ПКМ на іконці | ПКМ Pin/Unpin | done |
+| 7 | Pin з Start / з ПКМ на іконці | ПКМ Pin/Unpin (сітка + теки Start + стіл I3) | done |
 | 8 | Unpin | те саме | done |
 | 9 | Drag reorder pinned | `pin_tile_action` + persist drag | done |
-| 10 | Drop `.lnk`/`.exe` з desktop | `DroppedFile` + `pin_candidate_from_path` | done |
+| 10 | Drop `.lnk`/`.exe` з desktop | OS `DroppedFile` **і** drag іконки LiteShell-столу над баром (I3) | done |
 | 11 | Running: риска під іконкою | Chrome OS accent dash | done |
 | 12 | Активне вікно підсвічене акцентом | Chrome OS dash = `accent` | done |
 | 13 | Клік по FG вікну → minimize | `last_app_hwnd` до кліку по бару | done |

@@ -42,6 +42,7 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CheckMenuRadioItem, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyMenu, DestroyWindow, EnumWindows, FindWindowW, GetClassNameW, GetClientRect,
+    GetCursorPos, WindowFromPoint,
     GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
     GetWindowThreadProcessId, InsertMenuW, IsIconic, IsWindow, IsWindowVisible, KillTimer,
     LoadCursorW, PostMessageW, RegisterClassW, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, SystemParametersInfoW,
@@ -148,6 +149,23 @@ const CMD_VIEW_FIRST: u32 = 15;
 const CMD_VIEW_LAST: u32 = CMD_VIEW_FIRST + ICON_SIZES.len() as u32 - 1;
 /// Disabled «Власний (N px)» row, shown while the size is not one of the presets (H4).
 const CMD_VIEW_CUSTOM: u32 = CMD_VIEW_LAST + 1;
+/// «Закріпити на панелі» / «Відкріпити з панелі» on a single `.lnk` / `.exe` icon (I3).
+const CMD_PIN: u32 = CMD_VIEW_CUSTOM + 1;
+/// Sort by size / type / date (name keeps `CMD_SORT_NAME`); ids stay below `SHELL_CMD_FIRST` (J2).
+const CMD_SORT_SIZE: u32 = CMD_PIN + 1;
+const CMD_SORT_TYPE: u32 = CMD_PIN + 2;
+const CMD_SORT_DATE: u32 = CMD_PIN + 3;
+/// View → Show desktop icons (J2).
+const CMD_SHOW_ICONS: u32 = CMD_PIN + 4;
+
+/// One-shot desktop pack order (J2). Namespace icons always stay first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SortKey {
+    Name,
+    Size,
+    Type,
+    Date,
+}
 
 /// Synthetic desktop entries (not filesystem paths under Desktop KF).
 const SHELL_THIS_PC: &str = "shell:MyComputerFolder";
@@ -246,6 +264,8 @@ struct DesktopState {
     /// Layout area in client coords (excludes taskbar / work-area chrome).
     work_client: RECT,
     selected: HashSet<PathBuf>,
+    /// Icon clicked last — the one F2 renames in a multi-selection.
+    focused: Option<PathBuf>,
     drag: Option<DragState>,
     band: Option<RubberBand>,
     last_setting_refresh: Option<Instant>,
@@ -267,6 +287,8 @@ struct DesktopState {
     show_user_files: bool,
     show_network: bool,
     system_accent: bool,
+    /// When false, icons are not painted or hit-tested (J2); wallpaper still shows.
+    show_desktop_icons: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -284,6 +306,8 @@ struct LayoutFile {
     show_user_files: bool,
     show_network: bool,
     system_accent: bool,
+    /// Missing key = show icons (Explorer default).
+    show_desktop_icons: bool,
 }
 
 impl Default for LayoutFile {
@@ -300,6 +324,7 @@ impl Default for LayoutFile {
             show_user_files: false,
             show_network: false,
             system_accent: false,
+            show_desktop_icons: true,
         }
     }
 }
@@ -339,6 +364,7 @@ fn state() -> &'static Mutex<DesktopState> {
                 bottom: 1080,
             },
             selected: HashSet::new(),
+            focused: None,
             drag: None,
             band: None,
             last_setting_refresh: None,
@@ -353,6 +379,7 @@ fn state() -> &'static Mutex<DesktopState> {
             show_user_files: file.show_user_files,
             show_network: file.show_network,
             system_accent: file.system_accent,
+            show_desktop_icons: file.show_desktop_icons,
         })
     })
 }
@@ -505,6 +532,34 @@ fn is_shell_namespace_path(path: &Path) -> bool {
     [SHELL_THIS_PC, SHELL_RECYCLE_BIN, SHELL_USER_FILES, SHELL_NETWORK]
         .iter()
         .any(|ns| s.eq_ignore_ascii_case(ns))
+}
+
+/// What the bar can pin (I3): an `.exe`, or a `.lnk` that does not point at a folder.
+/// Never This PC / Recycle Bin / other namespace icons.
+fn pinnable_path(path: &Path) -> bool {
+    if is_shell_namespace_path(path) || path.is_dir() {
+        return false;
+    }
+    let ext = path.extension().and_then(|ext| ext.to_str()).unwrap_or("");
+    if ext.eq_ignore_ascii_case("exe") {
+        return true;
+    }
+    ext.eq_ignore_ascii_case("lnk")
+        && !icons::resolve_lnk_target(path).is_some_and(|target| target.is_dir())
+}
+
+/// The cursor is over a LiteShell bar window (primary or a secondary monitor's).
+fn cursor_over_liteshell_bar() -> bool {
+    let mut cursor = POINT::default();
+    unsafe {
+        if GetCursorPos(&mut cursor).is_err() {
+            return false;
+        }
+        let target = WindowFromPoint(cursor);
+        !target.0.is_null()
+            && window_pid(target) == GetCurrentProcessId()
+            && is_liteshell_bar_title(&window_title(target))
+    }
 }
 
 /// Call after starting a folder-only `explorer.exe` so Progman cannot steal the desk.
@@ -1694,16 +1749,93 @@ fn toggle_auto_arrange() {
     refresh_content(true);
 }
 
-/// One-shot "Sort by name": drop custom positions and re-pack in `list_items` order
-/// (namespace icons, then folders, then files by name). Flags are left untouched.
-fn sort_by_name() {
+/// One-shot sort: re-order FS icons (namespace first), clear custom positions, pack (J2).
+/// Flags (`auto_arrange` / `align_to_grid`) are left untouched.
+fn sort_icons(key: SortKey) {
     if let Ok(mut guard) = state().lock() {
-        let items = guard.items.clone();
+        let mut items = guard.items.clone();
+        sort_desktop_items(&mut items, key);
+        guard.items = items.clone();
         pack_icons_to_grid(&mut guard, &items);
         persist_layout(&guard);
-        logutil::info(&format!("desktop E6: sort by name ({} items)", items.len()));
+        logutil::info(&format!(
+            "desktop J2: sort by {:?} ({} items)",
+            key,
+            items.len()
+        ));
     }
     refresh_content(true);
+}
+
+fn toggle_show_desktop_icons() {
+    if let Ok(mut guard) = state().lock() {
+        guard.show_desktop_icons = !guard.show_desktop_icons;
+        if !guard.show_desktop_icons {
+            guard.selected.clear();
+            guard.band = None;
+            guard.drag = None;
+        }
+        persist_layout(&guard);
+        logutil::info(&format!(
+            "desktop J2: show_desktop_icons={}",
+            guard.show_desktop_icons
+        ));
+    }
+    refresh_content(true);
+}
+
+/// Namespace icons stay first; folders before files for Name; Size / Type / Date on the rest.
+fn sort_desktop_items(items: &mut [DesktopItem], key: SortKey) {
+    let split = items
+        .iter()
+        .position(|item| !is_shell_namespace_item(item))
+        .unwrap_or(items.len());
+    let (ns, rest) = items.split_at_mut(split);
+    let _ = ns;
+    rest.sort_by(|a, b| match key {
+        SortKey::Name => b
+            .is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase())),
+        SortKey::Size => item_file_size(a)
+            .cmp(&item_file_size(b))
+            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase())),
+        SortKey::Type => item_type_key(a)
+            .cmp(&item_type_key(b))
+            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase())),
+        SortKey::Date => item_modified(b)
+            .cmp(&item_modified(a))
+            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase())),
+    });
+}
+
+fn item_file_size(item: &DesktopItem) -> u64 {
+    if item.is_dir || is_shell_namespace_item(item) {
+        return 0;
+    }
+    std::fs::metadata(&item.path)
+        .map(|meta| meta.len())
+        .unwrap_or(0)
+}
+
+fn item_type_key(item: &DesktopItem) -> String {
+    if is_shell_namespace_item(item) {
+        return String::new();
+    }
+    if item.is_dir {
+        return "\u{0001}folder".to_string();
+    }
+    item.path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| ext.to_ascii_lowercase())
+        .unwrap_or_default()
+}
+
+fn item_modified(item: &DesktopItem) -> std::time::SystemTime {
+    std::fs::metadata(&item.path)
+        .and_then(|meta| meta.modified())
+        .unwrap_or(std::time::SystemTime::UNIX_EPOCH)
 }
 
 fn layout_path() -> PathBuf {
@@ -1734,6 +1866,7 @@ fn persist_layout(guard: &DesktopState) {
         show_user_files: guard.show_user_files,
         show_network: guard.show_network,
         system_accent: guard.system_accent,
+        show_desktop_icons: guard.show_desktop_icons,
     };
     let path = layout_path();
     if let Some(parent) = path.parent() {
@@ -1757,6 +1890,9 @@ fn item_at(x: i32, y: i32) -> Option<DesktopItem> {
     let Ok(guard) = state().lock() else {
         return None;
     };
+    if !guard.show_desktop_icons {
+        return None;
+    }
     // Topmost in z-paint order = last in list wins for overlap; walk reverse.
     for item in guard.items.iter().rev() {
         let (ix, iy) = item_position(&guard, item);
@@ -1840,6 +1976,7 @@ unsafe extern "system" fn desktop_wndproc(
                         guard.selected.clear();
                         guard.selected.insert(item.path.clone());
                     }
+                    guard.focused = Some(item.path.clone());
                 }
             } else {
                 // Background menu: drop the selection first, as Explorer does (F3.2).
@@ -1862,15 +1999,13 @@ unsafe extern "system" fn desktop_wndproc(
             LRESULT(0)
         }
         WM_KEYDOWN if wparam.0 == VK_F2.0 as usize => {
-            // F2 renames the single selected filesystem icon (F4.4).
-            let target = state().lock().ok().and_then(|guard| {
-                let mut selected = guard.selected.iter();
-                match (selected.next(), selected.next()) {
-                    (Some(path), None) => Some(path.clone()),
-                    _ => None,
-                }
-            });
-            if let Some(path) = target.filter(|path| !is_shell_namespace_path(path)) {
+            // F2 renames the selected filesystem icon (F4.4) — in a multi-selection the one
+            // clicked last. The prompt is a dialog (M4).
+            let target = state()
+                .lock()
+                .ok()
+                .and_then(|guard| rename_candidate(&guard.selected, guard.focused.as_ref()));
+            if let Some(path) = target {
                 rename_item(hwnd, &path);
             }
             LRESULT(0)
@@ -1942,6 +2077,7 @@ fn on_lbutton_down(hwnd: HWND, x: i32, y: i32) {
                     guard.selected.clear();
                     guard.selected.insert(path.clone());
                 }
+                guard.focused = Some(path.clone());
                 let (ix, iy) = item_position(&guard, &item);
                 let paths: Vec<PathBuf> = if guard.selected.contains(&path) {
                     guard.selected.iter().cloned().collect()
@@ -2043,12 +2179,21 @@ fn on_lbutton_up(hwnd: HWND, _x: i32, _y: i32) {
     unsafe {
         let _ = ReleaseCapture();
     }
+    // Before the state lock: the bar lives on the UI thread, which reads this state too.
+    let over_bar = cursor_over_liteshell_bar();
     let mut save = false;
+    let mut dropped_on_bar: Vec<String> = Vec::new();
     if let Ok(mut guard) = state().lock() {
         guard.band = None;
         let mut moved = HashSet::new();
         if let Some(drag) = guard.drag.take() {
-            if drag.moved {
+            if drag.moved && over_bar {
+                // I3: a drop on the bar pins — the icons go back where they were.
+                for (key, origin) in drag.origins {
+                    guard.positions.insert(key.clone(), origin);
+                    dropped_on_bar.push(key);
+                }
+            } else if drag.moved {
                 save = true;
                 moved = drag.origins.into_keys().collect();
             }
@@ -2062,6 +2207,14 @@ fn on_lbutton_up(hwnd: HWND, _x: i32, _y: i32) {
         }
         if save {
             persist_layout(&guard);
+        }
+    }
+    for path in dropped_on_bar {
+        if pinnable_path(Path::new(&path)) {
+            logutil::info(&format!("desktop I3: pin from desktop drag {path}"));
+            crate::pins::request(crate::pins::PinRequest::Pin(path));
+        } else {
+            logutil::info(&format!("desktop I3: drop on bar ignored (not pinnable) {path}"));
         }
     }
     unsafe {
@@ -2247,6 +2400,9 @@ fn paint_items(hdc: HDC) {
         let _ = SetBkMode(hdc, TRANSPARENT);
 
         if let Ok(mut guard) = state().lock() {
+            if !guard.show_desktop_icons {
+                return;
+            }
             let metrics = guard.metrics;
             let old_font = SelectObject(hdc, label_font(&metrics.font).into());
             let selected = guard.selected.clone();
@@ -2269,6 +2425,17 @@ fn paint_items(hdc: HDC) {
     }
 }
 
+/// Label area of the cell at `(x, y)`: under the icon, inset from the cell sides.
+fn label_rect(x: i32, y: i32, metrics: &Metrics) -> RECT {
+    let top = y + ICON_TOP_PX + metrics.icon + LABEL_GAP_PX;
+    RECT {
+        left: x + LABEL_SIDE_PX,
+        top,
+        right: x + metrics.cell_w - LABEL_SIDE_PX,
+        bottom: top + metrics.line_h * metrics.label_lines,
+    }
+}
+
 /// Title under the icon in the system icon font: centered, wrapped to `label_lines` with
 /// an end ellipsis. A dark outline + drop shadow goes first so white text stays readable
 /// on light wallpapers.
@@ -2278,13 +2445,7 @@ fn draw_label(hdc: HDC, text: &str, x: i32, y: i32, metrics: &Metrics) {
     if wide.is_empty() {
         return;
     }
-    let top = y + ICON_TOP_PX + metrics.icon + LABEL_GAP_PX;
-    let rect = RECT {
-        left: x + LABEL_SIDE_PX,
-        top,
-        right: x + metrics.cell_w - LABEL_SIDE_PX,
-        bottom: top + metrics.line_h * metrics.label_lines,
-    };
+    let rect = label_rect(x, y, metrics);
     let format = if metrics.label_lines > 1 {
         // DT_EDITCONTROL: no partial last line, so the ellipsis lands on line 2.
         DT_CENTER | DT_NOPREFIX | DT_WORDBREAK | DT_EDITCONTROL | DT_END_ELLIPSIS
@@ -2544,13 +2705,18 @@ fn draw_item_icon(hdc: HDC, guard: &mut DesktopState, item: &DesktopItem, x: i32
 /// Icon title: files lose the extension, folders keep their full name («v1.2 release»).
 /// Fitting / ellipsis is `draw_label`'s job.
 fn display_label(item: &DesktopItem) -> String {
-    if item.is_dir {
-        return item.name.clone();
+    label_text(&item.name, item.is_dir)
+}
+
+/// `display_label` on a bare name.
+fn label_text(name: &str, is_dir: bool) -> String {
+    if is_dir {
+        return name.to_string();
     }
-    Path::new(&item.name)
+    Path::new(name)
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| item.name.clone())
+        .unwrap_or_else(|| name.to_string())
 }
 
 fn append_menu_loc(
@@ -2573,10 +2739,17 @@ fn show_context_menu(hwnd: HWND, hit: Option<&DesktopItem>, at: (i32, i32)) {
             Err(_) => return,
         };
         let hit_path = hit.map(|i| i.path.clone());
-        let (auto_arrange, align_to_grid, icon_px) = state()
+        let (auto_arrange, align_to_grid, icon_px, show_icons) = state()
             .lock()
-            .map(|g| (g.auto_arrange, g.align_to_grid, g.metrics.icon))
-            .unwrap_or((false, false, DEFAULT_ICON_PX));
+            .map(|g| {
+                (
+                    g.auto_arrange,
+                    g.align_to_grid,
+                    g.metrics.icon,
+                    g.show_desktop_icons,
+                )
+            })
+            .unwrap_or((false, false, DEFAULT_ICON_PX, true));
 
         let folder = desktop_folder().unwrap_or_else(|| PathBuf::from("shell:Desktop"));
         let selected: Vec<PathBuf> = state()
@@ -2630,19 +2803,52 @@ fn show_context_menu(hwnd: HWND, hit: Option<&DesktopItem>, at: (i32, i32)) {
             // Refresh / Sort / Align / settings are background-only — never on an icon (F3.2).
             let (skip, dupes) = background_dedupe(&labels);
             reroute = dupes;
-            append_background_items(menu, auto_arrange, align_to_grid, icon_px, &skip);
+            append_background_items(
+                menu,
+                auto_arrange,
+                align_to_grid,
+                icon_px,
+                show_icons,
+                &skip,
+            );
             // New / Paste results land on the clicked cell (F4.2).
             set_pending_place(Some(at));
-        } else if shell_ok && shell_items.len() == 1 && !is_shell_namespace_path(&shell_items[0]) {
+        } else if shell_ok && hit_path.as_ref().is_some_and(|path| !is_shell_namespace_path(path)) {
             // F4.4: without a DefView the shell's own Rename has nothing to put into edit
             // mode (and is usually absent — only PowerRename shows). Always end up with one
-            // working Rename: take over the shell's item, or add ours.
+            // working Rename: take over the shell's item, or add ours. In a multi-selection
+            // it renames the right-clicked icon only (L1, Explorer parity).
             match labels
                 .iter()
                 .find(|label| label.id != u32::MAX && is_rename_label(&label.text))
             {
                 Some(label) => reroute.push((label.id, CMD_RENAME)),
                 None => insert_rename_item(menu, &labels),
+            }
+        }
+        // I3: LiteShell Pin / Unpin for a single shortcut or exe (never a namespace icon).
+        let pin_target = match (hit, shell_items.as_slice()) {
+            (Some(_), [path]) if pinnable_path(path) => Some(path.to_string_lossy().into_owned()),
+            _ => None,
+        };
+        if let Some(path) = pin_target.as_ref() {
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            if crate::pins::is_pinned(&crate::pins::load_user_pins(), path) {
+                append_menu_loc(
+                    menu,
+                    MF_STRING,
+                    CMD_PIN as usize,
+                    "Відкріпити з панелі",
+                    "Unpin from taskbar",
+                );
+            } else {
+                append_menu_loc(
+                    menu,
+                    MF_STRING,
+                    CMD_PIN as usize,
+                    "Закріпити на панелі",
+                    "Pin to taskbar",
+                );
             }
         }
 
@@ -2702,14 +2908,22 @@ fn show_context_menu(hwnd: HWND, hit: Option<&DesktopItem>, at: (i32, i32)) {
             }
             CMD_RENAME => {
                 if let Some(path) = hit_path.as_ref() {
-                    if !is_shell_namespace_path(path) {
-                        rename_item(hwnd, path);
-                    }
+                    rename_item(hwnd, path);
                 }
             }
             CMD_PROPERTIES => {
                 if let Some(path) = hit_path.as_ref() {
                     crate::shell_ops::show_properties(path);
+                }
+            }
+            CMD_PIN => {
+                if let Some(path) = pin_target {
+                    let title = Path::new(&path)
+                        .file_stem()
+                        .map(|stem| stem.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    logutil::info(&format!("desktop I3: pin toggle from ПКМ {path}"));
+                    crate::pins::request(crate::pins::PinRequest::Toggle { path, title });
                 }
             }
             _ => handle_command(cmd),
@@ -2808,27 +3022,16 @@ fn append_background_items(
     auto_arrange: bool,
     align_to_grid: bool,
     icon_px: i32,
+    show_icons: bool,
     skip: &BackgroundSkip,
 ) {
     unsafe {
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        append_view_submenu(menu, icon_px);
+        append_view_submenu(menu, icon_px, show_icons);
         if !skip.refresh {
             append_menu_loc(menu, MF_STRING, CMD_REFRESH as usize, "Оновити", "Refresh");
         }
-        // Auto arrange already keeps name order — nothing to sort.
-        let sort_flags = if auto_arrange {
-            MF_STRING | MF_GRAYED
-        } else {
-            MF_STRING
-        };
-        append_menu_loc(
-            menu,
-            sort_flags,
-            CMD_SORT_NAME as usize,
-            "Сортувати за іменем",
-            "Sort by name",
-        );
+        append_sort_submenu(menu, auto_arrange);
         let align_flags = if align_to_grid {
             MF_STRING | MF_CHECKED
         } else {
@@ -2884,8 +3087,13 @@ fn append_background_items(
 
 /// «Вигляд» cascade: Large / Medium / Small presets, radio mark on the current size (H1).
 /// A size in between (Ctrl+wheel, Personalize slider) gets its own disabled, marked
-/// «Власний (N px)» row (H4). The submenu is owned by `menu` and goes away with it.
-fn append_view_submenu(menu: windows::Win32::UI::WindowsAndMessaging::HMENU, icon_px: i32) {
+/// «Власний (N px)» row (H4). Plus «Показати значки робочого столу» (J2).
+/// The submenu is owned by `menu` and goes away with it.
+fn append_view_submenu(
+    menu: windows::Win32::UI::WindowsAndMessaging::HMENU,
+    icon_px: i32,
+    show_icons: bool,
+) {
     const LABELS: [(&str, &str); 3] = [
         ("Дрібні значки", "Small icons"),
         ("Звичайні значки", "Medium icons"),
@@ -2917,9 +3125,54 @@ fn append_view_submenu(menu: windows::Win32::UI::WindowsAndMessaging::HMENU, ico
             }
         };
         let _ = CheckMenuRadioItem(view, CMD_VIEW_FIRST, CMD_VIEW_CUSTOM, checked, MF_BYCOMMAND.0);
+        let _ = AppendMenuW(view, MF_SEPARATOR, 0, PCWSTR::null());
+        let show_flags = if show_icons {
+            MF_STRING | MF_CHECKED
+        } else {
+            MF_STRING
+        };
+        append_menu_loc(
+            view,
+            show_flags,
+            CMD_SHOW_ICONS as usize,
+            "Показати значки робочого столу",
+            "Show desktop icons",
+        );
         let text = loc::wide("Вигляд", "View");
         if AppendMenuW(menu, MF_POPUP, view.0 as usize, PCWSTR(text.as_ptr())).is_err() {
             let _ = DestroyMenu(view);
+        }
+    }
+}
+
+/// «Сортувати за» cascade: Name / Size / Type / Date (J2). Grey when Auto arrange is on.
+fn append_sort_submenu(menu: windows::Win32::UI::WindowsAndMessaging::HMENU, auto_arrange: bool) {
+    const ROWS: [(u32, &str, &str); 4] = [
+        (CMD_SORT_NAME, "Імʼям", "Name"),
+        (CMD_SORT_SIZE, "Розміром", "Size"),
+        (CMD_SORT_TYPE, "Типом", "Type"),
+        (CMD_SORT_DATE, "Датою змінення", "Date modified"),
+    ];
+    unsafe {
+        let Ok(sort) = CreatePopupMenu() else {
+            return;
+        };
+        let flags = if auto_arrange {
+            MF_STRING | MF_GRAYED
+        } else {
+            MF_STRING
+        };
+        for (cmd, uk, en) in ROWS {
+            append_menu_loc(sort, flags, cmd as usize, uk, en);
+        }
+        let text = loc::wide("Сортувати за", "Sort by");
+        let popup_flags = if auto_arrange {
+            MF_POPUP | MF_GRAYED
+        } else {
+            MF_POPUP
+        };
+        if AppendMenuW(menu, popup_flags, sort.0 as usize, PCWSTR(text.as_ptr())).is_err() {
+            let _ = DestroyMenu(sort);
         }
     }
 }
@@ -2946,7 +3199,11 @@ fn handle_command(cmd: u32) {
         CMD_NEW_SHORTCUT => create_new_shortcut(),
         CMD_ALIGN_GRID => toggle_align_to_grid(),
         CMD_AUTO_ARRANGE => toggle_auto_arrange(),
-        CMD_SORT_NAME => sort_by_name(),
+        CMD_SORT_NAME => sort_icons(SortKey::Name),
+        CMD_SORT_SIZE => sort_icons(SortKey::Size),
+        CMD_SORT_TYPE => sort_icons(SortKey::Type),
+        CMD_SORT_DATE => sort_icons(SortKey::Date),
+        CMD_SHOW_ICONS => toggle_show_desktop_icons(),
         CMD_DISPLAY => crate::shell_ops::open_display_settings(),
         CMD_PERSONALIZE => crate::shell_ops::open_personalization_settings(),
         CMD_SYSTEM => crate::shell_ops::open_system_settings(),
@@ -3254,10 +3511,31 @@ fn delete_items(owner: HWND, paths: &[PathBuf]) {
     }
 }
 
+/// Rename `path` with the LiteShell prompt dialog (M4 — the user prefers the popup to an
+/// editor on the icon).
 fn rename_item(owner: HWND, path: &Path) {
-    let Some(dest) = crate::shell_ops::rename_path(Some(owner), path) else {
+    if is_shell_namespace_path(path) {
         return;
+    }
+    if let Some(dest) = crate::shell_ops::rename_path(Some(owner), path) {
+        rekey_renamed(path, &dest);
+        refresh_content(true);
+    }
+}
+
+/// The icon F2 renames: the single selected one, in a multi-selection the one clicked last.
+/// Namespace icons («Цей ПК», «Кошик») have no file name to edit.
+fn rename_candidate(selected: &HashSet<PathBuf>, focused: Option<&PathBuf>) -> Option<PathBuf> {
+    let path = match focused.filter(|path| selected.contains(*path)) {
+        Some(path) => path,
+        None if selected.len() == 1 => selected.iter().next()?,
+        None => return None,
     };
+    (!is_shell_namespace_path(path)).then(|| path.clone())
+}
+
+/// The icon keeps its place and selection under the new path.
+fn rekey_renamed(path: &Path, dest: &Path) {
     if let Ok(mut guard) = state().lock() {
         if let Some(pos) = guard.positions.remove(&path.to_string_lossy().to_string()) {
             guard
@@ -3266,10 +3544,12 @@ fn rename_item(owner: HWND, path: &Path) {
             persist_layout(&guard);
         }
         if guard.selected.remove(path) {
-            guard.selected.insert(dest.clone());
+            guard.selected.insert(dest.to_path_buf());
+        }
+        if guard.focused.as_deref() == Some(path) {
+            guard.focused = Some(dest.to_path_buf());
         }
     }
-    refresh_content(true);
 }
 
 fn minimize_foreign_windows() {
@@ -3442,6 +3722,7 @@ mod tests {
         let old: LayoutFile = serde_json::from_str(r#"{"positions":{}}"#).unwrap();
         assert!(old.show_this_pc && old.show_recycle_bin);
         assert!(!old.show_user_files && !old.show_network && !old.system_accent);
+        assert!(old.show_desktop_icons);
         assert_eq!(old.icon_gap, 0);
         let file = LayoutFile {
             icon_size: 68,
@@ -3449,12 +3730,49 @@ mod tests {
             show_this_pc: false,
             show_network: true,
             system_accent: true,
+            show_desktop_icons: false,
             ..Default::default()
         };
         let back: LayoutFile =
             serde_json::from_str(&serde_json::to_string(&file).unwrap()).unwrap();
         assert_eq!((back.icon_size, back.icon_gap), (68, 40));
         assert!(!back.show_this_pc && back.show_network && back.system_accent);
+        assert!(!back.show_desktop_icons);
+    }
+
+    #[test]
+    fn sort_desktop_items_keeps_namespace_first() {
+        let mut items = vec![
+            DesktopItem {
+                path: PathBuf::from(SHELL_THIS_PC),
+                name: "This PC".into(),
+                is_dir: true,
+            },
+            DesktopItem {
+                path: PathBuf::from(r"C:\Desk\z.txt"),
+                name: "z.txt".into(),
+                is_dir: false,
+            },
+            DesktopItem {
+                path: PathBuf::from(r"C:\Desk\a.txt"),
+                name: "a.txt".into(),
+                is_dir: false,
+            },
+            DesktopItem {
+                path: PathBuf::from(r"C:\Desk\Folder"),
+                name: "Folder".into(),
+                is_dir: true,
+            },
+        ];
+        sort_desktop_items(&mut items, SortKey::Name);
+        assert_eq!(items[0].path.to_string_lossy(), SHELL_THIS_PC);
+        assert!(items[1].is_dir);
+        assert_eq!(items[2].name, "a.txt");
+        assert_eq!(items[3].name, "z.txt");
+        sort_desktop_items(&mut items, SortKey::Type);
+        assert_eq!(items[0].path.to_string_lossy(), SHELL_THIS_PC);
+        assert_eq!(item_type_key(&items[1]), "\u{0001}folder");
+        assert_eq!(item_type_key(&items[2]), "txt");
     }
 
     #[test]
@@ -3569,6 +3887,26 @@ mod tests {
         );
         let (skip, reroute) = background_dedupe(&[label(105, "System")]);
         assert!(skip.system && !skip.display && reroute.is_empty());
+    }
+
+    #[test]
+    fn rename_candidate_is_primary_filesystem_icon() {
+        let a = PathBuf::from(r"C:\Desk\a.txt");
+        let b = PathBuf::from(r"C:\Desk\b.txt");
+        let pc = PathBuf::from(SHELL_THIS_PC);
+        let one: HashSet<PathBuf> = [a.clone()].into();
+        let two: HashSet<PathBuf> = [a.clone(), b.clone()].into();
+        assert_eq!(rename_candidate(&one, None), Some(a.clone()));
+        // A stale focus outside the selection does not count.
+        assert_eq!(rename_candidate(&one, Some(&b)), Some(a.clone()));
+        assert_eq!(rename_candidate(&two, Some(&b)), Some(b.clone()));
+        assert_eq!(rename_candidate(&two, None), None);
+        assert_eq!(rename_candidate(&HashSet::new(), Some(&a)), None);
+        let ns: HashSet<PathBuf> = [pc.clone()].into();
+        assert_eq!(rename_candidate(&ns, Some(&pc)), None);
+        let mixed: HashSet<PathBuf> = [a.clone(), pc.clone()].into();
+        assert_eq!(rename_candidate(&mixed, Some(&pc)), None);
+        assert_eq!(rename_candidate(&mixed, Some(&a)), Some(a));
     }
 
     #[test]

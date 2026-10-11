@@ -17,7 +17,7 @@
 |---|---|---|---|
 | Шпалери — шлях | `SPI_GETDESKWALLPAPER` | Читає + blit | є |
 | Шпалери — позиція | `WallpaperStyle` / `TileWallpaper` | Fill / Fit / Stretch / Tile / Center на кожен монітор, Span на весь віртуальний екран | є (H2) |
-| Шпалери — вибір файлу | Settings / `SPI_SETDESKWALLPAPER` | Popout «Персоналізація» → «Огляд…» (JPG / PNG / BMP) | є (H2, H4) |
+| Шпалери — вибір файлу | Settings / `SPI_SETDESKWALLPAPER` | Popout «Персоналізація» → «Огляд…» → picker у вікні (JPG / PNG / BMP, мініатюри) | є (H2, H4, M3) |
 | Solid color | Settings / `COLOR_BACKGROUND` | «Суцільний колір»: 12 зразків + «Інший колір…» (`ChooseColor`); той самий колір — смуги навколо Fit / Center | є (H2, H4) |
 | Slideshow / recent / WebP | Settings | Немає | later |
 | Per-monitor різні шпалери | `IDesktopWallpaper` | Одна картинка на всі | later |
@@ -27,15 +27,15 @@
 | Шрифт / розмір підпису | `ICONMETRICS.lfFont` | `lfFont` + `DrawTextW` по ширині клітинки, «…» | є (H1) |
 | Wrap підпису в 2 рядки | `iTitleWrap` | 2 рядки, якщо `iTitleWrap` ≠ 0, інакше 1 | є (H1) |
 | Тінь / контраст підпису | DrawThemeTextEx / shadow | Білий текст із темним контуром + тінню (GDI, без теми) | є (H1) |
-| View → Show desktop icons | DefView | Завжди показує | med later |
-| Sort by size / type / date | DefView | Лише «Sort by name» (разово) | med |
+| View → Show desktop icons | DefView | View → Show desktop icons; layout JSON | є (J2) |
+| Sort by size / type / date | DefView | Sort by Name/Size/Type/Date (разово) | є (J2) |
 | Auto arrange / Align to grid | DefView | Є (ПКМ) | є |
 | Desktop icon settings (які namespace-іконки) | Themes CPL | Чекбокси Цей ПК / Кошик / Файли користувача / Мережа в popout | є (H4) |
 | Themes (.theme) | Themes | Немає | later / skip |
 | Accent color для виділення іконок | DWM / Settings Colors | Chrome-синій `#8ab4f8` або акцент Windows (`DwmGetColorizationColor`) | є (H4) |
 | Personalize entry | `ms-settings:personalization` | ПКМ столу / `ms-settings:personalization*` → popout LiteShell | є (H4) |
 | Власне вікно «Персоналізація» | — | egui popout у стилі chrome (`ui.rs`, `PopoutId::Personalize`); `src/personalization.rs` — лише зберігання й системні діалоги | є (H4) |
-| In-place rename на іконці | DefView edit | Win32 діалог (F4), не на клітинці | polish |
+| Rename іконки | DefView edit на іконці | Діалог LiteShell (F2 / ПКМ) — вибір користувача; in-place поле з L1 прибрано | є (M4, діалог) |
 | Overlay стрілки ярлика | shell | Залежить від `SHGetFileInfo` | check |
 | Public Desktop merge | shell | Немає | later |
 
@@ -83,24 +83,39 @@
 
 ### Popout «Персоналізація»
 
-- **Вигляд**: звичайний LiteShell popout (`PopoutId::Personalize`, як «Налаштування» / «Панель керування»): панель `#202124`, картки `#3c4043` із заокругленням, пігулки вибору з акцентом `#8ab4f8`, повзунки із заливкою акцентом, приглушені підписи розділів. Зʼявляється біля статус-зони бару, ширина 440 DIP, висота за вмістом (до 720 DIP, далі прокрутка).
-- **Закриття**: «✕», Esc або відкриття іншого popout. Втрата фокусу **не** закриває (як «Панель керування») — інакше системний діалог файлу / кольору ховав би панель.
+- **Вигляд**: chrome-панель (`PopoutId::Personalize`): `#202124` / `#3c4043`, акцент `#8ab4f8`. **I1:** `PopoutAnchor::Free` — окреме вікно по центру work area, **не** прилипає до бару; заголовок можна тягнути. **M1 / M2:** верхня смуга 48 DIP на всю ширину вікна — справжній заголовок (`WM_NCHITTEST` → `HTCAPTION`), тягне вікно будь-де, крім зони «✕» праворуч; краї й кути змінюють розмір (440×360…1400×1600 DIP, типово 540×820), він зберігається в `%LOCALAPPDATA%\LiteShell\popouts.json` (`personalize_size`) і переживає рестарт і перезавантаження.
+- **Сторінки (K3)**: pills «Персоналізація» (розділи нижче) / «Панель» — параметри бару, що раніше були в меню ПКМ бару: положення, автоприховування, дисплеї, об'єднання кнопок, елементи панелі, годинник, системні прапорці. Пишуться в налаштування LiteShell через `BarCmd::SetEdge` / `ReplaceSettings`. ПКМ бару → «Параметри панелі…» відкриває вікно одразу на «Панель»; ПКМ столу — на «Персоналізація».
+- **Закриття**: «✕» або Esc (у picker-і шпалер Esc повертає до сторінок). Втрата фокусу **не** закриває (діалог кольору).
 - **Запуск**: ПКМ столу → «Персоналізація», `shell_ops::open_personalization_settings`, будь-який `ms-settings:personalization*`. `personalization::open()` шле `UserEvent::OpenPersonalize` в egui-цикл через `EventLoopProxy`; окремого Win32-вікна й потоку більше немає. Лог: `shell_ops: personalization via LiteShell popout`, `ui personalize popout`.
 - **Усе застосовується одразу** — кнопок OK / Застосувати немає, відкату теж.
 
 | Розділ | Що | Куди пишеться |
 |---|---|---|
-| Фон | Зображення / Суцільний колір; «Огляд…» (`GetOpenFileNameW`); розташування Заповнення / За розміром / Розтягнути / Плитка / По центру / Розширення | `SPI_SETDESKWALLPAPER`, `WallpaperStyle` / `TileWallpaper` |
+| Фон | Зображення / Суцільний колір; «Огляд…» (picker у вікні, M3); розташування Заповнення / За розміром / Розтягнути / Плитка / По центру / Розширення | `SPI_SETDESKWALLPAPER`, `WallpaperStyle` / `TileWallpaper` |
 | Колір фону | 12 зразків + «Інший колір…» (`ChooseColorW`) | `SetSysColors(COLOR_BACKGROUND)` + `Control Panel\Colors\Background` |
 | Значки робочого столу | повзунок розміру 16…256 + пресети; проміжок «Як у системі» або 28…120 px; Цей ПК / Кошик / Файли користувача / Мережа | `desktop-layout.json`: `icon_size`, `icon_gap` (0 = системний), `show_this_pc`, `show_recycle_bin`, `show_user_files`, `show_network` |
 | Колір виділення | Chrome (`#8ab4f8`) / Акцент Windows | `desktop-layout.json`: `system_accent` |
 
-- **Потоки**: застосування фону (`personalization::apply_settings`) і обидва системні діалоги йдуть у робочих потоках — `SPI_SETDESKWALLPAPER` / `SetSysColors` розсилають broadcast, а модальний діалог зупинив би бар. Результат повертається як `UserEvent` (`WallpaperPicked`, `BackgroundColorPicked`, `PersonalizeApplied`). Діалоги мають власником popout; одночасно відкривається лише один.
+- **Потоки**: застосування фону (`personalization::apply_settings`) і системний діалог кольору йдуть у робочих потоках — `SPI_SETDESKWALLPAPER` / `SetSysColors` розсилають broadcast, а модальний діалог зупинив би бар. Результат повертається як `UserEvent` (`BackgroundColorPicked`, `PersonalizeApplied`). Мініатюри picker-а шпалер декодуються у фонових потоках і приходять як `WallpaperThumb`.
 - **Остання картинка** памʼятається, доки працює LiteShell: «Суцільний колір» → «Зображення» повертає її без «Огляд…». Після рестарту в режимі суцільного кольору шлях треба вибрати знову.
 - **Namespace-іконки**: типово Цей ПК + Кошик (як раніше). «Файли користувача» (`shell:UsersFilesFolder`, підпис — імʼя користувача) відкриває `%USERPROFILE%`; «Мережа» — `shell:NetworkPlacesFolder`. Вимкнена іконка зникає разом зі збереженою позицією; увімкнена стає в першу вільну клітинку.
 - **Виділення**: рамка 1 px + напівпрозора заливка кольором акценту — для вибраних клітинок і для гумки. Акцент Windows читається під час малювання; якщо DWM його не дає — chrome-синій.
 - **Проміжок**: свій проміжок замінює і горизонтальний, і вертикальний системний; висота клітинки однаково не менша, ніж треба підпису.
 - **Не зроблено**: попередній перегляд шпалер у панелі, WebP, slideshow, окремі шпалери на монітор, «Show desktop icons», власний колір виділення (лише два варіанти), перевірка наживо, чи `shell:NetworkPlacesFolder` відкривається в sole-shell.
-- **Display**: `src/display_settings.rs` поки лишається Win32-вікном — наступний кандидат на перенесення в chrome popout.
+- **Display (I2):** floating chrome `PopoutId::Display` (`PopoutAnchor::Free`); логіка режимів / 15 с confirm у `display_settings.rs` без Win32 UI. Орієнтація + info масштабу.
 
-Інсталер (**G2**) — **відкладено** (зарано для продукту); скрипти лишаються в `scripts/`, не в поточному фокусі.
+### Picker шпалер (M3)
+
+«Огляд…» відкриває вибір у самому вікні Personalize (заголовок «Вибір шпалер») — класичного `GetOpenFileNameW` більше немає.
+
+- **Місця** (pills): Зображення / Робочий стіл / Завантаження (Known Folders), «Шпалери Windows» (`%SystemRoot%\Web`), фіксовані диски. Старт — тека поточної картинки, інакше «Зображення».
+- **Навігація**: «↑», breadcrumbs, теки рядками; у списку лише теки та JPG / JPEG / PNG / BMP.
+- **Картки**: мініатюра (обрізана під рамку) + імʼя файлу; до 240 мініатюр на теку, 3 фонові потоки, перехід в іншу теку зупиняє попередні. Файл, який не декодується, лишається карткою без мініатюри.
+- **Вибір**: клік — позначити (імʼя внизу), подвійний клік / «Вибрати» / Enter — застосувати й повернутись до сторінок; «Скасувати» / Esc — назад без змін.
+- **Не зроблено**: рядок шляху, мережеві й знімні диски в місцях, WebP, вибір кольору в chrome (лишився `ChooseColorW`).
+
+## I — floating + pin (2026-10-11)
+
+Див. [explorer-chromeos-gap.md](./explorer-chromeos-gap.md) і чергу I у плані: Free Personalize/Display; drag іконки столу → pin на барі; «Закріпити» у ПКМ столу та в теках Start.
+
+Інсталер (**G2**) — **відкладено**.

@@ -1,0 +1,24 @@
+You are in d:\Projects\LiteShell. Continue after queue I (done). Flex VM later (user). Focus: **testing notes + optimization + next gaps**. No commit. No installer. No Docker Flex.
+
+## Confirmed live (logs)
+- `desktop I3: pin from desktop drag …\revosetup.exe` works.
+- Personalize Free at `(950,296)` OK; older `(1882,72)` was pre-fix / right dock — ensure Free never docks to status edge.
+- 176 unit tests pass. Icon cache spams `[ERROR] icon cache …!App: file not found` for AppsFolder AUMIDs — noise/perf.
+
+## J1 — Optimization (must)
+1. **Icon cache errors**: for missing paths / AppsFolder AUMID failures, log at most once per key at **info** (or debug), not ERROR every prefetch. Don't retry endlessly every sync tick — cache a negative/placeholder and skip.
+2. **Desktop paint / icon size wheel**: confirm 60 ms coalesce still holds; avoid full icon cache clear when only cell spacing changes if easy.
+3. **Free windows**: `lock_free_popout_geom` / `free_popout_rect` — first show always **center work area** of the cursor/primary monitor; never use StatusRight geometry. Document in a one-line log `ui show Free … centered`.
+
+## J2 — Desktop gaps (high value from explorer-chromeos-gap.md)
+1. **Sort by**: ПКМ background — submenu or items Sort by Name (exists) + Size + Type + Date modified; pack grid like Sort by name. Persist optional sort key in layout JSON or one-shot like name.
+2. **Show desktop icons** toggle in View menu — when off, paint no icons (or hide hits); persist in layout JSON.
+
+## J3 — Docs / plan
+- Add **J** table to `docs/liteshell-plan.md` with J1–J2 status + short smoke.
+- Update `docs/explorer-chromeos-gap.md` rows for sort / show icons when done.
+- Mark I smoke verified where logs prove (I3 pin drag).
+
+## Constraints
+- `cargo check` + `cargo test --bin liteshell`.
+- End with summary + `J_EXIT=0` or `J_EXIT=1`.

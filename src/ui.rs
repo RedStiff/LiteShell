@@ -5,7 +5,8 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::num::NonZeroU32;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -27,14 +28,16 @@ use windows::Win32::Graphics::Gdi::{
     FillRect, GetMonitorInfoW, MonitorFromPoint, ScreenToClient, SetWindowRgn, HDC, MONITORINFO,
     MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, RGN_OR,
 };
-use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, BringWindowToTop, CallWindowProcW, DefWindowProcW, GetClientRect,
     GetCursorPos, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, SetForegroundWindow,
-    SetWindowLongPtrW, SetWindowPos, ASFW_ANY, GWLP_WNDPROC, HTTRANSPARENT, HWND_TOPMOST,
-    SWP_NOACTIVATE, SWP_NOREDRAW, SWP_SHOWWINDOW, WM_ERASEBKGND, WM_NCACTIVATE, WM_NCHITTEST,
-    WM_NCPAINT, WNDPROC,
+    SetWindowLongPtrW, SetWindowPos, ASFW_ANY, GWLP_WNDPROC, HTBOTTOM, HTBOTTOMLEFT,
+    HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT,
+    HTTRANSPARENT, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOREDRAW, SWP_SHOWWINDOW, WM_ENTERSIZEMOVE,
+    WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_NCACTIVATE, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCPAINT,
+    WM_NCRBUTTONDOWN, WM_NCRBUTTONUP, WNDPROC,
 };
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use winit::application::ApplicationHandler;
@@ -42,7 +45,7 @@ use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::platform::windows::{CornerPreference, WindowAttributesExtWindows};
-use winit::window::{Window, WindowAttributes, WindowId, WindowLevel};
+use winit::window::{Window, WindowAttributes, WindowButtons, WindowId, WindowLevel};
 
 use crate::audio::{self, VolumeState};
 use crate::bar_logic;
@@ -51,6 +54,7 @@ use crate::notifications::{self, AccessKind, ToastEntry};
 use crate::category_moves;
 use crate::chrome;
 use crate::cpl;
+use crate::display_settings;
 use crate::hidden_apps;
 use crate::hotkey;
 use crate::icons;
@@ -60,6 +64,7 @@ use crate::loc;
 use crate::logutil;
 use crate::personalization::{self, WallpaperFit};
 use crate::pins::{self, Pin};
+use crate::popout_geom::{self, FrameHit};
 use crate::settings::{self, BarEdge, CombineButtons, Settings, TaskbarAppsOn};
 use crate::start_dismiss;
 use crate::status::{self, BtDevice, StatusChips, WifiNetwork};
@@ -85,8 +90,10 @@ const LANGUAGE_WIDTH_DIP: f32 = 260.0;
 const LANGUAGE_HEIGHT_DIP: f32 = 280.0;
 const BATTERY_WIDTH_DIP: f32 = 260.0;
 const BATTERY_HEIGHT_DIP: f32 = 220.0;
-const FILES_WIDTH_DIP: f32 = 420.0;
-const FILES_HEIGHT_DIP: f32 = 520.0;
+const FILES_WIDTH_DIP: f32 = 560.0;
+const FILES_HEIGHT_DIP: f32 = 640.0;
+/// «У Explorer» row under the Files list.
+const FILES_FOOTER_DIP: f32 = 52.0;
 const BATTERY_LOW_PERCENT: u8 = 15;
 const BT_WIDTH_DIP: f32 = 340.0;
 const BT_HEIGHT_DIP: f32 = 440.0;
@@ -97,10 +104,13 @@ const OVERFLOW_MAX_HEIGHT_DIP: f32 = 520.0;
 const TASK_MENU_WIDTH_DIP: f32 = 280.0;
 const TASK_MENU_HEIGHT_DIP: f32 = 220.0;
 const TASK_MENU_LIST_MAX_DIP: f32 = 400.0;
-const SETTINGS_WIDTH_DIP: f32 = 440.0;
-const SETTINGS_HEIGHT_DIP: f32 = 720.0;
-const PERSONALIZE_WIDTH_DIP: f32 = 440.0;
-const PERSONALIZE_HEIGHT_DIP: f32 = 720.0;
+/// Bar ПКМ tools menu (K3); the bar options live in Personalize → «Панель».
+const SETTINGS_WIDTH_DIP: f32 = 320.0;
+const SETTINGS_HEIGHT_DIP: f32 = 420.0;
+const PERSONALIZE_WIDTH_DIP: f32 = 540.0;
+const PERSONALIZE_HEIGHT_DIP: f32 = 820.0;
+const DISPLAY_WIDTH_DIP: f32 = 440.0;
+const DISPLAY_HEIGHT_DIP: f32 = 660.0;
 const CPL_WIDTH_DIP: f32 = 480.0;
 const CPL_HEIGHT_DIP: f32 = 560.0;
 const WINX_WIDTH_DIP: f32 = 300.0;
@@ -136,12 +146,33 @@ pub enum UserEvent {
     TaskNavigate(TaskNav),
     /// H4 — desktop «Персоналізація» / `ms-settings:personalization*`.
     OpenPersonalize,
-    /// The wallpaper file dialog closed (`None` = cancelled).
-    WallpaperPicked(Option<std::path::PathBuf>),
+    /// M3 — a thumbnail for the wallpaper picker (`None` = the picture could not be read);
+    /// `generation` is the folder listing it was decoded for.
+    WallpaperThumb {
+        generation: u64,
+        path: PathBuf,
+        thumb: Option<(usize, usize, Vec<u8>)>,
+    },
+    /// M2 — the system move / size loop of a floating window ended.
+    FloatingSettled,
     /// The colour dialog closed (`None` = cancelled).
     BackgroundColorPicked(Option<[u8; 3]>),
     /// `personalization::apply_settings` finished on its worker thread.
     PersonalizeApplied(Result<(), String>),
+    /// I2 — desktop «Параметри екрана» / `ms-settings:display`.
+    OpenDisplay,
+    /// A display mode change finished on its worker thread.
+    DisplayDone(DisplayOutcome),
+    /// I3 — pin / unpin asked for by the desktop (drag onto the bar, ПКМ).
+    PinRequest(pins::PinRequest),
+}
+
+#[derive(Clone, Debug)]
+pub enum DisplayOutcome {
+    /// `Ok(None)` — the display already ran that mode.
+    Applied(Result<Option<display_settings::Pending>, String>),
+    Kept(Result<(), String>),
+    Reverted,
 }
 
 enum FlyoutCmd {
@@ -216,6 +247,38 @@ enum PopoutId {
     Battery,
     Files,
     Personalize,
+    Display,
+}
+
+/// What the Display window shows (I2); refreshed on open and after every mode change.
+#[derive(Clone, Default)]
+struct DisplayState {
+    devices: Vec<display_settings::Device>,
+    device: usize,
+    modes: Vec<display_settings::Mode>,
+    current: Option<display_settings::Mode>,
+    current_orientation: Option<display_settings::Orientation>,
+    /// Picked in the list / pills, not applied yet.
+    mode: Option<display_settings::Mode>,
+    orientation: Option<display_settings::Orientation>,
+    scale_note: String,
+    status: String,
+    /// Applied dynamically; saved on «Зберегти», reverted at `deadline`.
+    pending: Option<display_settings::Pending>,
+    deadline: Option<Instant>,
+    /// A mode change is running on its worker thread.
+    busy: bool,
+}
+
+enum DisplayCmd {
+    Close,
+    Drag,
+    Device(usize),
+    Mode(display_settings::Mode),
+    Orientation(display_settings::Orientation),
+    Apply,
+    Keep,
+    Revert,
 }
 
 /// What the Personalize popout shows of the system background (H4). Desktop icon options
@@ -228,24 +291,62 @@ struct PersonalizeState {
     fit: WallpaperFit,
     color: [u8; 3],
     status: String,
-    /// A system picker (file / colour) is open on its worker thread.
+    /// The system colour dialog is open on its worker thread.
     picker_open: bool,
+    tab: PersonalizeTab,
+}
+
+/// Pages of the Personalize window (K3): desktop look / bar options.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+enum PersonalizeTab {
+    Look,
+    Taskbar,
 }
 
 enum PersonalizeCmd {
     Close,
+    Drag,
+    Tab(PersonalizeTab),
     Solid(bool),
     Browse,
     Fit(WallpaperFit),
     Color([u8; 3]),
     ChooseColor,
     View(crate::desktop::ViewSettings),
+    /// M3 — wallpaper picker: open a folder / mark a picture / apply it / back to the pages.
+    PickerGoto(PathBuf),
+    PickerSelect(PathBuf),
+    PickerChoose(PathBuf),
+    PickerCancel,
+}
+
+/// M3 — the in-app wallpaper picker, shown in the Personalize window in place of its pages.
+struct WallpaperPicker {
+    /// Shortcut pills: Pictures / Desktop / Downloads, Windows wallpapers, fixed drives.
+    places: Vec<crate::files::FileEntry>,
+    cwd: PathBuf,
+    crumbs: Vec<crate::files::FileEntry>,
+    dirs: Vec<crate::files::FileEntry>,
+    pictures: Vec<crate::files::FileEntry>,
+    selected: Option<PathBuf>,
+    error: Option<String>,
+    thumbs: HashMap<PathBuf, TextureHandle>,
+    /// Bumped per folder listing and on close — thumbnail workers of an older one stop.
+    generation: Arc<AtomicU64>,
+}
+
+/// Files and Personalize are sized by the user (M2); Display stays fitted to its content.
+fn user_resizable(id: PopoutId) -> bool {
+    matches!(id, PopoutId::Files | PopoutId::Personalize)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PopoutAnchor {
     StartLeft,
     StatusRight,
+    /// Floating window (I1): centred on the primary work area when shown, then wherever
+    /// the user drags it — never tied to the bar.
+    Free,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -309,6 +410,8 @@ enum BarCmd {
     SetMute { muted: bool },
     SetBrightness { percent: u8 },
     OpenSettings,
+    /// Personalize on its «Панель» page (K3) — from the bar tools menu.
+    OpenBarSettings,
     OpenTaskMgr,
     OpenLiteShellDir,
     OpenSound,
@@ -328,6 +431,9 @@ enum BarCmd {
     FilesOpen(std::path::PathBuf),
     FilesGoUp,
     FilesOpenExplorer,
+    /// Title strip of the floating Files window (L2).
+    FilesClose,
+    FilesDrag,
     /// Navigate Files browser to an absolute path (breadcrumb / address bar).
     FilesGoto(std::path::PathBuf),
     FilesDelete(std::path::PathBuf),
@@ -338,6 +444,7 @@ enum BarCmd {
     OpenWinX,
     OpenControlPanel,
     Personalize(PersonalizeCmd),
+    Display(DisplayCmd),
     SetLiteShellShell,
     RestoreExplorerShell,
     SetEdge(BarEdge),
@@ -385,6 +492,17 @@ pub fn run(groups: Vec<StartGroup>) {
     personalization::set_opener(move || {
         let _ = personalize_proxy.send_event(UserEvent::OpenPersonalize);
     });
+    let display_proxy = proxy.clone();
+    display_settings::set_opener(move || {
+        let _ = display_proxy.send_event(UserEvent::OpenDisplay);
+    });
+    if let Ok(mut settled) = FREE_SETTLED_PROXY.lock() {
+        *settled = Some(proxy.clone());
+    }
+    let pin_proxy = proxy.clone();
+    pins::set_requester(move |request| {
+        let _ = pin_proxy.send_event(UserEvent::PinRequest(request));
+    });
     tray::start();
     logutil::info("entering winit+egui event loop (bar always visible, flyout toggled)");
     if crate::shell_swap::is_liteshell_shell_registered() {
@@ -407,6 +525,11 @@ struct GlowSurface {
     /// Physical outer position + inner size. egui ViewportCommand must not override this.
     locked_pos: Option<PhysicalPosition<i32>>,
     locked_size: Option<PhysicalSize<u32>>,
+    /// Floating window: the user moves it, so only the size is enforced.
+    free_pos: bool,
+    /// Floating window the user also sizes (M2): its edges are sizing grips, the bounds
+    /// come from the window attributes.
+    user_sized: bool,
 }
 
 impl GlowSurface {
@@ -439,6 +562,8 @@ impl GlowSurface {
             egui_glow,
             locked_pos: None,
             locked_size: None,
+            free_pos: false,
+            user_sized: false,
         })
     }
 
@@ -486,11 +611,21 @@ impl GlowSurface {
             return;
         };
         let window = self.window();
+        if self.user_sized {
+            // A drag of the user owns the size until the system size / move loop ends.
+            if !FREE_SIZEMOVE.load(AtomicOrdering::Relaxed) && window.inner_size() != size {
+                let _ = window.request_inner_size(size);
+            }
+            return;
+        }
         window.set_resizable(false);
         window.set_min_inner_size(Some(size));
         window.set_max_inner_size(Some(size));
         if window.inner_size() != size {
             let _ = window.request_inner_size(size);
+        }
+        if self.free_pos {
+            return;
         }
         let Some(pos) = self.locked_pos else {
             return;
@@ -540,6 +675,8 @@ struct PopoutWin {
     width_dip: f32,
     height_dip: f32,
     anchor: PopoutAnchor,
+    /// `PopoutAnchor::Free`: already centred for this showing — keep where it is.
+    placed: bool,
 }
 
 impl PopoutWin {
@@ -579,6 +716,13 @@ struct ShellApp {
     files_menu_fallback: Option<std::path::PathBuf>,
     personalize: Option<PopoutWin>,
     personalize_state: PersonalizeState,
+    /// M3 — open wallpaper picker; taken out of `self` while the Personalize frame paints.
+    wallpaper_picker: Option<WallpaperPicker>,
+    /// M2 — sizes the user gave the resizable floating windows (`popouts.json`).
+    popout_sizes: popout_geom::PopoutSizes,
+    popout_sizes_dirty: bool,
+    display: Option<PopoutWin>,
+    display_state: DisplayState,
     bar: Option<GlowSurface>,
     textures: HashMap<String, TextureHandle>,
     query: String,
@@ -688,6 +832,8 @@ impl ShellApp {
             files_cwd: None,
             files_entries: Vec::new(),
             files_menu_fallback: None,
+            display: None,
+            display_state: DisplayState::default(),
             personalize: None,
             personalize_state: PersonalizeState {
                 solid: false,
@@ -696,7 +842,11 @@ impl ShellApp {
                 color: [0, 0, 0],
                 status: String::new(),
                 picker_open: false,
+                tab: PersonalizeTab::Look,
             },
+            wallpaper_picker: None,
+            popout_sizes: popout_geom::load(),
+            popout_sizes_dirty: false,
             bar: None,
             textures: HashMap::new(),
             query: String::new(),
@@ -887,19 +1037,26 @@ impl ShellApp {
             BATTERY_HEIGHT_DIP,
             PopoutAnchor::StatusRight,
         );
-        self.files = self.make_popout(
+        self.files = self.make_resizable_popout(
             event_loop,
             "LiteShellFiles",
-            FILES_WIDTH_DIP,
-            FILES_HEIGHT_DIP,
-            PopoutAnchor::StartLeft,
+            PopoutId::Files,
+            self.popout_sizes.files_size,
+            (FILES_WIDTH_DIP, FILES_HEIGHT_DIP),
         );
-        self.personalize = self.make_popout(
+        self.personalize = self.make_resizable_popout(
             event_loop,
             "LiteShellPersonalize",
-            PERSONALIZE_WIDTH_DIP,
-            PERSONALIZE_HEIGHT_DIP,
-            PopoutAnchor::StatusRight,
+            PopoutId::Personalize,
+            self.popout_sizes.personalize_size,
+            (PERSONALIZE_WIDTH_DIP, PERSONALIZE_HEIGHT_DIP),
+        );
+        self.display = self.make_popout(
+            event_loop,
+            "LiteShellDisplay",
+            DISPLAY_WIDTH_DIP,
+            DISPLAY_HEIGHT_DIP,
+            PopoutAnchor::Free,
         );
 
         self.apply_chrome_all();
@@ -928,23 +1085,72 @@ impl ShellApp {
         height_dip: f32,
         anchor: PopoutAnchor,
     ) -> Option<PopoutWin> {
-        let attrs = WindowAttributes::default()
+        self.make_popout_sized(event_loop, title, width_dip, height_dip, anchor, None)
+    }
+
+    /// Floating window the user sizes (M2): opens with the saved size, else `default`.
+    fn make_resizable_popout(
+        &self,
+        event_loop: &ActiveEventLoop,
+        title: &'static str,
+        id: PopoutId,
+        saved: Option<[f32; 2]>,
+        default: (f32, f32),
+    ) -> Option<PopoutWin> {
+        let limits = self.popout_fit_limits(id);
+        let (width_dip, height_dip) = popout_geom::fitted(saved, default, limits);
+        self.make_popout_sized(
+            event_loop,
+            title,
+            width_dip,
+            height_dip,
+            PopoutAnchor::Free,
+            Some(limits),
+        )
+    }
+
+    /// `resize_limits` (`min_w, min_h, max_w, max_h` DIP): the user may size the window.
+    fn make_popout_sized(
+        &self,
+        event_loop: &ActiveEventLoop,
+        title: &'static str,
+        width_dip: f32,
+        height_dip: f32,
+        anchor: PopoutAnchor,
+        resize_limits: Option<(f32, f32, f32, f32)>,
+    ) -> Option<PopoutWin> {
+        let free = anchor == PopoutAnchor::Free;
+        let mut attrs = WindowAttributes::default()
             .with_title(title)
             .with_inner_size(LogicalSize::new(width_dip, height_dip))
-            .with_resizable(false)
+            .with_resizable(resize_limits.is_some())
             .with_decorations(false)
             .with_visible(false)
             .with_window_level(WindowLevel::AlwaysOnTop)
             .with_skip_taskbar(true)
             .with_corner_preference(CornerPreference::Round)
             .with_undecorated_shadow(true);
+        if free {
+            // Its title bar is a real one to the system (M1) — but never maximise / snap.
+            attrs = attrs.with_enabled_buttons(WindowButtons::CLOSE);
+        }
+        if let Some((min_w, min_h, max_w, max_h)) = resize_limits {
+            attrs = attrs
+                .with_min_inner_size(LogicalSize::new(min_w, min_h))
+                .with_max_inner_size(LogicalSize::new(max_w, max_h));
+        }
         match GlowSurface::new(event_loop, attrs, self.proxy.clone()) {
-            Ok(surface) => {
+            Ok(mut surface) => {
+                surface.free_pos = free;
+                surface.user_sized = resize_limits.is_some();
                 surface.window().set_visible(false);
                 match surface.hwnd() {
                     Some(hwnd) => {
                         suppress_window_flash(hwnd);
                         install_frameless_wnd_proc(hwnd);
+                        if free {
+                            register_free_popout(hwnd, resize_limits.is_some());
+                        }
                         logutil::info(&format!("ui {title} hwnd={:?}", hwnd.0));
                     }
                     None => logutil::error(&format!("ui {title} has no Win32 HWND")),
@@ -957,6 +1163,7 @@ impl ShellApp {
                     width_dip,
                     height_dip,
                     anchor,
+                    placed: false,
                 })
             }
             Err(err) => {
@@ -1068,6 +1275,7 @@ impl ShellApp {
             PopoutId::Battery => self.battery.as_ref(),
             PopoutId::Files => self.files.as_ref(),
             PopoutId::Personalize => self.personalize.as_ref(),
+            PopoutId::Display => self.display.as_ref(),
         }
     }
 
@@ -1087,6 +1295,7 @@ impl ShellApp {
             PopoutId::Battery => self.battery.as_mut(),
             PopoutId::Files => self.files.as_mut(),
             PopoutId::Personalize => self.personalize.as_mut(),
+            PopoutId::Display => self.display.as_mut(),
         }
     }
 
@@ -1119,6 +1328,7 @@ impl ShellApp {
             PopoutId::Battery,
             PopoutId::Files,
             PopoutId::Personalize,
+            PopoutId::Display,
         ] {
             if let Some(hwnd) = self.popout(id).and_then(PopoutWin::hwnd) {
                 hwnds.push(hwnd.0 as isize);
@@ -1160,6 +1370,7 @@ impl ShellApp {
             PopoutId::Battery,
             PopoutId::Files,
             PopoutId::Personalize,
+            PopoutId::Display,
         ] {
             if self.popout_visible(id) {
                 self.lock_popout_geom(id);
@@ -1197,6 +1408,7 @@ impl ShellApp {
             PopoutId::Battery,
             PopoutId::Files,
             PopoutId::Personalize,
+            PopoutId::Display,
         ] {
             if let Some(pop) = self.popout(id) {
                 chrome::apply(&pop.surface.egui_glow.egui_ctx);
@@ -1250,9 +1462,15 @@ impl ShellApp {
     }
 
     fn should_hide_popout(&self, id: PopoutId) -> bool {
-        // CPL hub and Personalize (its system pickers take the foreground) stay until an
+        // CPL hub and the floating windows (Files, Personalize, Display) stay until an
         // explicit close; bar context (Settings) and other flyouts dismiss.
-        if matches!(id, PopoutId::ControlPanel | PopoutId::Personalize) {
+        if matches!(
+            id,
+            PopoutId::ControlPanel
+                | PopoutId::Files
+                | PopoutId::Personalize
+                | PopoutId::Display
+        ) {
             return false;
         }
         let Some(pop) = self.popout(id) else {
@@ -1273,6 +1491,7 @@ impl ShellApp {
         true
     }
 
+    /// Flyouts only — the floating windows (Files, Personalize, Display) close explicitly.
     fn hide_other_popouts(&mut self, keep: PopoutId, event_loop: &ActiveEventLoop) {
         for id in [
             PopoutId::Start,
@@ -1287,8 +1506,6 @@ impl ShellApp {
             PopoutId::Calendar,
             PopoutId::Language,
             PopoutId::Battery,
-            PopoutId::Files,
-            PopoutId::Personalize,
         ] {
             if id != keep && self.popout_visible(id) {
                 self.hide_popout(id, event_loop);
@@ -1311,6 +1528,7 @@ impl ShellApp {
                 | BarCmd::ToggleBattery
                 | BarCmd::OpenTaskMenu { .. }
                 | BarCmd::OpenSettings
+                | BarCmd::OpenBarSettings
                 | BarCmd::OpenWinX
                 | BarCmd::OpenControlPanel
                 | BarCmd::OpenSearch
@@ -1387,7 +1605,6 @@ impl ShellApp {
             PopoutId::Calendar,
             PopoutId::Language,
             PopoutId::Battery,
-            PopoutId::Files,
         ] {
             if self.popout_visible(id) {
                 self.hide_popout(id, event_loop);
@@ -1424,11 +1641,12 @@ impl ShellApp {
     }
 
     /// H4: show the Personalize popout with the background the system currently holds.
-    fn open_personalize(&mut self, event_loop: &ActiveEventLoop) {
+    fn open_personalize(&mut self, event_loop: &ActiveEventLoop, tab: PersonalizeTab) {
         if self.bar.is_none() {
             logutil::info("personalize ignored: windows not created yet");
             return;
         }
+        self.close_wallpaper_picker();
         let wallpaper = crate::desktop::wallpaper_path();
         let state = &mut self.personalize_state;
         state.solid = wallpaper.is_none();
@@ -1438,9 +1656,11 @@ impl ShellApp {
         state.fit = personalization::current_fit();
         state.color = personalization::rgb_of(personalization::background_color());
         state.status.clear();
-        logutil::info("ui personalize popout");
+        state.tab = tab;
+        logutil::info(&format!("ui personalize popout tab={tab:?}"));
         if self.popout_visible(PopoutId::Personalize) {
             self.activate_popout_foreground(PopoutId::Personalize);
+            self.request_personalize_redraw();
         } else {
             self.show_popout(PopoutId::Personalize, event_loop);
         }
@@ -1460,6 +1680,11 @@ impl ShellApp {
                 self.hide_popout(PopoutId::Personalize, event_loop);
                 return;
             }
+            PersonalizeCmd::Drag => {
+                self.start_popout_drag(PopoutId::Personalize);
+                return;
+            }
+            PersonalizeCmd::Tab(tab) => self.personalize_state.tab = tab,
             PersonalizeCmd::Solid(solid) => {
                 self.personalize_state.solid = solid;
                 self.apply_personalize_background();
@@ -1472,9 +1697,23 @@ impl ShellApp {
                 self.personalize_state.color = color;
                 self.apply_personalize_background();
             }
-            PersonalizeCmd::Browse => self.open_personalize_picker(false),
-            PersonalizeCmd::ChooseColor => self.open_personalize_picker(true),
+            PersonalizeCmd::Browse => self.open_wallpaper_picker(),
+            PersonalizeCmd::ChooseColor => self.open_color_picker(),
             PersonalizeCmd::View(view) => crate::desktop::apply_view_settings(view),
+            PersonalizeCmd::PickerGoto(dir) => self.wallpaper_picker_goto(dir),
+            PersonalizeCmd::PickerSelect(path) => {
+                if let Some(picker) = self.wallpaper_picker.as_mut() {
+                    picker.selected = Some(path);
+                }
+            }
+            PersonalizeCmd::PickerChoose(path) => {
+                self.close_wallpaper_picker();
+                // Picking a file means «Зображення».
+                self.personalize_state.picture = Some(path);
+                self.personalize_state.solid = false;
+                self.apply_personalize_background();
+            }
+            PersonalizeCmd::PickerCancel => self.close_wallpaper_picker(),
         }
         self.request_personalize_redraw();
     }
@@ -1509,9 +1748,9 @@ impl ShellApp {
         });
     }
 
-    /// System file / colour dialog owned by the popout, on its own thread so the bar keeps
-    /// running; the result comes back as a `UserEvent`.
-    fn open_personalize_picker(&mut self, color: bool) {
+    /// System colour dialog owned by the popout, on its own thread so the bar keeps running;
+    /// the result comes back as a `UserEvent`.
+    fn open_color_picker(&mut self) {
         if self.personalize_state.picker_open {
             return;
         }
@@ -1520,28 +1759,394 @@ impl ShellApp {
             .popout(PopoutId::Personalize)
             .and_then(PopoutWin::hwnd)
             .map(|hwnd| hwnd.0 as isize);
-        let picture = self.personalize_state.picture.clone();
         let current = personalization::colorref_of(self.personalize_state.color);
         let proxy = self.proxy.clone();
         std::thread::spawn(move || {
-            use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
-            // The Explorer-style file dialog needs COM on this thread.
-            unsafe {
-                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-            }
             let owner = owner.map(|raw| HWND(raw as *mut c_void));
-            let event = if color {
-                UserEvent::BackgroundColorPicked(
-                    personalization::pick_color(owner, current).map(personalization::rgb_of),
-                )
-            } else {
-                UserEvent::WallpaperPicked(personalization::pick_wallpaper(
-                    owner,
-                    picture.as_deref(),
-                ))
-            };
-            let _ = proxy.send_event(event);
+            let picked = personalization::pick_color(owner, current).map(personalization::rgb_of);
+            let _ = proxy.send_event(UserEvent::BackgroundColorPicked(picked));
         });
+    }
+
+    /// M3: «Огляд…» — the in-app picker takes over the Personalize window (no system
+    /// «Open» dialog), starting where the current picture lives.
+    fn open_wallpaper_picker(&mut self) {
+        self.close_wallpaper_picker();
+        let places = personalization::wallpaper_places();
+        let picture = self.personalize_state.picture.clone();
+        let start = personalization::wallpaper_start_dir(picture.as_deref(), &places);
+        logutil::info(&format!(
+            "ui personalize: wallpaper picker at {}",
+            start.as_deref().map_or_else(|| "(nowhere)".into(), |dir| dir.display().to_string())
+        ));
+        self.wallpaper_picker = Some(WallpaperPicker {
+            places,
+            cwd: PathBuf::new(),
+            crumbs: Vec::new(),
+            dirs: Vec::new(),
+            pictures: Vec::new(),
+            selected: picture,
+            error: None,
+            thumbs: HashMap::new(),
+            generation: Arc::new(AtomicU64::new(0)),
+        });
+        if let Some(dir) = start {
+            self.wallpaper_picker_goto(dir);
+        }
+    }
+
+    /// List `dir` in the wallpaper picker and start decoding its thumbnails.
+    fn wallpaper_picker_goto(&mut self, dir: PathBuf) {
+        let Some(picker) = self.wallpaper_picker.as_mut() else {
+            return;
+        };
+        match personalization::list_wallpaper_dir(&dir) {
+            Ok((dirs, pictures)) => {
+                let generation = picker.generation.fetch_add(1, AtomicOrdering::Relaxed) + 1;
+                picker.thumbs.clear();
+                picker.error = None;
+                // The mark stays only on a picture this folder shows.
+                let listed = |path: &PathBuf| pictures.iter().any(|entry| &entry.path == path);
+                if !picker.selected.as_ref().is_some_and(listed) {
+                    picker.selected = None;
+                }
+                let wanted: Vec<PathBuf> = pictures
+                    .iter()
+                    .take(WALLPAPER_THUMB_LIMIT)
+                    .map(|entry| entry.path.clone())
+                    .collect();
+                picker.crumbs = crate::files::breadcrumbs(&dir);
+                picker.cwd = dir;
+                picker.dirs = dirs;
+                picker.pictures = pictures;
+                spawn_wallpaper_thumbs(
+                    self.proxy.clone(),
+                    wanted,
+                    generation,
+                    Arc::clone(&picker.generation),
+                );
+            }
+            Err(err) => {
+                logutil::info(&format!("ui personalize: wallpaper picker: {err}"));
+                picker.error = Some(
+                    loc::t("Не вдалося відкрити папку.", "Could not open the folder.").to_string(),
+                );
+            }
+        }
+    }
+
+    fn close_wallpaper_picker(&mut self) {
+        if let Some(picker) = self.wallpaper_picker.take() {
+            // Stops the thumbnail workers.
+            picker.generation.fetch_add(1, AtomicOrdering::Relaxed);
+        }
+    }
+
+    fn apply_wallpaper_thumb(
+        &mut self,
+        generation: u64,
+        path: PathBuf,
+        thumb: Option<(usize, usize, Vec<u8>)>,
+    ) {
+        let Some(picker) = self.wallpaper_picker.as_mut() else {
+            return;
+        };
+        if picker.generation.load(AtomicOrdering::Relaxed) != generation {
+            return;
+        }
+        // An unreadable picture keeps its plain card.
+        let Some((width, height, rgba)) = thumb else {
+            return;
+        };
+        let Some(pop) = self.personalize.as_ref() else {
+            return;
+        };
+        let texture = pop.surface.egui_glow.egui_ctx.load_texture(
+            format!("wallpaper-thumb:{}", path.display()),
+            ColorImage::from_rgba_unmultiplied([width, height], &rgba),
+            TextureOptions::LINEAR,
+        );
+        picker.thumbs.insert(path, texture);
+        self.request_personalize_redraw();
+    }
+
+    /// M2: the user dragged an edge of a resizable floating window — the new size is
+    /// theirs, kept for relocks and for the next start.
+    fn adopt_user_resize(&mut self, id: PopoutId, size: PhysicalSize<u32>) {
+        if !user_resizable(id) || !FREE_SIZEMOVE.load(AtomicOrdering::Relaxed) {
+            return;
+        }
+        let (min_w, min_h, max_w, max_h) = self.popout_fit_limits(id);
+        let Some(pop) = self.popout_mut(id) else {
+            return;
+        };
+        if !pop.visible
+            || size.width == 0
+            || size.height == 0
+            || pop.surface.locked_size == Some(size)
+        {
+            return;
+        }
+        pop.surface.locked_size = Some(size);
+        let scale = pop.surface.window().scale_factor() as f32;
+        let width = (size.width as f32 / scale).clamp(min_w, max_w).round();
+        let height = (size.height as f32 / scale).clamp(min_h, max_h).round();
+        // Crossing to a monitor with another scale changes the pixels, not the size.
+        if (pop.width_dip - width).abs() < 1.0 && (pop.height_dip - height).abs() < 1.0 {
+            return;
+        }
+        pop.width_dip = width;
+        pop.height_dip = height;
+        let saved = Some([width, height]);
+        match id {
+            PopoutId::Files => self.popout_sizes.files_size = saved,
+            PopoutId::Personalize => self.popout_sizes.personalize_size = saved,
+            _ => return,
+        }
+        self.popout_sizes_dirty = true;
+    }
+
+    /// Write `popouts.json` when a size changed — after the drag, not on every step of it.
+    fn save_popout_sizes(&mut self) {
+        if !self.popout_sizes_dirty {
+            return;
+        }
+        self.popout_sizes_dirty = false;
+        popout_geom::save(&self.popout_sizes);
+        logutil::info(&format!("ui popout sizes saved: {:?}", self.popout_sizes));
+    }
+
+    /// Fallback of the title bar (the system moves a hit-tested window itself, M1): the egui
+    /// grip was dragged — hand the move to the system.
+    fn start_popout_drag(&mut self, id: PopoutId) {
+        let Some(pop) = self.popout_mut(id) else {
+            return;
+        };
+        if let Err(err) = pop.surface.window().drag_window() {
+            logutil::error(&format!("{:?} drag_window: {err}", id));
+            return;
+        }
+        // The system move loop swallows the button release — tell egui it happened.
+        let ctx = &pop.surface.egui_glow.egui_ctx;
+        let (pos, modifiers) = ctx.input(|i| (i.pointer.latest_pos(), i.modifiers));
+        if let Some(pos) = pos {
+            pop.surface
+                .egui_glow
+                .egui_winit
+                .egui_input_mut()
+                .events
+                .push(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers,
+                });
+        }
+    }
+
+    /// A floating window moved (user drag): remember where, so relocks keep it there.
+    fn note_popout_moved(&mut self, id: PopoutId) {
+        let Some(pop) = self.popout_mut(id) else {
+            return;
+        };
+        if pop.anchor != PopoutAnchor::Free || !pop.visible {
+            return;
+        }
+        let Some(hwnd) = pop.surface.hwnd() else {
+            return;
+        };
+        let mut rc = RECT::default();
+        if unsafe { GetWindowRect(hwnd, &mut rc) }.is_err() {
+            return;
+        }
+        // Parked off-screen while `present_popout` paints the first frame.
+        if rc.left <= -30_000 || rc.top <= -30_000 {
+            return;
+        }
+        let pos = PhysicalPosition::new(rc.left, rc.top);
+        if pop.surface.locked_pos == Some(pos) {
+            return;
+        }
+        pop.surface.locked_pos = Some(pos);
+        pop.placed = true;
+        // Another monitor may have another scale.
+        let _ = self.lock_popout_geom(id);
+    }
+
+    /// I2: show the Display window with what the displays run right now.
+    fn open_display(&mut self, event_loop: &ActiveEventLoop) {
+        if self.bar.is_none() {
+            logutil::info("display ignored: windows not created yet");
+            return;
+        }
+        logutil::info("ui display window");
+        if self.popout_visible(PopoutId::Display) {
+            self.activate_popout_foreground(PopoutId::Display);
+            return;
+        }
+        let state = &mut self.display_state;
+        state.devices = display_settings::list_devices();
+        state.device = state.devices.iter().position(|d| d.primary).unwrap_or(0);
+        state.status.clear();
+        self.refresh_display_modes();
+        self.show_popout(PopoutId::Display, event_loop);
+    }
+
+    /// Reload the mode list of the selected display; the picks follow the current mode.
+    fn refresh_display_modes(&mut self) {
+        let state = &mut self.display_state;
+        let Some(device) = state.devices.get(state.device) else {
+            state.modes.clear();
+            state.current = None;
+            state.mode = None;
+            return;
+        };
+        let snap = display_settings::snapshot(device);
+        state.modes = snap.modes;
+        state.current = snap.current;
+        state.current_orientation = Some(snap.orientation);
+        state.mode = snap.current;
+        state.orientation = Some(snap.orientation);
+        state.scale_note = snap.scale_note;
+    }
+
+    fn request_display_redraw(&self) {
+        if let Some(pop) = self.popout(PopoutId::Display) {
+            if pop.visible {
+                pop.surface.window().request_redraw();
+            }
+        }
+    }
+
+    fn apply_display_cmd(&mut self, event_loop: &ActiveEventLoop, cmd: DisplayCmd) {
+        let locked = self.display_state.busy || self.display_state.pending.is_some();
+        match cmd {
+            DisplayCmd::Close => {
+                self.hide_popout(PopoutId::Display, event_loop);
+                return;
+            }
+            DisplayCmd::Drag => {
+                self.start_popout_drag(PopoutId::Display);
+                return;
+            }
+            DisplayCmd::Device(index) if !locked => {
+                self.display_state.device = index;
+                self.display_state.status.clear();
+                self.refresh_display_modes();
+            }
+            DisplayCmd::Mode(mode) if !locked => self.display_state.mode = Some(mode),
+            DisplayCmd::Orientation(orientation) if !locked => {
+                self.display_state.orientation = Some(orientation);
+            }
+            DisplayCmd::Apply if !locked => self.display_apply(),
+            DisplayCmd::Keep => self.display_keep(),
+            DisplayCmd::Revert => self.display_revert(),
+            _ => {}
+        }
+        self.request_display_redraw();
+    }
+
+    /// Mode changes broadcast `WM_DISPLAYCHANGE` to every top-level window — off the UI
+    /// thread; the result comes back as `UserEvent::DisplayDone`.
+    fn display_apply(&mut self) {
+        let state = &mut self.display_state;
+        let (Some(device), Some(mode), Some(orientation)) = (
+            state.devices.get(state.device).cloned(),
+            state.mode,
+            state.orientation,
+        ) else {
+            return;
+        };
+        state.busy = true;
+        state.status.clear();
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let result = display_settings::apply(&device, mode, orientation);
+            let _ = proxy.send_event(UserEvent::DisplayDone(DisplayOutcome::Applied(result)));
+        });
+    }
+
+    fn display_keep(&mut self) {
+        let state = &mut self.display_state;
+        let Some(pending) = state.pending.take() else {
+            return;
+        };
+        state.deadline = None;
+        state.busy = true;
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let result = display_settings::keep(pending);
+            let _ = proxy.send_event(UserEvent::DisplayDone(DisplayOutcome::Kept(result)));
+        });
+    }
+
+    /// Declined, timed out or the window closed: back to the previous mode.
+    fn display_revert(&mut self) {
+        let state = &mut self.display_state;
+        let Some(pending) = state.pending.take() else {
+            return;
+        };
+        state.deadline = None;
+        state.busy = true;
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            display_settings::revert(pending);
+            let _ = proxy.send_event(UserEvent::DisplayDone(DisplayOutcome::Reverted));
+        });
+    }
+
+    fn on_display_done(&mut self, outcome: DisplayOutcome) {
+        let state = &mut self.display_state;
+        state.busy = false;
+        match outcome {
+            DisplayOutcome::Applied(Ok(Some(pending))) => {
+                state.pending = Some(pending);
+                state.deadline =
+                    Some(Instant::now() + Duration::from_secs(display_settings::CONFIRM_SECS));
+                state.status.clear();
+            }
+            DisplayOutcome::Applied(Ok(None)) => {
+                state.status =
+                    loc::t("Цей режим уже активний.", "This mode is already active.").to_string();
+            }
+            DisplayOutcome::Applied(Err(err)) | DisplayOutcome::Kept(Err(err)) => {
+                state.status = err;
+            }
+            DisplayOutcome::Kept(Ok(())) => {
+                state.status = loc::t("Параметри збережено.", "Settings saved.").to_string();
+            }
+            DisplayOutcome::Reverted => {
+                state.status =
+                    loc::t("Повернуто попередні параметри.", "Previous settings restored.")
+                        .to_string();
+            }
+        }
+        if !self.popout_visible(PopoutId::Display) {
+            // Closed while the change ran — a mode nobody can confirm must not stay.
+            self.display_revert();
+            return;
+        }
+        // Keep the picks while the confirm countdown runs; otherwise show what is active.
+        if self.display_state.pending.is_none() {
+            self.refresh_display_modes();
+        }
+        // The window may have ended up outside the new desktop bounds.
+        if let Some(pop) = self.popout_mut(PopoutId::Display) {
+            pop.placed = false;
+        }
+        let _ = self.lock_popout_geom(PopoutId::Display);
+        self.sync_popout_surface(PopoutId::Display);
+        self.activate_popout_foreground(PopoutId::Display);
+    }
+
+    fn tick_display_confirm(&mut self) {
+        if self
+            .display_state
+            .deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            self.display_revert();
+        }
     }
 
     fn open_files_browser(&mut self, event_loop: &ActiveEventLoop) {
@@ -1677,8 +2282,6 @@ impl ShellApp {
             PopoutId::Calendar,
             PopoutId::Language,
             PopoutId::Battery,
-            PopoutId::Files,
-            PopoutId::Personalize,
         ] {
             if self.popout_visible(id) {
                 self.hide_popout(id, event_loop);
@@ -1727,8 +2330,6 @@ impl ShellApp {
             PopoutId::Calendar,
             PopoutId::Language,
             PopoutId::Battery,
-            PopoutId::Files,
-            PopoutId::Personalize,
         ] {
             if self.popout_visible(id) {
                 self.hide_popout(id, event_loop);
@@ -1996,6 +2597,10 @@ impl ShellApp {
             .popout(id)
             .map(|pop| (pop.width_dip, pop.height_dip));
         if before != after {
+            // A floating window centres for its fitted size, not the one it started with.
+            if let Some(pop) = self.popout_mut(id).filter(|pop| pop.anchor == PopoutAnchor::Free) {
+                pop.placed = false;
+            }
             self.lock_popout_geom(id);
             place_popout_hidden(self.popout(id));
             self.sync_popout_surface(id);
@@ -2026,16 +2631,26 @@ impl ShellApp {
                 id
             ));
         }
-        self.ensure_auto_hide_revealed();
+        if !self.popout(id).is_some_and(|pop| pop.anchor == PopoutAnchor::Free) {
+            self.ensure_auto_hide_revealed();
+        }
         if let Some(bar) = self.bar.as_ref() {
             bar.window().request_redraw();
         }
     }
 
     fn hide_popout(&mut self, id: PopoutId, event_loop: &ActiveEventLoop) {
+        if id == PopoutId::Display {
+            self.display_revert();
+        }
+        if id == PopoutId::Personalize {
+            self.close_wallpaper_picker();
+        }
+        self.save_popout_sizes();
         if let Some(pop) = self.popout_mut(id) {
             pop.visible = false;
             pop.saw_focus = false;
+            pop.placed = false;
             pop.surface.window().set_visible(false);
         }
         if id == PopoutId::Wifi {
@@ -2055,6 +2670,7 @@ impl ShellApp {
         logutil::info(&format!("ui hide {:?}", id));
     }
 
+    /// Every flyout; the floating windows (Files, Personalize, Display) stay.
     fn hide_all_popouts(&mut self, event_loop: &ActiveEventLoop) {
         for id in [
             PopoutId::Start,
@@ -2069,8 +2685,6 @@ impl ShellApp {
             PopoutId::Calendar,
             PopoutId::Language,
             PopoutId::Battery,
-            PopoutId::Files,
-            PopoutId::Personalize,
         ] {
             if self.popout_visible(id) {
                 self.hide_popout(id, event_loop);
@@ -2091,6 +2705,9 @@ impl ShellApp {
             let pop = self.popout(id)?;
             (pop.width_dip, pop.height_dip, pop.anchor)
         };
+        if anchor == PopoutAnchor::Free {
+            return self.lock_free_popout_geom(id);
+        }
         let (x, y, width, height, scale) = if matches!(
             id,
             PopoutId::Settings | PopoutId::WinX | PopoutId::TaskMenu
@@ -2128,6 +2745,39 @@ impl ShellApp {
         Some((x, y, width, height, scale))
     }
 
+    /// Floating window: centred once per showing, afterwards only its size follows the
+    /// content / monitor scale — the position is the user's.
+    fn lock_free_popout_geom(&mut self, id: PopoutId) -> Option<(i32, i32, i32, i32, f32)> {
+        let pop = self.popout_mut(id)?;
+        let placed = pop.surface.locked_pos.filter(|_| pop.placed);
+        let (x, y, mut width, mut height, scale) =
+            free_popout_rect(pop.width_dip, pop.height_dip, placed.map(|pos| (pos.x, pos.y)))?;
+        // A window the user sizes keeps its pixels once placed (M2): the system rescales
+        // it across monitors, and a relock in the middle of a drag must not fight the drag.
+        if let (true, Some(_), Some(size)) =
+            (pop.surface.user_sized, placed, pop.surface.locked_size)
+        {
+            width = size.width as i32;
+            height = size.height as i32;
+        }
+        pop.surface.set_locked_geom(
+            PhysicalPosition::new(x, y),
+            PhysicalSize::new(width as u32, height as u32),
+        );
+        pop.surface.enforce_locked_geom();
+        if placed.is_none() {
+            pop.placed = true;
+            if pop.visible {
+                place_popout_hidden(Some(pop));
+            }
+            logutil::info(&format!(
+                "ui show Free {:?} centered at ({x},{y}) size={width}x{height}",
+                id
+            ));
+        }
+        Some((x, y, width, height, scale))
+    }
+
     fn popout_fit_limits(&self, id: PopoutId) -> (f32, f32, f32, f32) {
         match id {
             PopoutId::Volume => {
@@ -2146,7 +2796,12 @@ impl ShellApp {
                 OVERFLOW_MAX_WIDTH_DIP,
                 OVERFLOW_MAX_HEIGHT_DIP,
             ),
-            PopoutId::Settings => (320.0, 180.0, SETTINGS_WIDTH_DIP, SETTINGS_HEIGHT_DIP),
+            PopoutId::Settings => (
+                SETTINGS_WIDTH_DIP,
+                120.0,
+                SETTINGS_WIDTH_DIP,
+                SETTINGS_HEIGHT_DIP,
+            ),
             PopoutId::ControlPanel => (320.0, 180.0, CPL_WIDTH_DIP, CPL_HEIGHT_DIP),
             PopoutId::WinX => (240.0, 120.0, WINX_WIDTH_DIP, WINX_HEIGHT_DIP),
             PopoutId::Calendar => (
@@ -2167,17 +2822,14 @@ impl ShellApp {
                 BATTERY_WIDTH_DIP,
                 BATTERY_HEIGHT_DIP,
             ),
-            PopoutId::Files => (
-                FILES_WIDTH_DIP,
+            // User-resizable (M2): the bounds of the drag and of a saved size.
+            PopoutId::Files => (420.0, 320.0, 1600.0, 1600.0),
+            PopoutId::Personalize => (440.0, 360.0, 1400.0, 1600.0),
+            PopoutId::Display => (
+                DISPLAY_WIDTH_DIP,
                 240.0,
-                FILES_WIDTH_DIP,
-                FILES_HEIGHT_DIP,
-            ),
-            PopoutId::Personalize => (
-                PERSONALIZE_WIDTH_DIP,
-                240.0,
-                PERSONALIZE_WIDTH_DIP,
-                PERSONALIZE_HEIGHT_DIP,
+                DISPLAY_WIDTH_DIP,
+                DISPLAY_HEIGHT_DIP,
             ),
             PopoutId::Start => {
                 let w = bar_logic::launcher_flyout_width(bar_logic::LAUNCHER_FOLDER_DIP);
@@ -2187,17 +2839,22 @@ impl ShellApp {
     }
 
     fn fit_popout_to_content(&mut self, id: PopoutId, content: Vec2) {
-        if content.x <= 1.0 && content.y <= 1.0 {
+        // The user's size, not the content's (M2).
+        if user_resizable(id) || (content.x <= 1.0 && content.y <= 1.0) {
             return;
         }
         let pad = f32::from(chrome::PAD_PANEL) * 2.0;
+        // A floating window has no top margin — its title bar starts at the window edge.
+        let content_h = if self.popout(id).is_some_and(|pop| pop.anchor == PopoutAnchor::Free) {
+            content.y - f32::from(chrome::PAD_PANEL)
+        } else {
+            content.y
+        };
         let (min_w, min_h, max_w, max_h) = self.popout_fit_limits(id);
         let (width, fitted_h) =
-            bar_logic::fitted_popout_dip(content.x, content.y, pad, min_w, min_h, max_w, max_h);
+            bar_logic::fitted_popout_dip(content.x, content_h, pad, min_w, min_h, max_w, max_h);
         let height = if id == PopoutId::Start {
             MENU_HEIGHT_DIP
-        } else if id == PopoutId::Settings {
-            SETTINGS_HEIGHT_DIP
         } else {
             fitted_h
         };
@@ -2540,6 +3197,10 @@ impl ShellApp {
             let left = until.saturating_duration_since(Instant::now()).as_millis() as u64;
             ms = ms.min(left.max(32));
         }
+        if self.display_state.deadline.is_some() {
+            // Confirm countdown repaints about twice a second.
+            ms = ms.min(500);
+        }
         ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(ms))
     }
 
@@ -2591,6 +3252,7 @@ impl ShellApp {
         }
     }
 
+    /// A bar flyout is open (floating windows do not count — they are not tied to the bar).
     fn any_popout_visible(&self) -> bool {
         [
             PopoutId::Start,
@@ -2605,8 +3267,6 @@ impl ShellApp {
             PopoutId::Calendar,
             PopoutId::Language,
             PopoutId::Battery,
-            PopoutId::Files,
-            PopoutId::Personalize,
         ]
         .into_iter()
         .any(|id| self.popout_visible(id))
@@ -3128,9 +3788,30 @@ impl ShellApp {
         // Desktop state lock — only for the popout that shows it.
         let personalize_view =
             (id == PopoutId::Personalize).then(crate::desktop::view_settings);
+        let display = if id == PopoutId::Display {
+            self.display_state.clone()
+        } else {
+            DisplayState::default()
+        };
+        // Out of `self` for the frame (it holds textures); back right after the paint.
+        let picker = if id == PopoutId::Personalize {
+            self.wallpaper_picker.take()
+        } else {
+            None
+        };
         let (cmd, hide, used) = {
             let Some(pop) = self.popout_mut(id) else {
+                self.wallpaper_picker = picker;
                 return;
+            };
+            let margin = if pop.anchor == PopoutAnchor::Free {
+                // The title bar of a floating window starts at the window edge (M1).
+                Margin {
+                    top: 0,
+                    ..Margin::same(chrome::PAD_PANEL)
+                }
+            } else {
+                Margin::same(chrome::PAD_PANEL)
             };
             let mut cmd = BarCmd::None;
             let mut hide = false;
@@ -3138,14 +3819,16 @@ impl ShellApp {
             if let Err(err) = pop.surface.run_and_swap(|ctx| {
                 let files_escape_up =
                     id == PopoutId::Files && files_cwd.is_some() && ctx.input(|i| i.key_pressed(Key::Escape));
-                if ctx.input(|i| i.key_pressed(Key::Escape)) && !files_escape_up {
+                // Esc leaves the wallpaper picker, not the window.
+                let picker_escape = picker.is_some() && ctx.input(|i| i.key_pressed(Key::Escape));
+                if ctx.input(|i| i.key_pressed(Key::Escape)) && !files_escape_up && !picker_escape {
                     hide = true;
                 }
                 egui::CentralPanel::default()
                     .frame(
                         Frame::new()
                             .fill(chrome::panel())
-                            .inner_margin(Margin::same(chrome::PAD_PANEL))
+                            .inner_margin(margin)
                             .corner_radius(chrome::panel_rounding())
                             .shadow(chrome::panel_shadow()),
                     )
@@ -3178,7 +3861,7 @@ impl ShellApp {
                                         }
                                     }
                                     PopoutId::Bluetooth => paint_bt_panel(ui, &status, &bt_devices),
-                                    PopoutId::Settings => paint_settings_panel(ui, &settings),
+                                    PopoutId::Settings => paint_bar_tools_panel(ui),
                                     PopoutId::ControlPanel => paint_cpl_panel(ui),
                                     PopoutId::WinX => paint_winx_panel(ui),
                                     PopoutId::Calendar => paint_calendar_panel(
@@ -3203,8 +3886,15 @@ impl ShellApp {
                                     ),
                                     PopoutId::Personalize => personalize_view
                                         .map_or(BarCmd::None, |view| {
-                                            paint_personalize_panel(ui, &personalize, view)
+                                            paint_personalize_panel(
+                                                ui,
+                                                &personalize,
+                                                view,
+                                                &settings,
+                                                picker.as_ref(),
+                                            )
                                         }),
+                                    PopoutId::Display => paint_display_panel(ui, &display),
                             PopoutId::TaskMenu => {
                                 if let Some(target) = &task {
                                     paint_task_menu(
@@ -3225,6 +3915,9 @@ impl ShellApp {
                         if files_escape_up && matches!(cmd, BarCmd::None) {
                             cmd = BarCmd::FilesGoUp;
                         }
+                        if picker_escape && matches!(cmd, BarCmd::None) {
+                            cmd = BarCmd::Personalize(PersonalizeCmd::PickerCancel);
+                        }
                                 ui.min_size()
                             })
                             .inner;
@@ -3234,6 +3927,9 @@ impl ShellApp {
             }
             (cmd, hide, used)
         };
+        if picker.is_some() {
+            self.wallpaper_picker = picker;
+        }
         if hide {
             self.hide_popout(id, event_loop);
             return;
@@ -3540,8 +4236,6 @@ impl ShellApp {
             PopoutId::Calendar,
             PopoutId::Language,
             PopoutId::Battery,
-            PopoutId::Files,
-            PopoutId::Personalize,
         ]
         .iter()
         .any(|id| self.popout_visible(*id));
@@ -3922,7 +4616,12 @@ impl ShellApp {
             }
             // Bar ПКМ context: always show/reposition — never toggle-close on a second RMB.
             BarCmd::OpenSettings => self.show_popout(PopoutId::Settings, event_loop),
+            BarCmd::OpenBarSettings => {
+                self.hide_popout(PopoutId::Settings, event_loop);
+                self.open_personalize(event_loop, PersonalizeTab::Taskbar);
+            }
             BarCmd::Personalize(cmd) => self.apply_personalize_cmd(event_loop, cmd),
+            BarCmd::Display(cmd) => self.apply_display_cmd(event_loop, cmd),
             BarCmd::OpenTaskView => {
                 self.hide_all_popouts(event_loop);
                 hotkey::open_task_view();
@@ -3949,6 +4648,8 @@ impl ShellApp {
             BarCmd::FilesEnter(path) => self.files_enter(path, event_loop),
             BarCmd::FilesOpen(path) => crate::files::open_path(&path),
             BarCmd::FilesGoUp => self.files_go_up(event_loop),
+            BarCmd::FilesClose => self.hide_popout(PopoutId::Files, event_loop),
+            BarCmd::FilesDrag => self.start_popout_drag(PopoutId::Files),
             BarCmd::FilesGoto(path) => {
                 if path.is_dir() {
                     self.files_enter(path, event_loop);
@@ -4006,6 +4707,7 @@ impl ShellApp {
                 if changed {
                     self.relock_menus_to_bar();
                 }
+                self.request_personalize_redraw();
             }
             BarCmd::LaunchCpl(name) => cpl::launch(name),
             BarCmd::WinXLaunch(id) => {
@@ -4109,6 +4811,7 @@ impl ShellApp {
                 if hide_native_changed {
                     self.place_bar();
                 }
+                self.request_personalize_redraw();
             }
             BarCmd::None => {}
         }
@@ -4139,6 +4842,7 @@ impl ShellApp {
             PopoutId::Battery,
             PopoutId::Files,
             PopoutId::Personalize,
+            PopoutId::Display,
         ] {
             if let Some(pop) = self.popout(id) {
                 if pop.visible {
@@ -4164,6 +4868,7 @@ impl ShellApp {
             PopoutId::Battery,
             PopoutId::Files,
             PopoutId::Personalize,
+            PopoutId::Display,
         ] {
             if self.popout(id).is_some_and(|pop| pop.window_id() == window_id) {
                 return Some(id);
@@ -4284,6 +4989,9 @@ impl ApplicationHandler<UserEvent> for ShellApp {
             }
             WindowEvent::Destroyed => {
                 logutil::error(&format!("{:?} window destroyed unexpectedly", id));
+                if let Some(hwnd) = self.popout(id).and_then(PopoutWin::hwnd) {
+                    unregister_free_popout(hwnd);
+                }
                 match id {
                     PopoutId::Start => self.start = None,
                     PopoutId::Wifi => self.wifi = None,
@@ -4299,6 +5007,7 @@ impl ApplicationHandler<UserEvent> for ShellApp {
                     PopoutId::Battery => self.battery = None,
                     PopoutId::Files => self.files = None,
                     PopoutId::Personalize => self.personalize = None,
+                    PopoutId::Display => self.display = None,
                 }
                 return;
             }
@@ -4323,11 +5032,13 @@ impl ApplicationHandler<UserEvent> for ShellApp {
                 return;
             }
             WindowEvent::Resized(physical_size) => {
+                self.adopt_user_resize(id, *physical_size);
                 if let Some(pop) = self.popout_mut(id) {
                     pop.surface.resize(*physical_size);
                     pop.surface.enforce_locked_geom();
                 }
             }
+            WindowEvent::Moved(_) => self.note_popout_moved(id),
             _ => {}
         }
         let visible = self.popout_visible(id);
@@ -4365,17 +5076,16 @@ impl ApplicationHandler<UserEvent> for ShellApp {
             }
             UserEvent::OpenPersonalize => {
                 self.task_nav = None;
-                self.open_personalize(event_loop);
+                self.open_personalize(event_loop, PersonalizeTab::Look);
             }
-            UserEvent::WallpaperPicked(picked) => {
-                self.personalize_state.picker_open = false;
-                if let Some(path) = picked {
-                    // Picking a file means «Зображення».
-                    self.personalize_state.picture = Some(path);
-                    self.personalize_state.solid = false;
-                    self.apply_personalize_background();
-                }
-                self.request_personalize_redraw();
+            UserEvent::WallpaperThumb {
+                generation,
+                path,
+                thumb,
+            } => self.apply_wallpaper_thumb(generation, path, thumb),
+            UserEvent::FloatingSettled => {
+                self.save_popout_sizes();
+                self.request_visible_popouts();
             }
             UserEvent::BackgroundColorPicked(picked) => {
                 self.personalize_state.picker_open = false;
@@ -4394,6 +5104,28 @@ impl ApplicationHandler<UserEvent> for ShellApp {
                 }
                 self.request_personalize_redraw();
             }
+            UserEvent::OpenDisplay => {
+                self.task_nav = None;
+                self.open_display(event_loop);
+            }
+            UserEvent::DisplayDone(outcome) => self.on_display_done(outcome),
+            UserEvent::PinRequest(request) => {
+                match request {
+                    pins::PinRequest::Pin(path) => {
+                        if pins::pin_from_path(&mut self.user_pins, &path) {
+                            logutil::info(&format!("pin add (desktop) {path}"));
+                        }
+                    }
+                    pins::PinRequest::Toggle { path, title } => {
+                        let now_pinned = pins::toggle(&mut self.user_pins, path.clone(), title);
+                        logutil::info(&format!(
+                            "pin {} (desktop) {path}",
+                            if now_pinned { "add" } else { "remove" }
+                        ));
+                    }
+                }
+                self.request_bar_redraw();
+            }
         }
     }
 
@@ -4404,6 +5136,7 @@ impl ApplicationHandler<UserEvent> for ShellApp {
             self.tick_wifi_refresh();
             self.tick_bt_refresh();
             self.tick_volume_osd(event_loop);
+            self.tick_display_confirm();
             self.tick_auto_hide();
             self.request_bar_redraw();
             self.request_visible_popouts();
@@ -4417,6 +5150,8 @@ impl ApplicationHandler<UserEvent> for ShellApp {
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        self.close_wallpaper_picker();
+        self.save_popout_sizes();
         for id in [
             PopoutId::Start,
             PopoutId::Wifi,
@@ -4432,6 +5167,7 @@ impl ApplicationHandler<UserEvent> for ShellApp {
             PopoutId::Battery,
             PopoutId::Files,
             PopoutId::Personalize,
+            PopoutId::Display,
         ] {
             if let Some(pop) = self.popout_mut(id) {
                 pop.surface.destroy();
@@ -4677,7 +5413,26 @@ fn paint_flyout(
                                         chrome::elevated(),
                                     );
                                     response.clone().on_hover_text(&item.title);
+                                    let pinned = pins::is_pinned(pins, &item.path);
                                     response.clone().context_menu(|ui| {
+                                            let pin_label = if pinned {
+                                                loc::t(
+                                                    "Відкріпити з панелі",
+                                                    "Unpin from taskbar",
+                                                )
+                                            } else {
+                                                loc::t(
+                                                    "Закріпити на панелі",
+                                                    "Pin to taskbar",
+                                                )
+                                            };
+                                            if ui.button(pin_label).clicked() {
+                                                cmd = FlyoutCmd::TogglePin {
+                                                    path: item.path.clone(),
+                                                    title: item.title.clone(),
+                                                };
+                                                ui.close();
+                                            }
                                             let hide_now =
                                                 hidden_apps::contains(hidden, &item.path);
                                             if hide_now {
@@ -7456,27 +8211,12 @@ fn paint_files_panel(
     menu_fallback: Option<&std::path::Path>,
 ) -> BarCmd {
     let mut cmd = BarCmd::None;
-    ui.horizontal(|ui| {
-        ui.label(
-            RichText::new(loc::t("Файли", "Files"))
-                .color(chrome::text())
-                .size(15.0)
-                .strong(),
-        );
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if ui
-                .add(
-                    Button::new(loc::t("У Explorer", "Open in Explorer"))
-                        .fill(chrome::elevated())
-                        .sense(Sense::click()),
-                )
-                .clicked()
-            {
-                cmd = BarCmd::FilesOpenExplorer;
-            }
-        });
-    });
-    ui.add_space(4.0);
+    ui.set_width(ui.available_width());
+    match floating_header(ui, loc::t("Файли", "Files")) {
+        FloatingHeader::Close => cmd = BarCmd::FilesClose,
+        FloatingHeader::Drag => cmd = BarCmd::FilesDrag,
+        FloatingHeader::None => {}
+    }
 
     // Address bar + Up (C4.1).
     let addr_id = Id::new("files-address-draft");
@@ -7570,8 +8310,10 @@ fn paint_files_panel(
     }
     ui.add_space(6.0);
     let list_top = ui.cursor().top();
+    // The list takes what the window leaves (the user sizes it, M2) above the footer row.
     egui::ScrollArea::vertical()
-        .max_height(FILES_HEIGHT_DIP - 150.0)
+        .max_height((ui.available_height() - FILES_FOOTER_DIP).max(120.0))
+        .auto_shrink([false, false])
         .show(ui, |ui| {
             for entry in entries {
                 let label = if entry.is_dir {
@@ -7679,6 +8421,21 @@ fn paint_files_panel(
             cmd = BarCmd::FilesShellMenu(None);
         }
     }
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if ui
+                .add(
+                    Button::new(loc::t("У Explorer", "Open in Explorer"))
+                        .fill(chrome::elevated())
+                        .sense(Sense::click()),
+                )
+                .clicked()
+            {
+                cmd = BarCmd::FilesOpenExplorer;
+            }
+        });
+    });
     cmd
 }
 
@@ -8484,285 +9241,293 @@ fn paint_bt_panel(ui: &mut egui::Ui, status: &StatusChips, devices: &[BtDevice])
     cmd
 }
 
-fn paint_settings_panel(ui: &mut egui::Ui, settings: &Settings) -> BarCmd {
+/// Bar ПКМ menu (K3): tools only — the bar options are in Personalize → «Панель».
+fn paint_bar_tools_panel(ui: &mut egui::Ui) -> BarCmd {
     let mut cmd = BarCmd::None;
-    egui::ScrollArea::vertical()
-        .id_salt("liteshell-settings")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            ui.colored_label(chrome::text(), loc::t("Налаштування LiteShell", "LiteShell settings"));
-            ui.colored_label(chrome::muted(), loc::t("Положення панелі", "Bar position"));
-    ui.horizontal(|ui| {
-                for (uk, en, edge) in [
-                    ("Низ", "Bottom", BarEdge::Bottom),
-                    ("Верх", "Top", BarEdge::Top),
-                    ("Ліворуч", "Left", BarEdge::Left),
-                    ("Праворуч", "Right", BarEdge::Right),
-                ] {
-                    if ui
-                        .add(
-                            Button::new(loc::t(uk, en))
-                                .fill(if settings.edge == edge {
-                                    chrome::selected()
-        } else {
-                                    chrome::elevated()
-                                })
-                                .sense(Sense::click()),
-                        )
-                        .clicked()
-                    {
-                        cmd = BarCmd::SetEdge(edge);
-                    }
+    ui.set_width(ui.available_width());
+    let row = |ui: &mut egui::Ui, label: &str| {
+        ui.add(
+            Button::new(label)
+                .fill(chrome::elevated())
+                .corner_radius(chrome::row_rounding())
+                .sense(Sense::click())
+                .min_size(Vec2::new(ui.available_width(), 30.0)),
+        )
+    };
+    if row(ui, loc::t("Диспетчер завдань", "Task Manager")).clicked() {
+        cmd = BarCmd::OpenTaskMgr;
+    }
+    if row(ui, loc::t("Панель керування", "Control Panel")).clicked() {
+        cmd = BarCmd::OpenControlPanel;
+    }
+    if row(ui, loc::t("Папка LiteShell", "LiteShell folder")).clicked() {
+        cmd = BarCmd::OpenLiteShellDir;
+    }
+    if row(ui, loc::t("Параметри панелі…", "Taskbar settings…"))
+        .on_hover_text(loc::t(
+            "Положення, автоприховування, елементи панелі — у «Персоналізації».",
+            "Position, auto-hide and bar items — in Personalization.",
+        ))
+        .clicked()
+    {
+        cmd = BarCmd::OpenBarSettings;
+    }
+    ui.separator();
+    ui.colored_label(chrome::muted(), "Shell (B0 / B1)");
+    if row(
+        ui,
+        loc::t(
+            "Зробити LiteShell Shell (B1, експеримент)",
+            "Make LiteShell the Shell (B1, experimental)",
+        ),
+    )
+    .on_hover_text(loc::t(
+        "Лише тестовий профіль. Sign out обов’язковий. Поки Explorer ще живий — подвійний shell лагає; Tray до B2. Краще лишити Explorer, доки B2/B3 не готові.",
+        "Test profile only. Sign-out required. While Explorer still runs, dual-shell lags; tray needs B2. Prefer Explorer until B2/B3.",
+    ))
+    .clicked()
+    {
+        cmd = BarCmd::SetLiteShellShell;
+    }
+    if row(
+        ui,
+        loc::t("Повернути Explorer як Shell", "Restore Explorer as Shell"),
+    )
+    .on_hover_text(loc::t(
+        "HKCU Winlogon Shell → explorer.exe і запуск Explorer; LiteShell завершується. Panic / відкат B1.",
+        "Sets HKCU Winlogon Shell → explorer.exe and starts Explorer; LiteShell exits. Panic / B1 rollback.",
+    ))
+    .clicked()
+    {
+        cmd = BarCmd::RestoreExplorerShell;
+    }
+    let current = match crate::shell_swap::read_shell() {
+        Some(current) => format!("{}: {current}", loc::t("Поточний Shell", "Current Shell")),
+        None => loc::t(
+            "Поточний Shell: (за замовчуванням explorer.exe)",
+            "Current Shell: (default explorer.exe)",
+        )
+        .to_string(),
+    };
+    ui.label(RichText::new(current).color(chrome::muted()).small());
+    ui.label(
+        RichText::new(loc::t(
+            "Після зміни Shell — Sign out. Не видаляйте SystemApps. Panic: кнопка вище або scripts\\restore-explorer-shell.ps1.",
+            "After changing Shell — sign out. Do not delete SystemApps. Panic: the button above or scripts\\restore-explorer-shell.ps1.",
+        ))
+        .color(chrome::muted())
+        .small(),
+    );
+    cmd
+}
+
+/// Bar options (K3) — the «Панель» page of Personalize. Every change applies at once:
+/// `SetEdge` for the position, `ReplaceSettings` for the rest.
+fn paint_bar_settings_cards(ui: &mut egui::Ui, settings: &Settings) -> BarCmd {
+    let mut cmd = BarCmd::None;
+    let mut draft = settings.clone();
+    let mut changed = false;
+
+    personalize_caption(ui, loc::t("Положення панелі", "Bar position"));
+    personalize_card(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            for (uk, en, edge) in [
+                ("Низ", "Bottom", BarEdge::Bottom),
+                ("Верх", "Top", BarEdge::Top),
+                ("Ліворуч", "Left", BarEdge::Left),
+                ("Праворуч", "Right", BarEdge::Right),
+            ] {
+                let selected = settings.edge == edge;
+                if chrome_pill(ui, loc::t(uk, en), selected).clicked() && !selected {
+                    cmd = BarCmd::SetEdge(edge);
                 }
-            });
-            ui.separator();
-            ui.colored_label(chrome::muted(), loc::t("Елементи панелі", "Bar items"));
-            let mut draft = settings.clone();
-            let mut changed = false;
-            changed |= ui
-                .checkbox(
-                    &mut draft.bar_on_cursor_monitor,
-                    loc::t(
-                        "Панель на моніторі з курсором",
-                        "Show taskbar on the monitor with the cursor",
-                    ),
-                )
-                .changed();
-            changed |= ui.checkbox(&mut draft.show_labels, loc::t("Підписи відкритих вікон", "Show names on open apps")).changed();
-            changed |= ui.checkbox(&mut draft.show_overflow, loc::t("Відобразити приховані піктограми", "Hidden icons")).changed();
-            changed |= ui.checkbox(&mut draft.show_wifi, "Wi-Fi").changed();
-            changed |= ui.checkbox(&mut draft.show_bluetooth, "Bluetooth").changed();
-            changed |= ui.checkbox(&mut draft.show_volume, loc::t("Гучність", "Volume")).changed();
-            changed |= ui.checkbox(&mut draft.show_battery, loc::t("Батарея", "Battery")).changed();
-            changed |= ui
-                .checkbox(
-                    &mut draft.show_desktop,
-                    loc::t("Показати робочий стіл", "Show desktop"),
-                )
-                .changed();
-            changed |= ui
-                .checkbox(
-                    &mut draft.show_task_view,
-                    loc::t("Перегляд завдань", "Task View"),
-                )
-                .changed();
-            changed |= ui
-                .checkbox(&mut draft.show_search, loc::t("Пошук", "Search"))
-                .changed();
-            changed |= ui
-                .checkbox(
-                    &mut draft.hide_native_taskbar,
-                    loc::t(
-                        "Приховати панель Explorer (режим Cairo)",
-                        "Hide Explorer taskbar (Cairo-style overlay)",
-                    ),
-                )
-                .changed();
-            changed |= ui
-                .checkbox(
-                    &mut draft.declutter_shell_hosts,
-                    loc::t(
-                        "Slim hosts: Widgets / Search UI / ShellHost (B5)",
-                        "Slim hosts: Widgets / Search UI / ShellHost (B5)",
-                    ),
-                )
-                .changed();
-            changed |= ui
-                .checkbox(
-                    &mut draft.slim_search_indexer,
-                    loc::t(
-                        "Звузити індексатор WSearch (B5.5, потрібні права адміна)",
-                        "Slim WSearch indexer (B5.5, admin rights needed)",
-                    ),
-                )
-                .changed();
-            changed |= ui
-                .checkbox(
-                    &mut draft.auto_hide,
-                    loc::t("Автоматично приховувати панель", "Automatically hide the taskbar"),
-                )
-                .changed();
-            changed |= ui
-                .checkbox(
-                    &mut draft.show_on_all_displays,
-                    loc::t(
-                        "Показувати панель на всіх дисплеях",
-                        "Show my taskbar on all displays",
-                    ),
-                )
-                .changed();
-            ui.add_space(8.0);
-            ui.colored_label(
-                chrome::muted(),
-                loc::t("Об'єднувати кнопки програм", "Combine taskbar buttons"),
+            }
+        });
+        changed |= ui
+            .checkbox(
+                &mut draft.auto_hide,
+                loc::t("Автоматично приховувати панель", "Automatically hide the taskbar"),
+            )
+            .changed();
+        changed |= ui
+            .checkbox(
+                &mut draft.bar_on_cursor_monitor,
+                loc::t(
+                    "Панель на моніторі з курсором",
+                    "Show taskbar on the monitor with the cursor",
+                ),
+            )
+            .changed();
+        changed |= ui
+            .checkbox(
+                &mut draft.show_on_all_displays,
+                loc::t(
+                    "Показувати панель на всіх дисплеях",
+                    "Show my taskbar on all displays",
+                ),
+            )
+            .changed();
+        if draft.show_on_all_displays {
+            ui.label(
+                RichText::new(loc::t(
+                    "Показувати програми панелі на",
+                    "Show my taskbar apps on",
+                ))
+                .color(chrome::muted())
+                .size(12.0),
             );
-            ui.indent("combine-buttons", |ui| {
+            ui.horizontal_wrapped(|ui| {
                 for (uk, en, mode) in [
-                    ("Завжди", "Always", CombineButtons::Always),
+                    ("Усіх панелях", "All taskbars", TaskbarAppsOn::AllDisplays),
                     (
-                        "Коли панель заповнена",
-                        "When taskbar is full",
-                        CombineButtons::WhenFull,
+                        "Головній і там, де відкрито вікно",
+                        "Main taskbar and taskbar where window is open",
+                        TaskbarAppsOn::MainAndOpen,
                     ),
-                    ("Ніколи", "Never", CombineButtons::Never),
+                    (
+                        "Лише там, де відкрито вікно",
+                        "Taskbar where window is open",
+                        TaskbarAppsOn::OpenOnly,
+                    ),
                 ] {
-                    let mut checked = draft.combine_buttons == mode;
-                    if ui.checkbox(&mut checked, loc::t(uk, en)).changed() && checked {
-                        draft.combine_buttons = mode;
+                    let selected = draft.taskbar_apps_on == mode;
+                    if chrome_pill(ui, loc::t(uk, en), selected).clicked() && !selected {
+                        draft.taskbar_apps_on = mode;
                         changed = true;
                     }
                 }
             });
-            if draft.show_on_all_displays {
-                ui.add_space(8.0);
-                ui.colored_label(
-                    chrome::muted(),
-                    loc::t(
-                        "Показувати програми панелі на",
-                        "Show my taskbar apps on",
-                    ),
-                );
-                ui.indent("taskbar-apps-on", |ui| {
-                    for (uk, en, mode) in [
-                        (
-                            "Усіх панелях",
-                            "All taskbars",
-                            TaskbarAppsOn::AllDisplays,
-                        ),
-                        (
-                            "Головній і там, де відкрито вікно",
-                            "Main taskbar and taskbar where window is open",
-                            TaskbarAppsOn::MainAndOpen,
-                        ),
-                        (
-                            "Лише там, де відкрито вікно",
-                            "Taskbar where window is open",
-                            TaskbarAppsOn::OpenOnly,
-                        ),
-                    ] {
-                        let mut checked = draft.taskbar_apps_on == mode;
-                        if ui.checkbox(&mut checked, loc::t(uk, en)).changed() && checked {
-                            draft.taskbar_apps_on = mode;
-                            changed = true;
-                        }
-                    }
-                });
-            }
-            ui.add_space(8.0);
-            changed |= ui.checkbox(&mut draft.show_language, loc::t("Мова введення", "Language bar")).changed();
-            changed |= ui.checkbox(&mut draft.clock_24h, loc::t("24-годинний годинник", "24-hour clock")).changed();
-            changed |= ui.checkbox(&mut draft.clock_seconds, loc::t("Показувати секунди", "Show seconds")).changed();
-            changed |= ui.checkbox(&mut draft.show_date, loc::t("Показувати дату", "Show date")).changed();
-            if changed {
-                cmd = BarCmd::ReplaceSettings(draft);
-            }
-            ui.separator();
-        if ui
-            .add(
-                    Button::new(loc::t("Диспетчер завдань", "Task Manager"))
-                        .fill(chrome::elevated())
-                    .sense(Sense::click()),
-            )
-            .clicked()
-        {
-                cmd = BarCmd::OpenTaskMgr;
         }
-            if ui
-                .add(
-                    Button::new(loc::t("Панель керування", "Control Panel"))
-                        .fill(chrome::elevated())
-                        .sense(Sense::click()),
-                )
-                .clicked()
-        {
-                cmd = BarCmd::OpenControlPanel;
-        }
-        if ui
-            .add(
-                    Button::new(loc::t("Папка LiteShell", "LiteShell folder"))
-                        .fill(chrome::elevated())
-                    .sense(Sense::click()),
-            )
-            .clicked()
-        {
-                cmd = BarCmd::OpenLiteShellDir;
-            }
-            ui.add_space(8.0);
-            ui.colored_label(
-                chrome::muted(),
-                loc::t("Shell (B0 / B1)", "Shell (B0 / B1)"),
-            );
-            if ui
-                .add(
-                    Button::new(loc::t(
-                        "Зробити LiteShell Shell (B1, експеримент)",
-                        "Make LiteShell the Shell (B1, experimental)",
-                    ))
-                    .fill(chrome::elevated())
-                    .sense(Sense::click()),
-                )
-                .on_hover_text(loc::t(
-                    "Лише тестовий профіль. Sign out обов’язковий. Поки Explorer ще живий — подвійний shell лагає; Tray до B2. Краще лишити Explorer, доки B2/B3 не готові.",
-                    "Test profile only. Sign-out required. While Explorer still runs, dual-shell lags; tray needs B2. Prefer Explorer until B2/B3.",
-                ))
-                .clicked()
-            {
-                cmd = BarCmd::SetLiteShellShell;
-            }
-            if ui
-                .add(
-                    Button::new(loc::t(
-                        "Повернути Explorer як Shell",
-                        "Restore Explorer as Shell",
-                    ))
-                    .fill(chrome::elevated())
-                    .sense(Sense::click()),
-                )
-                .on_hover_text(loc::t(
-                    "HKCU Winlogon Shell → explorer.exe і запуск Explorer. Panic / відкат B1.",
-                    "Sets HKCU Winlogon Shell → explorer.exe and starts Explorer. Panic / B1 rollback.",
-                ))
-                .clicked()
-            {
-                cmd = BarCmd::RestoreExplorerShell;
-            }
-            if let Some(current) = crate::shell_swap::read_shell() {
-                ui.label(
-                    RichText::new(format!(
-                        "{}: {current}",
-                        loc::t("Поточний Shell", "Current Shell")
-                    ))
-                    .color(chrome::muted())
-                    .small(),
-                );
-            } else {
-                ui.label(
-                    RichText::new(loc::t(
-                        "Поточний Shell: (за замовчуванням explorer.exe)",
-                        "Current Shell: (default explorer.exe)",
-                    ))
-                    .color(chrome::muted())
-                    .small(),
-                );
-            }
-            ui.label(
-                RichText::new(loc::t(
-                    "Після зміни Shell — Sign out. Не видаляйте SystemApps. Panic: ця кнопка або scripts\\restore-explorer-shell.ps1.",
-                    "After changing Shell — sign out. Do not delete SystemApps. Panic: this button or scripts\\restore-explorer-shell.ps1.",
-                ))
-                .color(chrome::muted())
-                .small(),
-            );
-            ui.label(
-                RichText::new(loc::t(
-                    "Спливаючі вікна біля бару: Пуск біля launcher, статус — з протилежного боку.",
-                    "Popouts follow the bar: Start on the launcher side, status chips on the opposite side.",
-                ))
-                .color(chrome::muted())
-                .small(),
-            );
-            ui.add_space(16.0);
+        ui.label(
+            RichText::new(loc::t(
+                "Спливаючі вікна біля бару: Пуск біля launcher, статус — з протилежного боку.",
+                "Popouts follow the bar: Start on the launcher side, status chips on the opposite side.",
+            ))
+            .color(chrome::muted())
+            .size(12.0),
+        );
     });
+
+    personalize_caption(ui, loc::t("Кнопки програм", "App buttons"));
+    personalize_card(ui, |ui| {
+        changed |= ui
+            .checkbox(
+                &mut draft.show_labels,
+                loc::t("Підписи відкритих вікон", "Show names on open apps"),
+            )
+            .changed();
+        ui.label(
+            RichText::new(loc::t(
+                "Об'єднувати кнопки програм",
+                "Combine taskbar buttons",
+            ))
+            .color(chrome::muted())
+            .size(12.0),
+        );
+        ui.horizontal_wrapped(|ui| {
+            for (uk, en, mode) in [
+                ("Завжди", "Always", CombineButtons::Always),
+                (
+                    "Коли панель заповнена",
+                    "When taskbar is full",
+                    CombineButtons::WhenFull,
+                ),
+                ("Ніколи", "Never", CombineButtons::Never),
+            ] {
+                let selected = draft.combine_buttons == mode;
+                if chrome_pill(ui, loc::t(uk, en), selected).clicked() && !selected {
+                    draft.combine_buttons = mode;
+                    changed = true;
+                }
+            }
+        });
+    });
+
+    personalize_caption(ui, loc::t("Елементи панелі", "Bar items"));
+    personalize_card(ui, |ui| {
+        ui.columns(2, |cols| {
+            for (col, flag, label) in [
+                (0, &mut draft.show_search, loc::t("Пошук", "Search")),
+                (
+                    0,
+                    &mut draft.show_task_view,
+                    loc::t("Перегляд завдань", "Task View"),
+                ),
+                (
+                    0,
+                    &mut draft.show_desktop,
+                    loc::t("Показати робочий стіл", "Show desktop"),
+                ),
+                (
+                    0,
+                    &mut draft.show_overflow,
+                    loc::t("Приховані піктограми", "Hidden icons"),
+                ),
+                (
+                    0,
+                    &mut draft.show_language,
+                    loc::t("Мова введення", "Language bar"),
+                ),
+                (1, &mut draft.show_wifi, "Wi-Fi"),
+                (1, &mut draft.show_bluetooth, "Bluetooth"),
+                (1, &mut draft.show_volume, loc::t("Гучність", "Volume")),
+                (1, &mut draft.show_battery, loc::t("Батарея", "Battery")),
+            ] {
+                changed |= cols[col].checkbox(flag, label).changed();
+            }
+        });
+    });
+
+    personalize_caption(ui, loc::t("Годинник", "Clock"));
+    personalize_card(ui, |ui| {
+        changed |= ui
+            .checkbox(
+                &mut draft.clock_24h,
+                loc::t("24-годинний годинник", "24-hour clock"),
+            )
+            .changed();
+        changed |= ui
+            .checkbox(
+                &mut draft.clock_seconds,
+                loc::t("Показувати секунди", "Show seconds"),
+            )
+            .changed();
+        changed |= ui
+            .checkbox(&mut draft.show_date, loc::t("Показувати дату", "Show date"))
+            .changed();
+    });
+
+    personalize_caption(ui, loc::t("Система", "System"));
+    personalize_card(ui, |ui| {
+        changed |= ui
+            .checkbox(
+                &mut draft.hide_native_taskbar,
+                loc::t(
+                    "Приховати панель Explorer (режим Cairo)",
+                    "Hide Explorer taskbar (Cairo-style overlay)",
+                ),
+            )
+            .changed();
+        changed |= ui
+            .checkbox(
+                &mut draft.declutter_shell_hosts,
+                "Slim hosts: Widgets / Search UI / ShellHost (B5)",
+            )
+            .changed();
+        changed |= ui
+            .checkbox(
+                &mut draft.slim_search_indexer,
+                loc::t(
+                    "Звузити індексатор WSearch (B5.5, потрібні права адміна)",
+                    "Slim WSearch indexer (B5.5, admin rights needed)",
+                ),
+            )
+            .changed();
+    });
+
+    if matches!(cmd, BarCmd::None) && changed {
+        cmd = BarCmd::ReplaceSettings(draft);
+    }
     cmd
 }
 
@@ -8821,10 +9586,20 @@ const GLYPH_CLOSE: &str = "\u{E711}";
 
 /// Rounded choice chip: accent fill when selected, shelf-dark otherwise.
 fn chrome_pill(ui: &mut egui::Ui, label: &str, selected: bool) -> egui::Response {
+    chrome_pill_on(ui, label, selected, chrome::panel())
+}
+
+/// `chrome_pill` with its resting fill given — for chips that sit on the panel itself.
+fn chrome_pill_on(
+    ui: &mut egui::Ui,
+    label: &str,
+    selected: bool,
+    idle: Color32,
+) -> egui::Response {
     let (fill, text) = if selected {
         (chrome::selected(), chrome::panel())
     } else {
-        (chrome::panel(), chrome::text())
+        (idle, chrome::text())
     };
     ui.add(
         Button::new(RichText::new(label).color(text))
@@ -8875,12 +9650,289 @@ fn personalize_swatch(ui: &mut egui::Ui, rgb: [u8; 3], current: bool) -> egui::R
     response.on_hover_text(format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2]))
 }
 
-/// H4 — chrome-styled Personalization: background, colour, desktop icons, selection.
-/// Every change applies at once; there is no OK / Apply.
+enum FloatingHeader {
+    None,
+    Close,
+    Drag,
+}
+
+/// Close (X) hit target, centred in the close zone of the title bar.
+const FLOATING_CLOSE_DIP: f32 = 32.0;
+/// Gap between the title bar and the window content.
+const FLOATING_HEADER_GAP_DIP: f32 = 4.0;
+
+/// Title bar of a floating window (I1 / K1 / M1): a filled strip across the whole window
+/// width, flush with its top edge. The system moves the window by all of it but the close
+/// (X) zone on the right (`WM_NCHITTEST` → `HTCAPTION`, see `free_popout_hit`); the egui
+/// grip under it only serves a window that is not hit-tested.
+fn floating_header(ui: &mut egui::Ui, title: &str) -> FloatingHeader {
+    let window = ui.ctx().screen_rect();
+    let (strip, _) = ui.allocate_exact_size(
+        Vec2::new(ui.available_width(), popout_geom::CAPTION_DIP),
+        Sense::hover(),
+    );
+    let bar = Rect::from_min_max(
+        Pos2::new(window.left(), strip.top()),
+        Pos2::new(window.right(), strip.bottom()),
+    );
+    let close_zone = bar.right() - popout_geom::CLOSE_ZONE_DIP;
+    let close_rect = Rect::from_center_size(
+        Pos2::new(close_zone + popout_geom::CLOSE_ZONE_DIP / 2.0, bar.center().y),
+        Vec2::splat(FLOATING_CLOSE_DIP),
+    );
+    let grip_rect = Rect::from_min_max(bar.min, Pos2::new(close_zone, bar.bottom()));
+
+    // The bar spans the panel margins — outside the clip the content is held to.
+    let clip = ui.clip_rect();
+    ui.set_clip_rect(clip.union(bar));
+    ui.painter().rect_filled(bar, 0.0, chrome::caption());
+    let grip = ui.interact(
+        grip_rect,
+        ui.id().with("floating-header-grip"),
+        Sense::drag(),
+    );
+    let close = ui
+        .interact(
+            close_rect,
+            ui.id().with("floating-header-close"),
+            Sense::click(),
+        )
+        .on_hover_text(loc::t("Закрити", "Close"));
+
+    ui.painter().with_clip_rect(grip_rect).text(
+        Pos2::new(strip.left(), bar.center().y),
+        egui::Align2::LEFT_CENTER,
+        title,
+        FontId::proportional(16.0),
+        chrome::text(),
+    );
+    if close.hovered() || close.is_pointer_button_down_on() {
+        let fill = if close.is_pointer_button_down_on() {
+            chrome::hover()
+        } else {
+            chrome::elevated()
+        };
+        ui.painter()
+            .rect_filled(close_rect, chrome::row_rounding(), fill);
+    }
+    ui.painter().text(
+        close_rect.center(),
+        egui::Align2::CENTER_CENTER,
+        GLYPH_CLOSE,
+        FontId::new(12.0, chrome::glyph_family()),
+        chrome::text(),
+    );
+    ui.set_clip_rect(clip);
+    ui.add_space(FLOATING_HEADER_GAP_DIP);
+
+    if close.clicked() {
+        FloatingHeader::Close
+    } else if grip.drag_started_by(egui::PointerButton::Primary) {
+        FloatingHeader::Drag
+    } else {
+        FloatingHeader::None
+    }
+}
+
+/// Height left for the scrolling body of a content-fitted floating window `window_dip`
+/// tall: below the title bar, and never more than the monitor shows (small screens scroll,
+/// not clip). From the monitor, not the window — the window is fitted to this content.
+fn floating_body_height(ui: &egui::Ui, window_dip: f32) -> f32 {
+    /// Room kept for the bar.
+    const BAR_ROOM_DIP: f32 = 64.0;
+    let monitor_h = ui
+        .ctx()
+        .input(|i| i.viewport().monitor_size)
+        .map_or(window_dip, |size| size.y - BAR_ROOM_DIP);
+    window_dip.min(monitor_h)
+        - popout_geom::CAPTION_DIP
+        - FLOATING_HEADER_GAP_DIP
+        - ui.spacing().item_spacing.y
+        - f32::from(chrome::PAD_PANEL)
+}
+
+/// I2 — floating chrome Display window: display, mode (size · Hz · depth), orientation;
+/// Apply runs a 15 s keep / revert countdown. Scale is shown, not edited.
+fn paint_display_panel(ui: &mut egui::Ui, state: &DisplayState) -> BarCmd {
+    let mut cmd: Option<DisplayCmd> = None;
+    ui.set_width(ui.available_width());
+    match floating_header(ui, loc::t("Дисплей", "Display")) {
+        FloatingHeader::Close => cmd = Some(DisplayCmd::Close),
+        FloatingHeader::Drag => cmd = Some(DisplayCmd::Drag),
+        FloatingHeader::None => {}
+    }
+    let confirm = state.pending.is_some();
+    let editable = !confirm && !state.busy;
+
+    // Status + buttons stay visible below; the cards scroll when the screen is low
+    // (a small mode was just applied and waits for «Зберегти»).
+    const FOOTER_DIP: f32 = 92.0;
+    egui::ScrollArea::vertical()
+        .id_salt("liteshell-display")
+        .max_height((floating_body_height(ui, DISPLAY_HEIGHT_DIP) - FOOTER_DIP).max(120.0))
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+    personalize_caption(ui, loc::t("Дисплей", "Display"));
+    personalize_card(ui, |ui| {
+        if state.devices.is_empty() {
+            ui.colored_label(
+                chrome::muted(),
+                loc::t("Дисплеїв не знайдено.", "No displays found."),
+            );
+        }
+        ui.add_enabled_ui(editable, |ui| {
+            for (index, device) in state.devices.iter().enumerate() {
+                let selected = index == state.device;
+                let (fill, text) = if selected {
+                    (chrome::selected(), chrome::panel())
+                } else {
+                    (chrome::panel(), chrome::text())
+                };
+                if ui
+                    .add(
+                        Button::new(RichText::new(&device.label).color(text))
+                            .fill(fill)
+                            .truncate()
+                            .corner_radius(chrome::row_rounding())
+                            .min_size(Vec2::new(ui.available_width(), 28.0)),
+                    )
+                    .clicked()
+                    && !selected
+                {
+                    cmd = Some(DisplayCmd::Device(index));
+                }
+            }
+        });
+    });
+
+    personalize_caption(
+        ui,
+        loc::t(
+            "Роздільна здатність · частота · глибина кольору",
+            "Resolution · refresh rate · colour depth",
+        ),
+    );
+    personalize_card(ui, |ui| {
+        ui.add_enabled_ui(editable, |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt("liteshell-display-modes")
+                .max_height(200.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    for mode in &state.modes {
+                        let selected = state.mode == Some(*mode);
+                        let active = state.current == Some(*mode);
+                        let mut label = mode.label();
+                        if active {
+                            label.push_str(loc::t("  (поточний)", "  (current)"));
+                        }
+                        let (fill, text) = if selected {
+                            (chrome::selected(), chrome::panel())
+                        } else {
+                            (chrome::panel(), chrome::text())
+                        };
+                        let row = ui.add(
+                            Button::new(RichText::new(label).color(text))
+                                .fill(fill)
+                                .corner_radius(chrome::row_rounding())
+                                .min_size(Vec2::new(ui.available_width(), 26.0)),
+                        );
+                        if row.clicked() && !selected {
+                            cmd = Some(DisplayCmd::Mode(*mode));
+                        }
+                    }
+                });
+        });
+    });
+
+    personalize_caption(ui, loc::t("Орієнтація", "Orientation"));
+    personalize_card(ui, |ui| {
+        ui.add_enabled_ui(editable, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                for orientation in display_settings::Orientation::ALL {
+                    let selected = state.orientation == Some(orientation);
+                    if chrome_pill(ui, orientation.label(), selected).clicked() && !selected {
+                        cmd = Some(DisplayCmd::Orientation(orientation));
+                    }
+                }
+            });
+        });
+        if !state.scale_note.is_empty() {
+            ui.label(
+                RichText::new(&state.scale_note)
+                    .color(chrome::muted())
+                    .size(12.0),
+            );
+        }
+    });
+        });
+
+    ui.add_space(4.0);
+    let status = match state.deadline {
+        Some(deadline) => {
+            let left = deadline
+                .saturating_duration_since(Instant::now())
+                .as_secs_f32()
+                .ceil() as u32;
+            loc::owned(
+                format!("Зберегти ці параметри дисплея? Повернення до попередніх через {left} с."),
+                format!("Keep these display settings? Reverting in {left} s."),
+            )
+        }
+        None => state.status.clone(),
+    };
+    if !status.is_empty() {
+        ui.label(RichText::new(status).color(chrome::text()).size(13.0));
+    }
+    ui.horizontal(|ui| {
+        let pill = |ui: &mut egui::Ui, enabled: bool, label: &str, accent: bool| {
+            let (fill, text) = if accent {
+                (chrome::selected(), chrome::panel())
+            } else {
+                (chrome::elevated(), chrome::text())
+            };
+            ui.add_enabled(
+                enabled,
+                Button::new(RichText::new(label).color(text))
+                    .fill(fill)
+                    .corner_radius(chrome::pill_rounding())
+                    .min_size(Vec2::new(104.0, 30.0)),
+            )
+            .clicked()
+        };
+        if confirm {
+            // Keeping needs an explicit click — a mode the user may not see must not stay.
+            if pill(ui, !state.busy, loc::t("Зберегти", "Keep"), true) {
+                cmd = Some(DisplayCmd::Keep);
+            }
+            if pill(ui, !state.busy, loc::t("Повернути", "Revert"), false) {
+                cmd = Some(DisplayCmd::Revert);
+            }
+        } else {
+            let changed = state.mode != state.current
+                || state.orientation != state.current_orientation;
+            if pill(
+                ui,
+                editable && changed && state.mode.is_some(),
+                loc::t("Застосувати", "Apply"),
+                true,
+            ) {
+                cmd = Some(DisplayCmd::Apply);
+            }
+        }
+    });
+    cmd.map_or(BarCmd::None, BarCmd::Display)
+}
+
+/// H4 — chrome-styled Personalization: background, colour, desktop icons, selection;
+/// K3 — the «Панель» page holds the bar options. Every change applies at once; there is
+/// no OK / Apply.
 fn paint_personalize_panel(
     ui: &mut egui::Ui,
     state: &PersonalizeState,
     view: crate::desktop::ViewSettings,
+    settings: &Settings,
+    picker: Option<&WallpaperPicker>,
 ) -> BarCmd {
     use crate::desktop::{MAX_ICON_GAP_PX, MAX_ICON_PX, MIN_ICON_GAP_PX, MIN_ICON_PX};
     /// Slider start when the system spacing is switched off (default `ICONMETRICS` gap).
@@ -8888,34 +9940,44 @@ fn paint_personalize_panel(
     let mut cmd: Option<PersonalizeCmd> = None;
     let mut next = view;
     ui.set_width(ui.available_width());
+    let title = match picker {
+        Some(_) => loc::t("Вибір шпалер", "Choose a wallpaper"),
+        None => loc::t("Персоналізація", "Personalization"),
+    };
+    match floating_header(ui, title) {
+        FloatingHeader::Close => cmd = Some(PersonalizeCmd::Close),
+        FloatingHeader::Drag => cmd = Some(PersonalizeCmd::Drag),
+        FloatingHeader::None => {}
+    }
+    if let Some(picker) = picker {
+        let picked = paint_wallpaper_picker(ui, picker);
+        // Header clicks first.
+        return cmd.or(picked).map_or(BarCmd::None, BarCmd::Personalize);
+    }
     ui.horizontal(|ui| {
-        ui.label(
-            RichText::new(loc::t("Персоналізація", "Personalization"))
-                .color(chrome::text())
-                .size(18.0)
-                .strong(),
-        );
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if ui
-                .add(
-                    Button::new(chrome::glyph_text(GLYPH_CLOSE).size(12.0))
-                        .fill(chrome::panel())
-                        .sense(Sense::click())
-                        .corner_radius(chrome::row_rounding()),
-                )
-                .on_hover_text(loc::t("Закрити", "Close"))
-                .clicked()
+        for (label, tab) in [
+            (loc::t("Персоналізація", "Personalization"), PersonalizeTab::Look),
+            (loc::t("Панель", "Taskbar"), PersonalizeTab::Taskbar),
+        ] {
+            if chrome_pill_on(ui, label, state.tab == tab, chrome::elevated()).clicked()
+                && state.tab != tab
             {
-                cmd = Some(PersonalizeCmd::Close);
+                cmd = Some(PersonalizeCmd::Tab(tab));
             }
-        });
+        }
     });
-    let scroll_h = PERSONALIZE_HEIGHT_DIP - f32::from(chrome::PAD_PANEL) * 2.0 - 48.0;
+    ui.add_space(4.0);
+    let mut bar_cmd = BarCmd::None;
+    // The page takes what the window leaves — the user sizes it (M2).
     egui::ScrollArea::vertical()
-        .id_salt("liteshell-personalize")
-        .max_height(scroll_h)
-        .auto_shrink([false, true])
+        .id_salt(("liteshell-personalize", state.tab))
+        .max_height(ui.available_height())
+        .auto_shrink([false, false])
         .show(ui, |ui| {
+            if state.tab == PersonalizeTab::Taskbar {
+                bar_cmd = paint_bar_settings_cards(ui, settings);
+                return;
+            }
             personalize_caption(ui, loc::t("Фон", "Background"));
             personalize_card(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -9108,7 +10170,271 @@ fn paint_personalize_panel(
     if cmd.is_none() && next != view {
         cmd = Some(PersonalizeCmd::View(next));
     }
-    cmd.map_or(BarCmd::None, BarCmd::Personalize)
+    // Header / tab clicks first; otherwise whatever the «Панель» page changed.
+    cmd.map_or(bar_cmd, BarCmd::Personalize)
+}
+
+/// Wallpaper picker card (DIP): the thumbnail above one line of file name.
+const WALLPAPER_CARD_DIP: Vec2 = Vec2::new(132.0, 112.0);
+const WALLPAPER_THUMB_DIP: Vec2 = Vec2::new(124.0, 78.0);
+/// Pictures of one folder that get a thumbnail; the rest show as plain cards.
+const WALLPAPER_THUMB_LIMIT: usize = 240;
+const WALLPAPER_THUMB_WORKERS: usize = 3;
+const GLYPH_FOLDER: &str = "\u{E8B7}";
+
+/// Decode the thumbnails of `pictures` off the UI thread, a few at a time; each comes back
+/// as `UserEvent::WallpaperThumb`. The workers stop once `live` moves past `generation`.
+fn spawn_wallpaper_thumbs(
+    proxy: EventLoopProxy<UserEvent>,
+    pictures: Vec<PathBuf>,
+    generation: u64,
+    live: Arc<AtomicU64>,
+) {
+    let pictures = Arc::new(pictures);
+    for worker in 0..WALLPAPER_THUMB_WORKERS.min(pictures.len()) {
+        let (proxy, pictures, live) = (proxy.clone(), Arc::clone(&pictures), Arc::clone(&live));
+        std::thread::spawn(move || {
+            for path in pictures.iter().skip(worker).step_by(WALLPAPER_THUMB_WORKERS) {
+                if live.load(AtomicOrdering::Relaxed) != generation {
+                    return;
+                }
+                let event = UserEvent::WallpaperThumb {
+                    generation,
+                    path: path.clone(),
+                    thumb: personalization::wallpaper_thumb(path),
+                };
+                if proxy.send_event(event).is_err() {
+                    return;
+                }
+            }
+        });
+    }
+}
+
+/// M3 — the in-app wallpaper picker, in the Personalize window in place of its pages:
+/// places, breadcrumbs, subfolders, then picture cards (JPG / PNG / BMP). A click marks a
+/// picture, a double click or «Вибрати» (Enter) applies it; «Скасувати» (Esc) goes back.
+fn paint_wallpaper_picker(ui: &mut egui::Ui, picker: &WallpaperPicker) -> Option<PersonalizeCmd> {
+    /// The marked name and the two buttons under the list.
+    const FOOTER_DIP: f32 = 48.0;
+    let mut cmd = None;
+    ui.horizontal_wrapped(|ui| {
+        for place in &picker.places {
+            let here = place.path == picker.cwd;
+            if chrome_pill_on(ui, &place.name, here, chrome::elevated()).clicked() && !here {
+                cmd = Some(PersonalizeCmd::PickerGoto(place.path.clone()));
+            }
+        }
+    });
+    ui.horizontal_wrapped(|ui| {
+        if let Some(parent) = picker.cwd.parent() {
+            if ui
+                .add(
+                    Button::new("↑")
+                        .fill(chrome::elevated())
+                        .min_size(Vec2::new(36.0, 28.0))
+                        .sense(Sense::click()),
+                )
+                .on_hover_text(loc::t("Вгору", "Up"))
+                .clicked()
+            {
+                cmd = Some(PersonalizeCmd::PickerGoto(parent.to_path_buf()));
+            }
+        }
+        for (i, crumb) in picker.crumbs.iter().enumerate() {
+            if i > 0 {
+                ui.label(RichText::new("›").color(chrome::muted()));
+            }
+            let last = i + 1 == picker.crumbs.len();
+            let button = ui.add(
+                Button::new(RichText::new(&crumb.name).color(chrome::text()).size(12.0))
+                    .fill(if last {
+                        chrome::selected()
+                    } else {
+                        chrome::elevated()
+                    })
+                    .sense(Sense::click())
+                    .corner_radius(chrome::row_rounding()),
+            );
+            if button.clicked() && !last {
+                cmd = Some(PersonalizeCmd::PickerGoto(crumb.path.clone()));
+            }
+        }
+    });
+    egui::ScrollArea::vertical()
+        .id_salt(("liteshell-wallpaper-picker", &picker.cwd))
+        .max_height((ui.available_height() - FOOTER_DIP).max(120.0))
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            if let Some(error) = &picker.error {
+                ui.label(RichText::new(error).color(chrome::muted()));
+            }
+            for dir in &picker.dirs {
+                if wallpaper_folder_row(ui, &dir.name).clicked() {
+                    cmd = Some(PersonalizeCmd::PickerGoto(dir.path.clone()));
+                }
+            }
+            if picker.pictures.is_empty() {
+                if picker.error.is_none() {
+                    ui.label(
+                        RichText::new(loc::t(
+                            "У цій папці немає зображень (JPG, PNG, BMP).",
+                            "No pictures in this folder (JPG, PNG, BMP).",
+                        ))
+                        .color(chrome::muted()),
+                    );
+                }
+                return;
+            }
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::splat(8.0);
+                for picture in &picker.pictures {
+                    let marked = picker.selected.as_deref() == Some(picture.path.as_path());
+                    let card =
+                        wallpaper_card(ui, &picture.name, picker.thumbs.get(&picture.path), marked);
+                    if card.double_clicked() {
+                        cmd = Some(PersonalizeCmd::PickerChoose(picture.path.clone()));
+                    } else if card.clicked() && !marked {
+                        cmd = Some(PersonalizeCmd::PickerSelect(picture.path.clone()));
+                    }
+                }
+            });
+        });
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let choose = ui.add_enabled(
+                picker.selected.is_some(),
+                Button::new(RichText::new(loc::t("Вибрати", "Choose")).color(chrome::panel()))
+                    .fill(chrome::selected())
+                    .corner_radius(chrome::pill_rounding())
+                    .min_size(Vec2::new(104.0, 30.0)),
+            );
+            if choose.clicked() {
+                cmd = picker.selected.clone().map(PersonalizeCmd::PickerChoose);
+            }
+            if ui
+                .add(
+                    Button::new(RichText::new(loc::t("Скасувати", "Cancel")).color(chrome::text()))
+                        .fill(chrome::elevated())
+                        .corner_radius(chrome::pill_rounding())
+                        .min_size(Vec2::new(104.0, 30.0)),
+                )
+                .clicked()
+            {
+                cmd = Some(PersonalizeCmd::PickerCancel);
+            }
+            let name = picker
+                .selected
+                .as_deref()
+                .and_then(Path::file_name)
+                .map(|name| name.to_string_lossy().into_owned());
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(name.as_deref().unwrap_or(loc::t(
+                            "Виберіть зображення.",
+                            "Choose a picture.",
+                        )))
+                        .color(chrome::muted()),
+                    )
+                    .truncate(),
+                );
+            });
+        });
+    });
+    if cmd.is_none() && ui.input(|i| i.key_pressed(Key::Enter)) {
+        cmd = picker.selected.clone().map(PersonalizeCmd::PickerChoose);
+    }
+    cmd
+}
+
+/// Subfolder row of the wallpaper picker: folder glyph + name on an elevated strip.
+fn wallpaper_folder_row(ui: &mut egui::Ui, name: &str) -> egui::Response {
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 32.0), Sense::click());
+    let fill = if response.hovered() {
+        chrome::hover()
+    } else {
+        chrome::elevated()
+    };
+    ui.painter().rect_filled(rect, chrome::row_rounding(), fill);
+    ui.painter().text(
+        Pos2::new(rect.left() + 12.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        GLYPH_FOLDER,
+        FontId::new(14.0, chrome::glyph_family()),
+        chrome::muted(),
+    );
+    let label = Rect::from_min_max(
+        Pos2::new(rect.left() + 36.0, rect.top()),
+        Pos2::new(rect.right() - 12.0, rect.bottom()),
+    );
+    ui.painter()
+        .with_clip_rect(label.intersect(ui.clip_rect()))
+        .text(
+            label.left_center(),
+            egui::Align2::LEFT_CENTER,
+            name,
+            FontId::proportional(13.0),
+            chrome::text(),
+        );
+    response
+}
+
+/// Picture card of the wallpaper picker: the thumbnail cropped to cover its frame (a dark
+/// frame until it is decoded), the file name under it, an accent ring when marked.
+fn wallpaper_card(
+    ui: &mut egui::Ui,
+    name: &str,
+    thumb: Option<&TextureHandle>,
+    marked: bool,
+) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(WALLPAPER_CARD_DIP, Sense::click());
+    let fill = if response.hovered() {
+        chrome::hover()
+    } else {
+        chrome::elevated()
+    };
+    ui.painter().rect_filled(rect, chrome::row_rounding(), fill);
+    let frame = Rect::from_min_size(rect.min + Vec2::splat(4.0), WALLPAPER_THUMB_DIP);
+    match thumb {
+        Some(texture) => {
+            let size = texture.size_vec2();
+            let (u0, v0, u1, v1) =
+                personalization::cover_uv(size.x, size.y, frame.width(), frame.height());
+            Image::new((texture.id(), frame.size()))
+                .uv(Rect::from_min_max(Pos2::new(u0, v0), Pos2::new(u1, v1)))
+                .corner_radius(egui::CornerRadius::same(8))
+                .paint_at(ui, frame);
+        }
+        None => {
+            ui.painter().rect_filled(frame, 8.0, chrome::panel());
+        }
+    }
+    let label = Rect::from_min_max(
+        Pos2::new(frame.left() + 2.0, frame.bottom()),
+        Pos2::new(frame.right() - 2.0, rect.bottom()),
+    );
+    ui.painter()
+        .with_clip_rect(label.intersect(ui.clip_rect()))
+        .text(
+            label.left_center(),
+            egui::Align2::LEFT_CENTER,
+            name,
+            FontId::proportional(12.0),
+            chrome::text(),
+        );
+    if marked {
+        ui.painter().rect_stroke(
+            rect,
+            chrome::row_rounding(),
+            Stroke::new(2.0_f32, chrome::accent()),
+            egui::StrokeKind::Inside,
+        );
+    }
+    response.on_hover_text(name)
 }
 
 fn paint_winx_panel(ui: &mut egui::Ui) -> BarCmd {
@@ -10626,6 +11952,44 @@ fn popout_rect(
     Some((x, y, width, height, geom.scale))
 }
 
+/// Rect of a floating window: at `placed` (physical px) when the user already has it
+/// somewhere, else centred on the primary work area. Scale is that monitor's.
+fn free_popout_rect(
+    width_dip: f32,
+    height_dip: f32,
+    placed: Option<(i32, i32)>,
+) -> Option<(i32, i32, i32, i32, f32)> {
+    unsafe {
+        let monitor = match placed {
+            Some((x, y)) => MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST),
+            None => MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY),
+        };
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+            return None;
+        }
+        let mut dpi_x = DEFAULT_DPI;
+        let mut dpi_y = DEFAULT_DPI;
+        let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y);
+        let scale = (dpi_x.max(1) as f32) / (DEFAULT_DPI as f32);
+        let work = info.rcWork;
+        // A small work area (low resolution just applied) must still show the whole window.
+        let width = ((width_dip * scale).round() as i32).min(work.right - work.left);
+        let height = ((height_dip * scale).round() as i32).min(work.bottom - work.top);
+        if width <= 0 || height <= 0 {
+            return None;
+        }
+        let (x, y) = placed.unwrap_or((
+            work.left + (work.right - work.left - width) / 2,
+            work.top + (work.bottom - work.top - height) / 2,
+        ));
+        Some((x, y, width, height, scale))
+    }
+}
+
 fn place_popout_hidden(pop: Option<&PopoutWin>) {
     let Some(pop) = pop else {
         return;
@@ -10691,6 +12055,71 @@ fn suppress_window_flash(hwnd: HWND) {
 
 static FRAMELESS_WNDPROC_ORIG: std::sync::Mutex<Vec<(isize, isize)>> =
     std::sync::Mutex::new(Vec::new());
+
+/// Floating windows (`PopoutAnchor::Free`) as `(hwnd, user-resizable)`: the system moves
+/// them by the title bar and sizes the resizable ones by their edges (M1). The bar and the
+/// flyouts are not listed — they stay all client.
+static FREE_POPOUT_HWNDS: std::sync::Mutex<Vec<(isize, bool)>> = std::sync::Mutex::new(Vec::new());
+/// A floating window is inside the system move / size loop.
+static FREE_SIZEMOVE: AtomicBool = AtomicBool::new(false);
+/// Wakes the UI when that loop ends (`UserEvent::FloatingSettled`).
+static FREE_SETTLED_PROXY: std::sync::Mutex<Option<EventLoopProxy<UserEvent>>> =
+    std::sync::Mutex::new(None);
+
+fn register_free_popout(hwnd: HWND, resizable: bool) {
+    if let Ok(mut entries) = FREE_POPOUT_HWNDS.lock() {
+        entries.retain(|(window, _)| *window != hwnd.0 as isize);
+        entries.push((hwnd.0 as isize, resizable));
+    }
+}
+
+fn unregister_free_popout(hwnd: HWND) {
+    if let Ok(mut entries) = FREE_POPOUT_HWNDS.lock() {
+        entries.retain(|(window, _)| *window != hwnd.0 as isize);
+    }
+}
+
+/// `Some(resizable)` when `hwnd` is a floating window.
+fn free_popout_resizable(hwnd: HWND) -> Option<bool> {
+    FREE_POPOUT_HWNDS.lock().ok().and_then(|entries| {
+        entries
+            .iter()
+            .find(|(window, _)| *window == hwnd.0 as isize)
+            .map(|(_, resizable)| *resizable)
+    })
+}
+
+/// `WM_NCHITTEST` answer of a floating window for the screen point `(sx, sy)`.
+fn free_popout_hit(hwnd: HWND, sx: i32, sy: i32, resizable: bool) -> u32 {
+    let mut rc = RECT::default();
+    if unsafe { GetWindowRect(hwnd, &mut rc) }.is_err() {
+        return HTCLIENT;
+    }
+    let dpi = match unsafe { GetDpiForWindow(hwnd) } {
+        0 => DEFAULT_DPI,
+        dpi => dpi,
+    };
+    let hit = popout_geom::frame_hit(
+        sx - rc.left,
+        sy - rc.top,
+        rc.right - rc.left,
+        rc.bottom - rc.top,
+        dpi as f32 / DEFAULT_DPI as f32,
+        resizable,
+    );
+    match hit {
+        FrameHit::Client => HTCLIENT,
+        FrameHit::Caption => HTCAPTION,
+        FrameHit::Left => HTLEFT,
+        FrameHit::Right => HTRIGHT,
+        FrameHit::Top => HTTOP,
+        FrameHit::Bottom => HTBOTTOM,
+        FrameHit::TopLeft => HTTOPLEFT,
+        FrameHit::TopRight => HTTOPRIGHT,
+        FrameHit::BottomLeft => HTBOTTOMLEFT,
+        FrameHit::BottomRight => HTBOTTOMRIGHT,
+    }
+}
 
 /// Bar HWNDs expand inward for the magnify wave; that band must click-through to desktop.
 #[derive(Clone, Copy, Debug)]
@@ -10780,6 +12209,26 @@ unsafe extern "system" fn frameless_wnd_proc(
         let sy = ((lparam.0 >> 16) & 0xffff) as i16 as i32;
         if bar_overflow_is_click_through(hwnd, sx, sy) {
             return LRESULT(HTTRANSPARENT as isize);
+        }
+        if let Some(resizable) = free_popout_resizable(hwnd) {
+            return LRESULT(free_popout_hit(hwnd, sx, sy, resizable) as isize);
+        }
+    }
+    if matches!(
+        msg,
+        WM_ENTERSIZEMOVE | WM_EXITSIZEMOVE | WM_NCLBUTTONDBLCLK | WM_NCRBUTTONDOWN | WM_NCRBUTTONUP
+    ) && free_popout_resizable(hwnd).is_some()
+    {
+        match msg {
+            WM_ENTERSIZEMOVE => FREE_SIZEMOVE.store(true, AtomicOrdering::Relaxed),
+            WM_EXITSIZEMOVE => {
+                FREE_SIZEMOVE.store(false, AtomicOrdering::Relaxed);
+                if let Some(proxy) = FREE_SETTLED_PROXY.lock().ok().and_then(|p| p.clone()) {
+                    let _ = proxy.send_event(UserEvent::FloatingSettled);
+                }
+            }
+            // The chrome title bar has no maximise and no system menu.
+            _ => return LRESULT(0),
         }
     }
 
