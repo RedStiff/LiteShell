@@ -1,0 +1,20 @@
+You are in d:\Projects\LiteShell (Rust, windows 0.61, sole-shell). Implement **H2** from `docs/desktop-personalization.md`. No commit. No installer. No H3.
+
+## Goal
+Own LiteShell **Personalization** window (like F2 `display_settings.rs`), because classic Personalization CPL is thin/poor and `ms-settings:personalization` is dead in sole-shell.
+
+## Must
+1. New module `src/personalization.rs` (+ `mod` in `main.rs`), pattern from `display_settings.rs`: own thread, message loop, single-instance bring-to-front.
+2. UI (UA via `loc::t` / `loc::wide`):
+   - Current wallpaper path (read-only label) + **Browse…** (`GetOpenFileNameW` for jpg/png/bmp/jpeg/webp if easy).
+   - Combo **Position**: Fill / Fit / Stretch / Tile / Center (Span optional; skip if hard). Map to `WallpaperStyle`+`TileWallpaper` and/or `IDesktopWallpaper::SetPosition` if the `windows` crate exposes it; otherwise HKCU `Control Panel\Desktop` + `SPI_SETDESKWALLPAPER`.
+   - **Solid color** option: no image — fill desktop with chosen COLORREF (simple: fixed palette combo or ChooseColor). Persist somehow (layout/settings or empty wallpaper + color key).
+   - Apply / OK / Cancel. Apply writes system wallpaper so Explorer-restore stays consistent when possible; always refresh LiteShell desktop paint.
+3. Wire-up: `shell_ops::open_personalization_settings` opens **this window first** (not classic CLSID). Keep classic as a button «Відкрити класичну панель» optional, or drop if cluttered — prefer our window only + log.
+4. **Desktop paint** (`desktop.rs`): stop always-stretching. Honor the chosen position when blitting wallpaper per monitor (Fill=crop cover, Fit=letterbox, Stretch=current, Tile, Center). Solid color when no wallpaper / solid mode. Bump `WALLPAPER_GEN` on apply.
+5. Docs: H2 rows in `docs/liteshell-plan.md` + update matrix in `desktop-personalization.md`.
+
+## Constraints
+- `cargo check --bin liteshell` (+ cheap tests if you add pure helpers for fit math).
+- Match Win32 style of `display_settings.rs`. Add `windows` features only if required.
+- End with summary + `H2_EXIT=0` or `H2_EXIT=1`.

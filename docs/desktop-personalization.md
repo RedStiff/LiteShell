@@ -1,0 +1,106 @@
+# Desktop personalization — Windows vs LiteShell
+
+Контракт sole-shell столу без Settings/`ms-settings:` (у sole-shell immersive Personalization мертвий — див. [desktop-shell-verbs.md](./desktop-shell-verbs.md#settings-launchers)). Мета черги **H**: власне вікно/меню ближче до Win11 Personalization + DefView View.
+
+Джерела (Microsoft Learn / Support):
+
+- [`SystemParametersInfoW`](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-systemparametersinfow) — `SPI_GET/SETDESKWALLPAPER`, `SPI_GET/SETICONMETRICS`
+- [`ICONMETRICSW`](https://learn.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-iconmetricsw) — spacing + `LOGFONT` підписів
+- [`DESKTOP_WALLPAPER_POSITION`](https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/ne-shobjidl_core-desktop_wallpaper_position) / `IDesktopWallpaper` — Fill / Fit / Stretch / Tile / Center / Span
+- [Customize the Desktop Icons](https://support.microsoft.com/windows/experience/personalization/customize-the-desktop-icons-in-windows) — View Large/Medium/Small, Ctrl+wheel, Themes → Desktop icon settings
+- Shell Bags: `HKCU\Software\Microsoft\Windows\Shell\Bags\1\Desktop\IconSize` (типово 32 / 48 / 96)
+- `HKCU\Control Panel\Desktop` — `Wallpaper`, `WallpaperStyle`, `TileWallpaper`; `WindowMetrics` — `IconSpacing` / `IconVerticalSpacing` / `IconFont`
+
+## Матриця: є / немає
+
+| Фіча Windows | API / UI | LiteShell зараз | Черга |
+|---|---|---|---|
+| Шпалери — шлях | `SPI_GETDESKWALLPAPER` | Читає + blit | є |
+| Шпалери — позиція | `WallpaperStyle` / `TileWallpaper` | Fill / Fit / Stretch / Tile / Center на кожен монітор, Span на весь віртуальний екран | є (H2) |
+| Шпалери — вибір файлу | Settings / `SPI_SETDESKWALLPAPER` | Popout «Персоналізація» → «Огляд…» (JPG / PNG / BMP) | є (H2, H4) |
+| Solid color | Settings / `COLOR_BACKGROUND` | «Суцільний колір»: 12 зразків + «Інший колір…» (`ChooseColor`); той самий колір — смуги навколо Fit / Center | є (H2, H4) |
+| Slideshow / recent / WebP | Settings | Немає | later |
+| Per-monitor різні шпалери | `IDesktopWallpaper` | Одна картинка на всі | later |
+| Розмір іконок Small/Medium/Large | View меню; Bags `IconSize` 32/48/96 | ПКМ → «Вигляд» 32/48/96 (пресети) + будь-який розмір 16…256 px, `icon_size` у `desktop-layout.json` | є (H1, H4) |
+| Ctrl+wheel resize | DefView | ±4 px на поділку колеса, 16…256 px | є (H4) |
+| Відстань між іконками | `ICONMETRICS` / WindowMetrics | Клітинка = іконка + системний проміжок, не менше ніж треба підпису; свій проміжок 28…120 px у popout | є (H1, H4) |
+| Шрифт / розмір підпису | `ICONMETRICS.lfFont` | `lfFont` + `DrawTextW` по ширині клітинки, «…» | є (H1) |
+| Wrap підпису в 2 рядки | `iTitleWrap` | 2 рядки, якщо `iTitleWrap` ≠ 0, інакше 1 | є (H1) |
+| Тінь / контраст підпису | DrawThemeTextEx / shadow | Білий текст із темним контуром + тінню (GDI, без теми) | є (H1) |
+| View → Show desktop icons | DefView | Завжди показує | med later |
+| Sort by size / type / date | DefView | Лише «Sort by name» (разово) | med |
+| Auto arrange / Align to grid | DefView | Є (ПКМ) | є |
+| Desktop icon settings (які namespace-іконки) | Themes CPL | Чекбокси Цей ПК / Кошик / Файли користувача / Мережа в popout | є (H4) |
+| Themes (.theme) | Themes | Немає | later / skip |
+| Accent color для виділення іконок | DWM / Settings Colors | Chrome-синій `#8ab4f8` або акцент Windows (`DwmGetColorizationColor`) | є (H4) |
+| Personalize entry | `ms-settings:personalization` | ПКМ столу / `ms-settings:personalization*` → popout LiteShell | є (H4) |
+| Власне вікно «Персоналізація» | — | egui popout у стилі chrome (`ui.rs`, `PopoutId::Personalize`); `src/personalization.rs` — лише зберігання й системні діалоги | є (H4) |
+| In-place rename на іконці | DefView edit | Win32 діалог (F4), не на клітинці | polish |
+| Overlay стрілки ярлика | shell | Залежить від `SHGetFileInfo` | check |
+| Public Desktop merge | shell | Немає | later |
+
+## Рекомендована черга H
+
+1. **H1 — View / metrics** — Small/Medium/Large (+ Ctrl+wheel), `CELL` від spacing, підписи з `ICONMETRICS.lfFont` + wrap + тінь; зберегти в `desktop-layout.json` / Bags-сумісний `IconSize`.
+2. **H2 — LiteShell Personalization window** — як F2 Display: шпалери (browse + recent), режим позиції (`DESKTOP_WALLPAPER_POSITION` / reg + `SPI_SETDESKWALLPAPER`), solid color; ПКМ «Персоналізація» і `open_personalization_settings` → це вікно (classic CLSID лишити fallback).
+3. **H3 — Icons & color** — чекбокси namespace-іконок (This PC / Recycle / UserFiles / Network), accent для selection з системи якщо доступний. → увійшло в **H4**.
+4. **H4 — Chrome popout + гнучка кастомізація** — «Персоналізація» як egui popout у токенах `chrome.rs` замість Win32-вікна; довільний розмір іконок (Ctrl+колесо ±4 px, повзунок 16…256), проміжок, namespace-іконки, колір виділення.
+
+## H1 — зроблено
+
+Код 2026-10-11 (`src/desktop.rs`), наживо в sole-shell ще не перевірено — smoke у [liteshell-plan.md](./liteshell-plan.md).
+
+- **Розміри**: 32 / 48 / 96 px. ПКМ на порожньому місці → «Вигляд» (radio на поточному) або Ctrl+колесо. Зберігається як `icon_size` у `desktop-layout.json` — ті самі числа, що Bags `IconSize`, але реєстр Bags **не** читається й не пишеться. Розміри в сирих пікселях, без масштабу DPI (як і раніше `ICON_PX`).
+- **Клітинка**: `іконка + (iHorzSpacing − SM_CXICON)` × `іконка + (iVertSpacing − SM_CYICON)`; проміжок обмежено 28…120 px, висота не менша, ніж треба рядкам підпису. Типово (75 px spacing): 75 / 91 / 139 px завширшки.
+- **Зміна розміру**: кеш іконок скидається, кожна іконка лишається у своїй `(col, row)`; клітинки, яких у новій сітці вже немає, зсуваються на найближчу вільну. Вільно розставлені іконки при цьому стають на сітку. З «Автоупорядкуванням» — просто перепаковка.
+- **Підпис**: шрифт `ICONMETRICS.lfFont`, по центру, `DT_WORDBREAK | DT_EDITCONTROL | DT_END_ELLIPSIS`; шрифт і spacing перечитуються на `WM_SETTINGCHANGE`. Файли без розширення, теки — з повною назвою.
+- **Не зроблено**: «Show desktop icons», прибирання shell-пункту «Вигляд», якщо shell-меню колись його принесе. Довільні розміри й 256 px — див. [H4](#h4--зроблено).
+- **Змінено в H4**: розмір більше не округлюється до 32 / 48 / 96, Ctrl+колесо йде по 4 px.
+
+## H2 — зроблено
+
+> Win32-вікно з цього розділу в H4 замінено на chrome popout (без OK / Скасувати / Застосувати). Зберігання, малювання й оновлення нижче чинні без змін.
+
+Код 2026-10-11 (`src/personalization.rs`, `src/desktop.rs`), наживо в sole-shell ще не перевірено — smoke у [liteshell-plan.md](./liteshell-plan.md).
+
+- **Вікно**: власний потік і цикл повідомлень, один екземпляр (повторний виклик піднімає наявне). «Фон» (Зображення / Суцільний колір), шлях + «Огляд…» (`GetOpenFileNameW`), «Розташування», «Колір фону» (зразок + `ChooseColorW`), OK / Скасувати / Застосувати. «Скасувати» не відкочує вже застосоване.
+- **Де зберігається**: лише системні місця, власного файлу немає — `SPI_SETDESKWALLPAPER` (порожній шлях = суцільний колір), `HKCU\Control Panel\Desktop` `WallpaperStyle` / `TileWallpaper` (10 / 6 / 2 / 0+Tile / 0 / 22), `SetSysColors(COLOR_BACKGROUND)` + `HKCU\Control Panel\Colors\Background`. Після повернення Explorer бачить те саме. `IDesktopWallpaper` не використовується.
+- **Малювання**: `personalization::placement` рахує джерело / призначення для кожного монітора; Fill обрізає по центру, Fit і Center лишають смуги кольору фону, Tile повторює від лівого верхнього кута монітора, Span — Fill на весь віртуальний екран. Масштабування `HALFTONE`. Без шпалер увесь стіл — `COLOR_BACKGROUND` (раніше фіксований `#182020`).
+- **Оновлення**: «Застосувати» кличе `desktop::wallpaper_changed()` (перечитує картинку навіть із тим самим шляхом, піднімає `WALLPAPER_GEN`); зміни ззовні (реєстр, інша програма) підхоплює звичайний sync.
+- **Запуск**: `shell_ops::open_personalization_settings` і `ms-settings:personalization` / `personalization-background` → це вікно; класична сторінка більше не відкривається (інші `ms-settings:` сторінки — старим ланцюгом).
+- **Не зроблено**: WebP (потрібна ще одна залежність `image`), slideshow, список недавніх, окремі шпалери на монітор, памʼять останньої картинки після «Суцільного кольору» між відкриттями вікна, попередній перегляд.
+
+## H4 — зроблено
+
+Код 2026-10-11 (`src/desktop.rs`, `src/ui.rs`, `src/personalization.rs`), `cargo check` + юніт-тести; наживо в sole-shell ще не перевірено — smoke у [liteshell-plan.md](./liteshell-plan.md).
+
+### Довільний розмір іконок
+
+- **Діапазон**: `icon_size` 16…256 px, будь-яке ціле; у `desktop-layout.json` зберігається як є (старі 32 / 48 / 96 читаються без змін, 0 / відсутнє = 48).
+- **Ctrl+колесо**: ±4 px на поділку, залишок дельти накопичується (тачпад). Зупиняється на 16 і 256.
+- **«Вигляд»**: Дрібні / Звичайні / Великі лишились як швидкі пресети; коли розмір не збігається з жодним, знизу зʼявляється неактивний позначений рядок «Власний (N px)».
+- **Згладжування**: запити розміру (`desktop::request_icon_size`) збираються на потоці столу — перший застосовується одразу, наступні не частіше ніж раз на 60 мс, з останнім значенням. Кеш іконок, сітка й `desktop-layout.json` перебудовуються раз на такий крок, а не на кожну поділку.
+
+### Popout «Персоналізація»
+
+- **Вигляд**: звичайний LiteShell popout (`PopoutId::Personalize`, як «Налаштування» / «Панель керування»): панель `#202124`, картки `#3c4043` із заокругленням, пігулки вибору з акцентом `#8ab4f8`, повзунки із заливкою акцентом, приглушені підписи розділів. Зʼявляється біля статус-зони бару, ширина 440 DIP, висота за вмістом (до 720 DIP, далі прокрутка).
+- **Закриття**: «✕», Esc або відкриття іншого popout. Втрата фокусу **не** закриває (як «Панель керування») — інакше системний діалог файлу / кольору ховав би панель.
+- **Запуск**: ПКМ столу → «Персоналізація», `shell_ops::open_personalization_settings`, будь-який `ms-settings:personalization*`. `personalization::open()` шле `UserEvent::OpenPersonalize` в egui-цикл через `EventLoopProxy`; окремого Win32-вікна й потоку більше немає. Лог: `shell_ops: personalization via LiteShell popout`, `ui personalize popout`.
+- **Усе застосовується одразу** — кнопок OK / Застосувати немає, відкату теж.
+
+| Розділ | Що | Куди пишеться |
+|---|---|---|
+| Фон | Зображення / Суцільний колір; «Огляд…» (`GetOpenFileNameW`); розташування Заповнення / За розміром / Розтягнути / Плитка / По центру / Розширення | `SPI_SETDESKWALLPAPER`, `WallpaperStyle` / `TileWallpaper` |
+| Колір фону | 12 зразків + «Інший колір…» (`ChooseColorW`) | `SetSysColors(COLOR_BACKGROUND)` + `Control Panel\Colors\Background` |
+| Значки робочого столу | повзунок розміру 16…256 + пресети; проміжок «Як у системі» або 28…120 px; Цей ПК / Кошик / Файли користувача / Мережа | `desktop-layout.json`: `icon_size`, `icon_gap` (0 = системний), `show_this_pc`, `show_recycle_bin`, `show_user_files`, `show_network` |
+| Колір виділення | Chrome (`#8ab4f8`) / Акцент Windows | `desktop-layout.json`: `system_accent` |
+
+- **Потоки**: застосування фону (`personalization::apply_settings`) і обидва системні діалоги йдуть у робочих потоках — `SPI_SETDESKWALLPAPER` / `SetSysColors` розсилають broadcast, а модальний діалог зупинив би бар. Результат повертається як `UserEvent` (`WallpaperPicked`, `BackgroundColorPicked`, `PersonalizeApplied`). Діалоги мають власником popout; одночасно відкривається лише один.
+- **Остання картинка** памʼятається, доки працює LiteShell: «Суцільний колір» → «Зображення» повертає її без «Огляд…». Після рестарту в режимі суцільного кольору шлях треба вибрати знову.
+- **Namespace-іконки**: типово Цей ПК + Кошик (як раніше). «Файли користувача» (`shell:UsersFilesFolder`, підпис — імʼя користувача) відкриває `%USERPROFILE%`; «Мережа» — `shell:NetworkPlacesFolder`. Вимкнена іконка зникає разом зі збереженою позицією; увімкнена стає в першу вільну клітинку.
+- **Виділення**: рамка 1 px + напівпрозора заливка кольором акценту — для вибраних клітинок і для гумки. Акцент Windows читається під час малювання; якщо DWM його не дає — chrome-синій.
+- **Проміжок**: свій проміжок замінює і горизонтальний, і вертикальний системний; висота клітинки однаково не менша, ніж треба підпису.
+- **Не зроблено**: попередній перегляд шпалер у панелі, WebP, slideshow, окремі шпалери на монітор, «Show desktop icons», власний колір виділення (лише два варіанти), перевірка наживо, чи `shell:NetworkPlacesFolder` відкривається в sole-shell.
+- **Display**: `src/display_settings.rs` поки лишається Win32-вікном — наступний кандидат на перенесення в chrome popout.
+
+Інсталер (**G2**) — **відкладено** (зарано для продукту); скрипти лишаються в `scripts/`, не в поточному фокусі.

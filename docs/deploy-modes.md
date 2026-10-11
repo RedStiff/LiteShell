@@ -44,6 +44,28 @@ flowchart TB
 
 Критерій «можна вимикати Explorer для тесту»: B0 panic OK + Cairo overlay стабільний як fallback + B2 tray host (інакше NotifyIcon ПКМ мертві).
 
+## Встановлення (G2)
+
+Per-user, без адміна й HKLM. Режим розгортання інсталер **не** змінює: за замовчуванням лишається режим A.
+
+```powershell
+cargo build --release
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install-liteshell.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\uninstall-liteshell.ps1
+```
+
+| | |
+|---|---|
+| Куди | `%LOCALAPPDATA%\LiteShell\bin\` — `liteshell.exe`, `liteshell_tray_hook.dll`; поруч із даними (`settings.json`, layout, host.cmd) |
+| Звідки | `target\release`, або тека самого скрипта (portable zip: exe + dll + `scripts\`), або `-Source` |
+| Ярлик | Start Menu поточного користувача → LiteShell (`-NoShortcut` — без нього) |
+| Повторний запуск | оновлення на місці; якщо встановлена копія запущена — відмова з підказкою, `-Force` зупиняє й запускає знову |
+| Режим B | лише `-RegisterShell` (викликає `set-liteshell-shell.ps1 -Exe <bin>`) або Settings у встановленій копії; діє після sign-out / sign-in |
+| Видалення | якщо HKCU Shell вказує на цю інсталяцію — спершу зупиняє host і запускає `restore-explorer-shell.ps1`, потім прибирає `bin`, host.cmd, ярлик |
+| Дані | лишаються; `-PurgeData` стирає всю `%LOCALAPPDATA%\LiteShell` |
+
+Обидва скрипти підтримують `-WhatIf`. Якщо Shell уже зареєстрований на dev-збірку (`target\release`), інсталер його не чіпає й лише підказує `-RegisterShell`. DLL, завантажену в `explorer.exe` (режим A), не можна перезаписати — стара копія лишається як `*.old-*` до наступного встановлення.
+
 ## Порядок роботи
 
 1. ~~Стабілізувати coexistence / SPI thrash~~

@@ -35,18 +35,21 @@ pub const PAD_ROW: i8 = 8;
 /// Icon size for list-style rows (reserved; launcher uses grid DIP from bar_logic).
 #[allow(dead_code)]
 pub const ICON_SIZE: f32 = 28.0;
-/// Taskbar app / pin icons (DIP) inside compact tiles.
-pub const BAR_ICON_SIZE: f32 = 22.0;
+/// Taskbar app / pin / tray icons (DIP) inside compact tiles.
+/// Sized to fill most of `TILE_SIZE_DIP` (was 22 — looked undersized vs shelf chips).
+pub const BAR_ICON_SIZE: f32 = 28.0;
 /// Icon-only tile on the bar (DIP). Native-like density, 32–40 range.
 pub const TILE_SIZE_DIP: f32 = 36.0;
 /// Persistent taskbar height (DIP). Full-width shelf, not a second flyout.
 pub const BAR_HEIGHT_DIP: f32 = 48.0;
 /// Scroll cap inside Wi-Fi / overflow popouts (bar stays 48 DIP).
 pub const OVERFLOW_HEIGHT_DIP: f32 = 280.0;
-/// Tray overflow: title + hint + separator before the icon grid.
-pub const TRAY_OVERFLOW_HEADER_DIP: f32 = 78.0;
-/// Fixed columns so flyout size matches the painted grid (no wrap thrash).
-pub const TRAY_OVERFLOW_COLS: usize = 4;
+/// Tray overflow: title + hint + separator + spacing before the icon grid.
+pub const TRAY_OVERFLOW_HEADER_DIP: f32 = 92.0;
+/// Extra bottom padding so the last row is not clipped by the panel edge.
+pub const TRAY_OVERFLOW_FOOTER_DIP: f32 = 16.0;
+/// Columns in the tray chevron flyout (width follows grid + title min).
+pub const TRAY_OVERFLOW_COLS: usize = 5;
 /// Max height of Start-menu context / merge lists so they stay inside the flyout.
 pub const LAUNCHER_MENU_MAX_DIP: f32 = 240.0;
 /// Title + separator + item spacing above the "…" window list (measured vs n×tile).

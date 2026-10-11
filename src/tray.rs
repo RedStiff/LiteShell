@@ -198,7 +198,15 @@ pub fn start() {
     TRAY_STARTED.get_or_init(|| {
         register_tray_notify();
         install_shell_tray_host();
+        // Explorer normally runs Run/Startup; without it tray apps never appear (C1.3 sole-shell).
+        crate::startup_run::kickoff_if_shell();
     });
+}
+
+/// Ask running tray apps to NIM_ADD again (also used by startup_run delayed retries).
+pub fn rebroadcast_taskbar_created(reason: &str) {
+    logutil::info(&format!("tray TaskbarCreated broadcast ({reason})"));
+    broadcast_taskbar_created();
 }
 
 /// B2 / Cairo: after native bar is hidden, ensure sink+hook and ask apps to NIM_ADD again.
@@ -217,6 +225,7 @@ pub fn on_cairo_overlay(active: bool) {
 pub fn list_notify_icons() -> Vec<TrayIcon> {
     start();
     ensure_tray_ownership();
+    prune_dead_host_icons();
     // NIM_ADD host is the only source of hwnd+callback for native menus.
     let mut host = host_icons().lock().map(|m| m.clone()).unwrap_or_default();
     if host.is_empty() || host.values().all(|i| i.callback == 0) {
@@ -1573,27 +1582,31 @@ fn ensure_tray_ownership() {
             }
         }
 
-        if let Ok(existing) = FindWindowW(w!("Shell_TrayWnd"), windows::core::PCWSTR::null()) {
-            if !existing.0.is_null() {
-                // Cross-process subclass rarely works on Win11; prefer inject once.
-                if HOOK_INJECTED.load(Ordering::Relaxed) == 0
-                    && PROXY_HWND.load(Ordering::Relaxed) == 0
-                {
-                    let _ = proxy_existing_tray(existing);
-                }
-                if inject_tray_hook(existing) {
-                    return;
-                }
-            }
-        }
-
         let ours = HOST_HWND.load(Ordering::Relaxed);
         if ours != 0 {
             let hwnd = HWND(ours as *mut core::ffi::c_void);
             if IsWindow(Some(hwnd)).as_bool() {
+                // Already owning Shell_TrayWnd — do not proxy/inject into ourselves.
                 return;
             }
             HOST_HWND.store(0, Ordering::Relaxed);
+        }
+
+        if let Ok(existing) = FindWindowW(w!("Shell_TrayWnd"), windows::core::PCWSTR::null()) {
+            if !existing.0.is_null() {
+                let existing_id = existing.0 as isize;
+                // Foreign Explorer tray (Cairo coexistence): proxy + hook, then stop.
+                if existing_id != HOST_HWND.load(Ordering::Relaxed) {
+                    if HOOK_INJECTED.load(Ordering::Relaxed) == 0
+                        && PROXY_HWND.load(Ordering::Relaxed) == 0
+                    {
+                        let _ = proxy_existing_tray(existing);
+                    }
+                    if inject_tray_hook(existing) {
+                        return;
+                    }
+                }
+            }
         }
 
         let _ = create_own_tray_host();
@@ -1920,6 +1933,24 @@ fn broadcast_taskbar_created() {
         if msg != 0 {
             let _ = SendNotifyMessageW(HWND_BROADCAST, msg, WPARAM(0), LPARAM(0));
         }
+    }
+}
+
+fn prune_dead_host_icons() {
+    let Ok(mut guard) = host_icons().lock() else {
+        return;
+    };
+    let before = guard.len();
+    guard.retain(|_, icon| {
+        if icon.hwnd == 0 {
+            return true;
+        }
+        let hwnd = HWND(icon.hwnd as *mut core::ffi::c_void);
+        unsafe { IsWindow(Some(hwnd)).as_bool() }
+    });
+    let removed = before.saturating_sub(guard.len());
+    if removed > 0 {
+        logutil::info(&format!("tray: pruned {removed} dead host icon(s)"));
     }
 }
 

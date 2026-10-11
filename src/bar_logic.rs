@@ -1121,20 +1121,28 @@ pub fn popout_at_chip(
 
 /// Intrinsic size of the tray chevron flyout (wrapped icon grid).
 /// `cols` is the painted column count (already clamped to icon count).
-pub fn tray_overflow_size(count: usize, tile: f32, gap: f32, max_cols: usize, header: f32) -> (f32, f32) {
+pub fn tray_overflow_size(
+    count: usize,
+    tile: f32,
+    gap: f32,
+    max_cols: usize,
+    header: f32,
+    footer: f32,
+) -> (f32, f32) {
     let n = count.max(1);
     let cols = max_cols.max(1).min(n);
     let rows = n.div_ceil(cols);
     let pitch = tile + gap;
     let grid_w = cols as f32 * pitch - gap;
-    // Keep the bilingual title on one line so the header height stays accurate.
+    // Title needs room; with 5×tiles the grid usually wins over the old 4-col clamp.
     let width = grid_w.max(TRAY_OVERFLOW_MIN_CONTENT_WIDTH);
-    let height = header + rows as f32 * tile + (rows.saturating_sub(1) as f32) * gap;
+    let height =
+        header + rows as f32 * tile + (rows.saturating_sub(1) as f32) * gap + footer.max(0.0);
     (width.max(tile), height)
 }
 
-/// Minimum content width so the overflow title does not wrap.
-pub const TRAY_OVERFLOW_MIN_CONTENT_WIDTH: f32 = 248.0;
+/// Minimum content width so the overflow title does not wrap awkwardly.
+pub const TRAY_OVERFLOW_MIN_CONTENT_WIDTH: f32 = 280.0;
 
 /// Column count for tray overflow given icon count and a max.
 pub fn tray_overflow_cols(count: usize, max_cols: usize) -> usize {
@@ -1565,18 +1573,21 @@ mod tests {
         assert!((h10 - h15).abs() < 0.1);
         assert!((w1 - w2).abs() < 0.1);
         assert!(h2 > h1 + 100.0);
-        let (_, tray_h3) = tray_overflow_size(3, 36.0, 8.0, 4, 72.0);
-        let (_, tray_h16) = tray_overflow_size(16, 36.0, 8.0, 4, 72.0);
+        let (_, tray_h3) = tray_overflow_size(3, 36.0, 8.0, 5, 72.0, 16.0);
+        let (_, tray_h16) = tray_overflow_size(16, 36.0, 8.0, 5, 72.0, 16.0);
         assert!(tray_h16 > tray_h3);
-        let (tray_w4, _) = tray_overflow_size(4, 36.0, 8.0, 4, 72.0);
-        let (tray_w8, _) = tray_overflow_size(8, 36.0, 8.0, 4, 72.0);
-        assert!((tray_w4 - tray_w8).abs() < 0.1);
-        let (tray_w2, tray_h2) = tray_overflow_size(2, 36.0, 8.0, tray_overflow_cols(2, 4), 72.0);
-        let (tray_w1, tray_h1) = tray_overflow_size(1, 36.0, 8.0, tray_overflow_cols(1, 4), 72.0);
+        let (tray_w5, _) = tray_overflow_size(5, 36.0, 8.0, 5, 72.0, 16.0);
+        let (tray_w10, _) = tray_overflow_size(10, 36.0, 8.0, 5, 72.0, 16.0);
+        assert!((tray_w5 - tray_w10).abs() < 0.1);
+        let (tray_w2, tray_h2) =
+            tray_overflow_size(2, 36.0, 8.0, tray_overflow_cols(2, 5), 72.0, 16.0);
+        let (tray_w1, tray_h1) =
+            tray_overflow_size(1, 36.0, 8.0, tray_overflow_cols(1, 5), 72.0, 16.0);
         assert!((tray_w2 - tray_w1).abs() < 0.1); // both clamped to min content width
         assert!((tray_h2 - tray_h1).abs() < 0.1);
-        let (_tray_w8, tray_h8) = tray_overflow_size(8, 36.0, 8.0, tray_overflow_cols(8, 4), 72.0);
-        assert!(tray_h8 > tray_h2);
+        let (_tray_w10, tray_h10) =
+            tray_overflow_size(10, 36.0, 8.0, tray_overflow_cols(10, 5), 72.0, 16.0);
+        assert!(tray_h10 > tray_h2);
         let (ax, ay) = popout_at_chip(
             (0, 1000, 1920, 1048),
             (0, 0, 1920, 1080),
@@ -1600,7 +1611,7 @@ mod tests {
             8,
         );
         assert_eq!(ax2, 1836 - 400); // flip to right-align when left would overflow
-        let (min_w, _) = tray_overflow_size(1, 36.0, 8.0, 4, 78.0);
+        let (min_w, _) = tray_overflow_size(1, 36.0, 8.0, 5, 92.0, 16.0);
         assert!(min_w >= TRAY_OVERFLOW_MIN_CONTENT_WIDTH);
         let (_, w1) = wifi_flyout_size(1, 32.0, 8.0, 180.0, 10);
         let (_, w10) = wifi_flyout_size(10, 32.0, 8.0, 180.0, 10);

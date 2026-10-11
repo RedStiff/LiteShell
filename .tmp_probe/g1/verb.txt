@@ -1,0 +1,4 @@
+RESULT verb : BindToHandler hr=0x80004002  ( ms)
+elapsed_ms=37
+NEW WINDOWS:
+ShellWindow=1377790 Progman=0 Tray=0

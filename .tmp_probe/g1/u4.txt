@@ -1,0 +1,4 @@
+RESULT daxa Microsoft.WindowsCalculator_8wekyb3d8bbwe!App : CoCreateInstance hr=0x80004002
+elapsed_ms=7
+NEW WINDOWS:
+ShellWindow=1377790 Progman=0 Tray=0

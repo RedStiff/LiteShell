@@ -58,13 +58,17 @@
 
 ## Далі (лише відкрите)
 
-Матриця вище: майже все **done**. Відкрите:
+Матриця вище: майже все **done**. Відкрите / прийняте:
 
 - [x] **C1.3** Tray sole-shell `owned=true` / `with_callback>0` (spot-check ПКМ у UI)
 - [x] **C3.1** Hover thumbnail: DWM live path (host-first, GA_ROOT, uncloaked)
 - [x] **C3.2** Wave hover + ширший Chrome OS dash для FG
-- [ ] #18 overlay icons — **blocked** (немає публічного read чужих overlays)
-- [ ] Jump list write ICDL — **out of scope** (RemoveDestination уже є)
+- [x] Tray overflow 5 cols + footer pad; bar icons 28 DIP
+- [x] Sole-shell Run/Startup без flash (`SW_HIDE` + suppress)
+- [~] #18 overlay icons — **blocked** (немає публічного read чужих overlays)
+- [~] Jump list write ICDL — **out of scope** (RemoveDestination уже є)
+
+Черга **D** (daily-use): [liteshell-plan.md](./liteshell-plan.md) § D.
 
 Закрите (історія, не чіпати): недавні/ПКМ задачі, popout UX, drag tray, #24 calendar, Win+A, attention flash, Esc, tooltips, B2 sink+hook, Cairo hide tray.
 
@@ -89,3 +93,4 @@ Drop на **іншу** іконку завжди **merge**, навіть якщ�
 - [x] Running: FG → клік → minimize (`taskbar::activate` was_fg)
 - [x] Overflow лише LiteShell (sole-shell tray)
 - [x] Hover scale; Chrome OS dash (FG dash wider) → **C3.2**
+- [x] Sole-shell Run/Startup (`startup_run`) без flash головних вікон → tray icons

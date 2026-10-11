@@ -1,0 +1,40 @@
+You are in d:\Projects\LiteShell (Rust, windows 0.61, sole-shell Win11). Implement **F3** bug fixes. No commit.
+
+## F3.1 Minimized windows pile up as thumbnails (bottom-left)
+Classic sole-shell bug: without Explorer, Win32 shows iconic captions at ARW_BOTTOMLEFT.
+
+Fix like ReactOS/Explorer:
+```
+MINIMIZEDMETRICS mm; mm.cbSize = sizeof(mm);
+SystemParametersInfoW(SPI_GETMINIMIZEDMETRICS, sizeof(mm), &mm, 0);
+mm.iArrange |= ARW_HIDE;  // 0x8
+SystemParametersInfoW(SPI_SETMINIMIZEDMETRICS, sizeof(mm), &mm, 0);
+```
+- Call when LiteShell owns the desktop / sole-shell path starts (see `desktop::` own-desktop / B1 surfaces). GET first, only OR `ARW_HIDE`, then SET — do not zero other fields.
+- On `desktop::shutdown_for_explorer_restore` (and any clean exit that restores Explorer), clear `ARW_HIDE` the same way (GET, `&= !ARW_HIDE`, SET).
+- Log briefly. Prefer a small helper in `desktop.rs` or `winx`/`shell_ops` — keep it once.
+
+## F3.2 Context menu shows non-applicable items on files
+On desktop (`desktop.rs` `show_context_menu`), after `fill_shell_context_menu` for a **file/icon hit or selection**, the code **always** appends Refresh / Sort / Align / Auto arrange / Display / Personalize / System. Those belong only to the **background** menu (`shell_items` empty / no hit).
+
+- Append LiteShell View/Sort/settings blocks **only** when the menu is for empty desktop background (no selected icons, no hit item).
+- For item menus: only shell verbs (+ existing fallback Open/Rename/Delete/Properties if shell failed). Do not append desktop chrome.
+- Audit Files popout context menu in `ui.rs` the same way: no spurious global verbs on a specific file row.
+- When building item menu, prefer the right-clicked hit over a stale multi-selection if that matches Explorer better; at minimum do not mix background-only verbs into item menus.
+
+## F3.3 «Створити» / New submenu is empty
+`CreateViewObject`/`QueryContextMenu` fills New as a submenu that needs **IContextMenu2 / IContextMenu3** `HandleMenuMsg` / `HandleMenuMsg2` during `TrackPopupMenu` (WM_INITMENUPOPUP / MEASUREITEM / DRAWITEM / MENUCHAR). TPM_RETURNCMD alone never populates ShellNew items.
+
+- Implement owner-window forwarding (subclass desktop hwnd and Files owner, or a tiny dedicated message-only/popup owner used only while the menu is open) so `IContextMenu2`/`IContextMenu3` get HandleMenuMsg*.
+- Apply to both `show_shell_context_menu` and desktop `fill_shell_context_menu` + TrackPopupMenu path (share helper in `shell_ops.rs`).
+- After fix, background desktop/Files RMB → New should list Folder / Shortcut / registered ShellNew types (whatever the shell exposes).
+- Also helps many shell-extension owner-draw items and can make InvokeCommand more reliable for cascaded verbs.
+
+## Docs
+- Add F3.1–F3.3 rows under F in `docs/liteshell-plan.md` with short smoke notes.
+- One short note in `docs/desktop-shell-verbs.md` about IContextMenu2/3 + background-only LiteShell verbs + ARW_HIDE.
+
+## Constraints
+- `cargo check --bin liteshell` must pass; run tests if cheap.
+- No commit. Match `loc::t` / existing style.
+- End with summary + `F3_EXIT=0` or `F3_EXIT=1`.

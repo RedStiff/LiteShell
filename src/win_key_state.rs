@@ -20,6 +20,7 @@ const VK_RMENU: u16 = 0xA5;
 const VK_T: u16 = 0x54;
 const VK_S: u16 = 0x53;
 const VK_A: u16 = 0x41;
+#[cfg_attr(not(test), allow(dead_code))]
 const VK_N: u16 = 0x4E;
 const VK_LEFT: u16 = 0x25;
 const VK_UP: u16 = 0x26;
@@ -102,7 +103,8 @@ pub enum HostCmd {
     OpenExplorer,
     /// Win+A: toggle Quick Settings (volume / radios / brightness).
     ToggleQuickSettings,
-    /// Win+N: toggle the calendar / date flyout.
+    /// Win+N: system Notification Center (ReplayChord); calendar stays on clock click.
+    #[allow(dead_code)]
     ToggleCalendar,
     /// Win+1 … Win+9, Win+0. Modifiers match the task-button clicks.
     ActivateTask { index: u8, mods: TaskMods },
@@ -381,33 +383,8 @@ impl WinKeyMachine {
             };
         }
 
-        if vk == VK_N
-            && is_down
-            && self.lwin_held
-            && self.shift_bits == 0
-            && self.ctrl_bits == 0
-            && self.alt_bits == 0
-        {
-            self.saw_combo = true;
-            self.task_nav = false;
-            let repeat = self.calendar_vk == Some(VK_N);
-            self.calendar_vk = Some(VK_N);
-            return KeyOutcome {
-                swallow: true,
-                cmds: if repeat {
-                    Vec::new()
-                } else {
-                    vec![HostCmd::ToggleCalendar]
-                },
-            };
-        }
-        if vk == VK_N && is_up && self.calendar_vk == Some(VK_N) {
-            self.calendar_vk = None;
-            return KeyOutcome {
-                swallow: true,
-                cmds: Vec::new(),
-            };
-        }
+        // Win+N falls through to ReplayChord → system Notification Center (Win11).
+        // Calendar flyout: LMB / ПКМ on the clock chip.
 
         if let Some(index) = task_slot_from_vk(vk) {
             if is_down && self.lwin_held {
@@ -849,12 +826,12 @@ mod tests {
     }
 
     #[test]
-    fn win_n_toggles_calendar_without_menu() {
+    fn win_n_replays_notification_center_chord() {
         let mut m = WinKeyMachine::new();
         down(&mut m, VK_LWIN, false);
         let n = down(&mut m, VK_N, false);
         assert!(n.swallow);
-        assert_eq!(n.cmds, vec![HostCmd::ToggleCalendar]);
+        assert_eq!(n.cmds, vec![HostCmd::ReplayChord { vk: VK_N }]);
         let win_up = up(&mut m, VK_LWIN, false);
         assert!(!win_up.cmds.contains(&HostCmd::ToggleMenu));
     }

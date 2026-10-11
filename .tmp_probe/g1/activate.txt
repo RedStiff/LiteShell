@@ -1,0 +1,4 @@
+RESULT activate : hr=0x80040900 pid=30448  ( ms)
+elapsed_ms=45227
+NEW WINDOWS:
+ShellWindow=1377790 Progman=0 Tray=0

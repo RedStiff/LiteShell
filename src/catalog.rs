@@ -1,5 +1,5 @@
 use std::collections::hash_map::DefaultHasher;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::os::windows::ffi::OsStrExt;
@@ -8,8 +8,14 @@ use std::path::{Path, PathBuf};
 use image::RgbaImage;
 use windows::core::{Interface, PCWSTR};
 use windows::Win32::Foundation::MAX_PATH;
-use windows::Win32::System::Com::{CoCreateInstance, IPersistFile, CLSCTX_INPROC_SERVER, STGM_READ};
-use windows::Win32::UI::Shell::{IShellLinkW, SLGP_RAWPATH, ShellLink};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoTaskMemFree, IPersistFile, CLSCTX_INPROC_SERVER, STGM_READ,
+};
+use windows::Win32::UI::Shell::{
+    IEnumShellItems, IShellItem, IShellLinkW, BHID_EnumItems, FOLDERID_AppsFolder,
+    KF_FLAG_DEFAULT, SHGetKnownFolderItem, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING,
+    SLGP_RAWPATH, ShellLink,
+};
 
 use crate::bar_logic;
 use crate::icons;
@@ -18,9 +24,12 @@ use crate::logutil;
 
 const ICON_PX: i32 = bar_logic::LAUNCHER_ICON_DIP as i32;
 const LNK_EXTENSION: &str = "lnk";
+const MAX_APPS_FOLDER_ITEMS: usize = 500;
 
 /// First-level folder under Start Menu\\Programs, or [`ROOT_GROUP`] for loose .lnk files.
 pub const ROOT_GROUP: &str = "Programs";
+/// Store / UWP / packaged apps from `FOLDERID_AppsFolder`.
+pub const APPS_GROUP: &str = "Apps";
 
 #[derive(Clone)]
 pub struct StartItem {
@@ -45,6 +54,7 @@ pub fn load() -> Vec<StartGroup> {
             collect_lnk_files(&root, &root, &mut pairs);
         }
     }
+    collect_apps_folder(&mut pairs);
     let groups = assemble_groups(pairs);
     let total: usize = groups.iter().map(|g| g.items.len()).sum();
     logutil::info(&format!(
@@ -117,6 +127,104 @@ fn start_menu_roots() -> Vec<PathBuf> {
         logutil::error("SHGetKnownFolderPath returned no Start Menu\\Programs roots");
     }
     roots
+}
+
+fn collect_apps_folder(pairs: &mut Vec<(String, StartItem)>) {
+    let mut seen_names: HashSet<String> = pairs
+        .iter()
+        .map(|(_, item)| item.name.to_lowercase())
+        .collect();
+    let before = pairs.len();
+    unsafe {
+        let Ok(folder) =
+            SHGetKnownFolderItem::<IShellItem>(&FOLDERID_AppsFolder, KF_FLAG_DEFAULT, None)
+        else {
+            logutil::info("catalog: AppsFolder unavailable");
+            return;
+        };
+        let Ok(enumerator) = folder.BindToHandler(None, &BHID_EnumItems) else {
+            logutil::info("catalog: AppsFolder BindToHandler failed");
+            return;
+        };
+        let enumerator: IEnumShellItems = enumerator;
+        loop {
+            if pairs.len() - before >= MAX_APPS_FOLDER_ITEMS {
+                break;
+            }
+            let mut slot: [Option<IShellItem>; 1] = [None];
+            let mut fetched = 0u32;
+            if enumerator
+                .Next(&mut slot, Some(&mut fetched as *mut u32))
+                .is_err()
+                || fetched == 0
+            {
+                break;
+            }
+            let Some(item) = slot[0].take() else {
+                break;
+            };
+            let Some(name) = shell_display_name(&item, SIGDN_NORMALDISPLAY) else {
+                continue;
+            };
+            let key = name.to_lowercase();
+            if seen_names.contains(&key) {
+                continue;
+            }
+            let Some(launch) = apps_folder_launch_path(&item) else {
+                continue;
+            };
+            let lnk_path = PathBuf::from(&launch);
+            let icon_path = cache_file_for(&lnk_path, &lnk_path);
+            seen_names.insert(key);
+            pairs.push((
+                APPS_GROUP.to_string(),
+                StartItem {
+                    name,
+                    lnk_path,
+                    icon_path,
+                    _target_path: launch,
+                    _arguments: String::new(),
+                    _working_dir: String::new(),
+                },
+            ));
+        }
+    }
+    let added = pairs.len().saturating_sub(before);
+    if added > 0 {
+        logutil::info(&format!("catalog: AppsFolder added {added} apps"));
+    }
+}
+
+fn apps_folder_launch_path(item: &IShellItem) -> Option<String> {
+    // `SIGDN_DESKTOPABSOLUTEPARSING` yields the bare AUMID for AppsFolder items — not
+    // launchable and not parseable from the desktop root, so the prefix is always added.
+    let relative = shell_display_name(item, SIGDN_PARENTRELATIVEPARSING)?;
+    if relative.is_empty() {
+        return None;
+    }
+    Some(format!("shell:AppsFolder\\{relative}"))
+}
+
+fn shell_display_name(item: &IShellItem, kind: windows::Win32::UI::Shell::SIGDN) -> Option<String> {
+    unsafe {
+        let pw = item.GetDisplayName(kind).ok()?;
+        let ptr = pw.0;
+        if ptr.is_null() {
+            return None;
+        }
+        let mut len = 0usize;
+        while *ptr.add(len) != 0 {
+            len += 1;
+        }
+        let text = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));
+        CoTaskMemFree(Some(ptr.cast()));
+        let trimmed = text.trim().to_string();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed)
+        }
+    }
 }
 
 fn collect_lnk_files(programs_root: &Path, dir: &Path, pairs: &mut Vec<(String, StartItem)>) {
@@ -294,6 +402,9 @@ mod tests {
     #[test]
     fn unicode_names() {
         assert!(name_matches_query("Калькулятор", "кальк"));
+        assert!(name_matches_query("Калькулятор", "  КАЛЬК "));
+        assert!(name_matches_query("Їжак і Ґанок", "їжак"));
+        assert!(name_matches_query("їжак і ґанок", "ҐАНОК"));
         assert!(!name_matches_query("Калькулятор", "notepad"));
     }
 

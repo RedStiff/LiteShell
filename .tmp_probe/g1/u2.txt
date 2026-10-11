@@ -1,0 +1,4 @@
+RESULT exe C:\Program Files\WindowsApps\Microsoft.WindowsCalculator_11.2607.0.0_x64__8wekyb3d8bbwe\CalculatorApp.exe : CreateProcess ok pid=10452
+elapsed_ms=54
+NEW WINDOWS:
+ShellWindow=1377790 Progman=0 Tray=0

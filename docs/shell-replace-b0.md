@@ -88,6 +88,6 @@ Sole-shell знову: `explorer=0`, `liteshell` WS **~281 MB**, `owned=true`. S
 
 - [x] Panic скрипт + кнопка Settings
 - [x] Baseline таблиця в цьому файлі
-- [ ] Ручна перевірка panic на sole-shell → **C1.1–C1.2** (план)
+- [x] Ручна перевірка panic на sole-shell → **C1.1–C1.2** (план; 2026-10-10)
 
 Далі: [shell-replace-b1.md](./shell-replace-b1.md). Черга після B5: **C** у [liteshell-plan.md](./liteshell-plan.md).

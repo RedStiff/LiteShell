@@ -23,6 +23,12 @@ pub struct FileEntry {
 /// Top-level roots shown when the browser opens (Win+E).
 pub fn roots() -> Vec<FileEntry> {
     let mut out = Vec::new();
+    // This PC first — Explorer parity for sole-shell (drives via thin Explorer open).
+    out.push(FileEntry {
+        name: loc::t("Цей ПК", "This PC").to_string(),
+        path: std::path::PathBuf::from("shell:MyComputerFolder"),
+        is_dir: true,
+    });
     push_known(&mut out, loc::t("Робочий стіл", "Desktop"), &FOLDERID_Desktop);
     push_known(
         &mut out,
@@ -81,10 +87,19 @@ pub fn list_dir(path: &Path) -> Result<Vec<FileEntry>, String> {
 
 pub fn open_path(path: &Path) {
     let s = path.to_string_lossy();
+    if s.eq_ignore_ascii_case("shell:MyComputerFolder") {
+        taskbar::open_explorer_home();
+        return;
+    }
     taskbar::shell_execute_open(&s);
 }
 
 pub fn open_in_explorer(path: &Path) {
+    let s = path.to_string_lossy();
+    if s.eq_ignore_ascii_case("shell:MyComputerFolder") {
+        taskbar::open_explorer_home();
+        return;
+    }
     if path.is_dir() {
         // Folder window only — `/n` keeps Progman from replacing LiteShell (C4.2).
         taskbar::open_cmd("explorer.exe", &format!("/n,\"{}\"", path.display()));
@@ -92,6 +107,12 @@ pub fn open_in_explorer(path: &Path) {
         taskbar::open_file_location(&path.to_string_lossy());
     }
     crate::desktop::after_thin_explorer_launch();
+}
+
+pub fn is_shell_namespace(path: &Path) -> bool {
+    let s = path.to_string_lossy();
+    s.eq_ignore_ascii_case("shell:MyComputerFolder")
+        || s.eq_ignore_ascii_case("shell:RecycleBinFolder")
 }
 
 /// Path segments for the Files breadcrumb trail (drive/root → leaf).
@@ -136,7 +157,15 @@ mod tests {
     fn roots_resolve_some_known_folders() {
         let r = roots();
         assert!(r.len() >= 3, "expected several Known Folder roots, got {}", r.len());
-        assert!(r.iter().all(|e| e.is_dir && e.path.exists()));
+        assert!(r.iter().any(|e| {
+            e.path
+                .to_string_lossy()
+                .eq_ignore_ascii_case("shell:MyComputerFolder")
+        }));
+        assert!(r
+            .iter()
+            .filter(|e| !is_shell_namespace(&e.path))
+            .all(|e| e.is_dir && e.path.exists()));
     }
 
     #[test]

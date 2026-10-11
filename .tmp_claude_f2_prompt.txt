@@ -1,0 +1,30 @@
+You are in d:\Projects\LiteShell (Rust, windows 0.61, sole-shell Win11). Implement **F2: LiteShell Display settings window**. Named session work.
+
+## Why
+F1 proved packaged Settings activation is dead in sole-shell (`0x80040900` / 45 s). Classic fallbacks cover Personalize / System / sound / etc., but **Display has no classic launcher** — users only get a MessageBox. Build a small LiteShell-owned Display window.
+
+## Tasks
+### F2.1 Window
+- New module or functions (prefer `src/display_settings.rs` + `mod` in `main.rs`, or keep thin in `shell_ops` if tiny — module is cleaner).
+- Win32 dialog/window: list of modes from `EnumDisplaySettingsW` for the primary (or current) device; show width×height @ refresh Hz.
+- Buttons: Apply / OK / Cancel. On Apply/OK call `ChangeDisplaySettingsExW` (CDS_UPDATEREGISTRY | CDS_RESET as appropriate). Prefer a short confirm timeout / revert if the API pattern is simple (optional but good).
+- Ukrainian UI via `loc::t` / `loc::wide` like the rest of the app.
+- Single instance: reuse existing hwnd if already open; bring to front.
+
+### F2.2 Wire-up
+- `shell_ops::open_display_settings` must open **this window first** (on UI-friendly path — do not freeze UI 45 s on activation). Skip the broken packaged chain for display, or try packaged quickly then open LiteShell window as the real fallback instead of MessageBox.
+- Desktop RMB «Display settings» / any existing call sites of `open_display_settings` must land here.
+- `ms-settings:display` via `open_special_uri` should also open this window.
+
+### F2.3 Scale / DPI
+- If practical without a huge UI: show current scale note or link; full per-monitor DPI UI is optional. Resolution is the must-have.
+
+### Docs
+- `docs/liteshell-plan.md` — add F2 row under F table, mark done/partial.
+- `docs/desktop-shell-verbs.md` — note LiteShell Display window.
+
+## Constraints
+- `cargo check --bin liteshell` must pass; run tests if cheap.
+- No commit. No installer.
+- Match existing Win32 style (CreateWindowExW / DefWindowProcW patterns in desktop.rs / tray.rs).
+- End stdout with a short summary + `F2_EXIT=0` on success or `F2_EXIT=1` on failure.

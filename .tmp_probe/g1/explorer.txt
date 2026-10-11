@@ -1,0 +1,5 @@
+RESULT explorer : explorer pid=19188  ( ms)
+elapsed_ms=36
+NEW WINDOWS:
+12320856|30512|#32770|explorer.exe
+ShellWindow=1377790 Progman=0 Tray=0

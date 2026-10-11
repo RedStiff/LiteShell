@@ -1,0 +1,35 @@
+You are in d:\Projects\LiteShell (Rust, egui chrome OS shelf, sole-shell). Implement **H4: chrome-styled flexible desktop customization**. No commit. No installer.
+
+## User feedback
+- Win32 Display / Personalization windows look alien vs Chrome OS Flex chrome (`src/chrome.rs` tokens: panel `#202124`, elevated `#3c4043`, accent `#8ab4f8`, rounded 16, muted text).
+- Personalization is too weak.
+- Desktop icon size steps (32/48/96 only) are too coarse — need fine Ctrl+wheel like Explorer’s continuous resize.
+
+## H4.1 Fine icon size (desktop.rs) — do first
+- Allow `icon_size` in **16…256** px (clamp). Persist any value in `desktop-layout.json` (stop snapping to only 3 sizes in `normalize_icon_px` for storage; keep presets for menu).
+- **Ctrl+wheel**: step **±4 px** per notch (accumulate wheel delta as now). Not jump 32→48→96.
+- **View submenu**: keep Small/Medium/Large (32/48/96) as quick presets; if current size is not one of them, show checked none or add a disabled «Власний (N px)» radio.
+- Debounce cache rebuild if wheel spins fast (e.g. coalesce to last size within ~50–80 ms) so dragging the wheel stays smooth.
+- Update unit tests that assumed snap-to-three.
+
+## H4.2 Personalization → egui chrome popout (prefer over restyling Win32)
+- Add a LiteShell popout (like Settings / Volume): `PopoutId::Personalize` (name OK), painted with `chrome::*` (panel fill, elevated rows, accent slider, pills).
+- Open from: desktop RMB «Персоналізація», `shell_ops::open_personalization_settings`, `ms-settings:personalization*`. Prefer posting a `UserEvent` / `BarCmd` into the egui loop rather than a second Win32 process window. Pattern: look how `OpenSettings` / other shell_ops callbacks reach `ui.rs` (channel, atomic flag, or `EventLoopProxy`).
+- **Panel contents** (flexible customization):
+  1. Background: Picture / Solid — browse file (can shell out to existing personalization helpers or `rfd`/Win32 open dialog from UI thread carefully).
+  2. Fit: Fill / Fit / Stretch / Tile / Center / Span — reuse `personalization::` apply helpers; live Apply on change or explicit Apply (live preferred for fit/size).
+  3. Solid color picker (simple swatches + optional ChooseColor).
+  4. **Desktop icons** section: slider Icon size 16–256; optional gap override (padding) if easy; checkboxes This PC / Recycle Bin / User files / Network (H3 fold-in — persist in layout JSON).
+  5. Selection accent: use `chrome::COLOR_SELECTED` or system accent if cheap; apply to desktop selection rect.
+- After Apply/live change: call `desktop::wallpaper_changed` / `set_icon_size` / namespace visibility APIs.
+- **Deprecate UX of classic Win32 personalization window**: either delete `personalization::open` window UI and keep only apply/storage helpers, or make `open()` forward to egui popout. Do not leave two competing UIs.
+- Display settings (`display_settings.rs`) can stay Win32 for this pass **or** get a thin chrome popout if time — Personalize is the priority. If Display stays, add a one-line note in docs that Display is next for chrome migration.
+
+## H4.3 Docs
+- Update `docs/desktop-personalization.md` + H4 row in `docs/liteshell-plan.md` (G2 still deferred).
+- Smoke: Ctrl+wheel fine steps; Personalize popout matches Settings look; wallpaper fit + icon slider.
+
+## Constraints
+- `cargo check --bin liteshell` + cheap tests.
+- Match existing egui popout show/hide / DPI patterns in `ui.rs`.
+- End with summary + `H4_EXIT=0` or `H4_EXIT=1`.

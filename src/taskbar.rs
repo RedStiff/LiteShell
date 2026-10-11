@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::os::windows::ffi::OsStrExt;
 
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{GetLastError, HWND, LPARAM, RECT, TRUE, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, GetLastError, HWND, LPARAM, RECT, TRUE, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONULL,
@@ -18,12 +18,15 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     ActivateKeyboardLayout, GetKeyboardLayout, GetKeyboardLayoutList, HKL, KLF_ACTIVATE,
     ACTIVATE_KEYBOARD_LAYOUT_FLAGS,
 };
-use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_FLAG_NO_UI, SHELLEXECUTEINFOW};
+use windows::Win32::UI::Shell::{
+    ShellExecuteExW, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo, GetWindow, GetWindowLongPtrW,
     GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, PostMessageW,
-    SetForegroundWindow, ShowWindow, GW_OWNER, GUITHREADINFO, GWL_EXSTYLE, SW_MINIMIZE, SW_RESTORE,
-    SW_SHOW, SW_SHOWNORMAL, WM_INPUTLANGCHANGEREQUEST, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    SetForegroundWindow, ShowWindow, GW_OWNER, GUITHREADINFO, GWL_EXSTYLE, SW_HIDE, SW_MINIMIZE,
+    SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, WM_INPUTLANGCHANGEREQUEST, WS_EX_APPWINDOW,
+    WS_EX_TOOLWINDOW,
 };
 use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
 
@@ -340,6 +343,8 @@ pub fn activate(hwnd_raw: isize, was_foreground_before_click: bool) {
             }
             crate::bar_logic::TaskClickAction::Minimize => {
                 let _ = ShowWindow(hwnd, SW_MINIMIZE);
+                // F4.1: sole-shell has nobody to hide the iconic caption — park it off-screen.
+                crate::desktop::park_minimized(hwnd);
                 logutil::info(&format!("task minimize hwnd={hwnd_raw}"));
             }
             crate::bar_logic::TaskClickAction::Activate => {
@@ -374,7 +379,27 @@ pub fn close_window(hwnd_raw: isize) {
 
 pub fn open_uri(uri: &str) {
     let expanded = expand_env(uri);
-    shell_execute("open", &expanded, None, "open uri");
+    // Sole-shell: `ms-settings:` has no association and packaged apps need AUMID activation.
+    if crate::shell_ops::open_special_uri(&expanded) {
+        return;
+    }
+    let _ = shell_execute("open", &expanded, None, "open uri", SW_SHOWNORMAL.0, false);
+}
+
+/// Plain `ShellExecuteEx` open without the `shell_ops` routing; `true` only when it succeeded.
+pub fn open_uri_raw(uri: &str) -> bool {
+    shell_execute_raw("open", uri, None, "open uri", SW_SHOWNORMAL.0, false).is_ok()
+}
+
+/// `open_cmd` that reports whether `ShellExecuteEx` itself succeeded.
+pub fn open_cmd_checked(file: &str, params: Option<&str>) -> bool {
+    shell_execute_raw("open", file, params, "open cmd", SW_SHOWNORMAL.0, false).is_ok()
+}
+
+/// Visible launch that reports the child PID (`None` = failed or no process handle).
+pub fn open_cmd_pid(file: &str, params: Option<&str>) -> Option<u32> {
+    let expanded = expand_env(file);
+    shell_execute("open", &expanded, params, "open cmd", SW_SHOWNORMAL.0, true)
 }
 
 /// Reveal `path` in Explorer (`/select`). For `.lnk`, selects the shortcut itself.
@@ -384,7 +409,14 @@ pub fn open_file_location(path: &str) {
         return;
     }
     let params = format!("/select,\"{reveal}\"");
-    shell_execute("open", "explorer.exe", Some(&params), "open file location");
+    let _ = shell_execute(
+        "open",
+        "explorer.exe",
+        Some(&params),
+        "open file location",
+        SW_SHOWNORMAL.0,
+        false,
+    );
     crate::desktop::after_thin_explorer_launch();
 }
 
@@ -392,11 +424,13 @@ pub fn open_file_location(path: &str) {
 /// Prefer LiteShell Files (Win+E); this is for «У Explorer» / `/select` paths.
 pub fn open_explorer_home() {
     // `/n` = new single-pane window; avoids promoting explorer to Progman when we hold SetShellWindow.
-    shell_execute(
+    let _ = shell_execute(
         "open",
         "explorer.exe",
         Some("/n,shell:MyComputerFolder"),
         "open explorer",
+        SW_SHOWNORMAL.0,
+        false,
     );
     crate::desktop::after_thin_explorer_launch();
 }
@@ -427,41 +461,90 @@ pub fn expand_env_path(raw: &str) -> String {
 
 pub fn open_control(canonical: &str) {
     let params = format!("/name {canonical}");
-    shell_execute("open", "control.exe", Some(&params), "control.exe");
+    let _ = shell_execute(
+        "open",
+        "control.exe",
+        Some(&params),
+        "control.exe",
+        SW_SHOWNORMAL.0,
+        false,
+    );
 }
 
 pub fn open_cmd(file: &str, params: &str) {
-    shell_execute("open", file, Some(params), "open cmd");
+    let _ = shell_execute("open", file, Some(params), "open cmd", SW_SHOWNORMAL.0, false);
+}
+
+/// Like `open_cmd`, but do not flash a window (sole-shell autorun / tray helpers).
+pub fn open_cmd_background(file: &str, params: &str) -> Option<u32> {
+    shell_execute(
+        "open",
+        file,
+        Some(params),
+        "open cmd bg",
+        SW_HIDE.0,
+        true,
+    )
 }
 
 pub fn runas(file: &str) {
-    shell_execute("runas", file, None, "runas");
+    let _ = shell_execute("runas", file, None, "runas", SW_SHOWNORMAL.0, false);
 }
 
 pub fn shell_execute_open(file: &str) {
-    shell_execute("open", file, None, "open");
+    let _ = shell_execute("open", file, None, "open", SW_SHOWNORMAL.0, false);
+}
+
+/// Open a path hidden (Startup folder / tray apps). Returns child PID when available.
+pub fn shell_execute_open_background(file: &str) -> Option<u32> {
+    shell_execute("open", file, None, "open bg", SW_HIDE.0, true)
 }
 
 /// Shell verb (e.g. `"properties"`) on a filesystem path.
 pub fn shell_execute_verb(verb: &str, file: &str) {
-    shell_execute(verb, file, None, verb);
+    let _ = shell_execute(verb, file, None, verb, SW_SHOWNORMAL.0, false);
 }
 
-fn shell_execute(verb: &str, file: &str, params: Option<&str>, label: &str) {
+fn shell_execute(
+    verb: &str,
+    file: &str,
+    params: Option<&str>,
+    label: &str,
+    n_show: i32,
+    want_pid: bool,
+) -> Option<u32> {
+    shell_execute_raw(verb, file, params, label, n_show, want_pid)
+        .ok()
+        .flatten()
+}
+
+/// `Err` = `ShellExecuteExW` failed; `Ok(None)` = launched without a PID to report.
+fn shell_execute_raw(
+    verb: &str,
+    file: &str,
+    params: Option<&str>,
+    label: &str,
+    n_show: i32,
+    want_pid: bool,
+) -> Result<Option<u32>, ()> {
     let file_wide = wide_null(file);
     let verb_wide = wide_null(verb);
     let params_wide = params.map(wide_null);
     unsafe {
+        let mut f_mask = SEE_MASK_FLAG_NO_UI;
+        if want_pid {
+            f_mask |= SEE_MASK_NOCLOSEPROCESS;
+        }
         let mut info = SHELLEXECUTEINFOW {
             cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
-            fMask: SEE_MASK_FLAG_NO_UI,
+            fMask: f_mask,
             lpVerb: PCWSTR(verb_wide.as_ptr()),
             lpFile: PCWSTR(file_wide.as_ptr()),
             lpParameters: match &params_wide {
                 Some(wide) => PCWSTR(wide.as_ptr()),
                 None => PCWSTR::null(),
             },
-            nShow: SW_SHOWNORMAL.0,
+            nShow: n_show,
             ..Default::default()
         };
         match ShellExecuteExW(&mut info) {
@@ -471,6 +554,14 @@ fn shell_execute(verb: &str, file: &str, params: Option<&str>, label: &str) {
                 } else {
                     logutil::info(&format!("{label} {file}"));
                 }
+                if want_pid && !info.hProcess.is_invalid() {
+                    let pid = windows::Win32::System::Threading::GetProcessId(info.hProcess);
+                    let _ = CloseHandle(info.hProcess);
+                    if pid != 0 {
+                        return Ok(Some(pid));
+                    }
+                }
+                Ok(None)
             }
             Err(err) => {
                 let code = GetLastError();
@@ -481,6 +572,7 @@ fn shell_execute(verb: &str, file: &str, params: Option<&str>, label: &str) {
                     hinst,
                     shell_execute_hinst_reason(hinst)
                 ));
+                Err(())
             }
         }
     }

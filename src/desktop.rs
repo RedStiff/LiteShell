@@ -5,19 +5,25 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
-use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use windows::core::{w, Interface, PCWSTR};
-use windows::Win32::Foundation::{COLORREF, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{
+    COLORREF, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+};
+use windows::Win32::Graphics::Dwm::DwmGetColorizationColor;
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, CreateSolidBrush, DeleteDC,
-    DeleteObject, EndPaint, FillRect, FrameRect, GetStockObject, InvalidateRect, SelectObject,
-    SetBkMode, SetTextColor, StretchBlt, TextOutW, UpdateWindow, BITMAPINFO, BITMAPINFOHEADER,
-    BI_RGB, BLACK_BRUSH, DIB_RGB_COLORS, HBRUSH, HDC, PAINTSTRUCT, SRCCOPY, TRANSPARENT,
+    AlphaBlend, BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection,
+    CreateFontIndirectW, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect,
+    FrameRect, GetStockObject, GetTextMetricsW, InvalidateRect, SelectObject, SetBkMode,
+    SetBrushOrgEx, SetStretchBltMode, SetTextColor, StretchBlt, UpdateWindow, AC_SRC_ALPHA,
+    AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLACK_BRUSH, BLENDFUNCTION,
+    DIB_RGB_COLORS, DT_CENTER, DT_EDITCONTROL, DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE,
+    DT_WORDBREAK, HALFTONE, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, LOGFONTW, PAINTSTRUCT,
+    SRCCOPY, TEXTMETRICW, TRANSPARENT,
 };
 use windows::Win32::System::Com::{CoCreateInstance, IPersistFile, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::DataExchange::{
@@ -27,44 +33,100 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Ole::CF_HDROP;
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL,
+    GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_F2,
 };
 use windows::Win32::UI::Shell::{
-    DragAcceptFiles, DragFinish, DragQueryFileW, FOLDERID_Desktop, HDROP, IShellLinkW, ShellLink,
+    DragAcceptFiles, DragFinish, DragQueryFileW, DragQueryPoint, FOLDERID_Desktop, HDROP,
+    IShellLinkW, ShellLink,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    EnumWindows, FindWindowW, GetClassNameW, GetClientRect, GetCursorPos, GetSystemMetrics,
-    GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
-    IsWindow, IsWindowVisible, LoadCursorW, RegisterClassW, SetForegroundWindow, SetWindowPos,
-    ShowWindow, SystemParametersInfoW, TrackPopupMenu, CS_DBLCLKS, GWL_EXSTYLE, HWND_BOTTOM,
-    IDC_ARROW, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, SM_CXVIRTUALSCREEN,
-    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SPI_GETDESKWALLPAPER,
-    SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_FORCEMINIMIZE, SW_HIDE,
-    SW_RESTORE, SW_SHOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, TPM_LEFTALIGN, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, WM_COMMAND, WM_DESTROY, WM_DISPLAYCHANGE, WM_DROPFILES, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_SETTINGCHANGE,
-    WNDCLASSW, WS_EX_ACCEPTFILES, WS_EX_TOOLWINDOW, WS_POPUP,
+    AppendMenuW, CheckMenuRadioItem, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+    DestroyMenu, DestroyWindow, EnumWindows, FindWindowW, GetClassNameW, GetClientRect,
+    GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+    GetWindowThreadProcessId, InsertMenuW, IsIconic, IsWindow, IsWindowVisible, KillTimer,
+    LoadCursorW, PostMessageW, RegisterClassW, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, SystemParametersInfoW,
+    ARW_HIDE, CS_DBLCLKS, GWL_EXSTYLE, HWND_BOTTOM, ICONMETRICSW, IDC_ARROW, MF_BYCOMMAND,
+    MF_BYPOSITION, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MINIMIZEDMETRICS,
+    SM_CXICON, SM_CXVIRTUALSCREEN, SM_CYICON, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN, SPI_GETDESKWALLPAPER, SPI_GETICONMETRICS, SPI_GETMINIMIZEDMETRICS,
+    SPI_GETWORKAREA, SPI_SETMINIMIZEDMETRICS, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOSIZE,
+    SWP_NOZORDER, SWP_SHOWWINDOW, SW_FORCEMINIMIZE, SW_HIDE, SW_RESTORE, SW_SHOW,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_COMMAND, WM_DESTROY, WM_DISPLAYCHANGE, WM_DROPFILES,
+    WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_APP, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_EX_ACCEPTFILES,
+    WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 use crate::icons;
 use crate::loc;
 use crate::logutil;
+use crate::personalization::{self, WallpaperFit};
 use crate::settings::BarEdge;
 use crate::taskbar;
 
 const CLASS: windows::core::PCWSTR = w!("LiteShellDesktop");
-const ICON_PX: i32 = 48;
-const CELL_PX: i32 = 80;
+/// View presets — Small / Medium / Large, same values Explorer keeps in Bags `IconSize` (H1).
+const ICON_SIZES: [i32; 3] = [32, 48, 96];
+const DEFAULT_ICON_PX: i32 = 48;
+/// Any size in between is allowed too (H4): Ctrl+wheel and the Personalize slider.
+pub const MIN_ICON_PX: i32 = 16;
+pub const MAX_ICON_PX: i32 = 256;
+/// One Ctrl+wheel notch.
+const WHEEL_STEP_PX: i32 = 4;
+/// At most one icon cache / grid rebuild per this interval while the wheel or slider moves.
+const ICON_RESIZE_COALESCE_MS: u32 = 60;
+const ICON_RESIZE_TIMER: usize = 1;
+/// Posted to the desktop window: `PENDING_ICON_PX` holds a new size.
+const WM_APP_ICON_SIZE: u32 = WM_APP + 1;
 const PAD_PX: i32 = 16;
+/// Icon inset from the cell top, and the gap between icon and label.
+const ICON_TOP_PX: i32 = 4;
+const LABEL_GAP_PX: i32 = 4;
+/// Label inset from the cell sides / bottom (room for the shadow and selection frame).
+const LABEL_SIDE_PX: i32 = 4;
+const LABEL_BOTTOM_PX: i32 = 6;
+/// Bounds for the `ICONMETRICS` spacing left around an icon (a broken registry value
+/// must not collapse or explode the grid).
+pub const MIN_ICON_GAP_PX: i32 = 28;
+pub const MAX_ICON_GAP_PX: i32 = 120;
+/// Selection frame / rubber band: `chrome::COLOR_SELECTED` (#8ab4f8) as a `COLORREF`.
+const CHROME_SELECTION: COLORREF = COLORREF(0x00F8_B48A);
+const SELECTION_FILL_ALPHA: u8 = 56;
+const WHEEL_DELTA: i32 = 120;
+const MK_CONTROL: usize = 0x0008;
 const DRAG_THRESHOLD_PX: i32 = 4;
 const SETTING_CHANGE_MIN_INTERVAL: Duration = Duration::from_secs(2);
 const LAYOUT_FILE: &str = "desktop-layout.json";
+/// Where minimized windows are parked while LiteShell owns the desktop (F4.1) — the same
+/// off-screen spot Explorer's taskbar uses.
+const PARK_XY: i32 = -32000;
+/// How long a background-menu click point waits for the item it should receive (F4.2):
+/// «Створити → Ярлик» runs a wizard, Paste may copy for a while.
+const PENDING_PLACE_TTL: Duration = Duration::from_secs(120);
+/// Sync ticks a minimize event is retried for until the window reports `IsIconic`.
+const PARK_RETRY_TICKS: u8 = 5;
+
+const EVENT_SYSTEM_MINIMIZESTART: u32 = 0x0016;
+const WINEVENT_OUTOFCONTEXT: u32 = 0;
+const WINEVENT_SKIPOWNPROCESS: u32 = 2;
+
+type WinEventProc = unsafe extern "system" fn(isize, u32, HWND, i32, i32, u32, u32);
 
 // user32 SetShellWindow — not wrapped in windows 0.61; required so clicks hit our desktop.
+// SetWinEventHook lives behind the `Win32_UI_Accessibility` feature — declared here instead.
 #[link(name = "user32")]
 unsafe extern "system" {
     fn SetShellWindow(hwnd: HWND) -> windows::core::BOOL;
+    fn SetWinEventHook(
+        event_min: u32,
+        event_max: u32,
+        module: *mut core::ffi::c_void,
+        callback: Option<WinEventProc>,
+        process: u32,
+        thread: u32,
+        flags: u32,
+    ) -> isize;
+    fn UnhookWinEvent(hook: isize) -> windows::core::BOOL;
 }
 
 const CMD_REFRESH: u32 = 1;
@@ -78,11 +140,54 @@ const CMD_RENAME: u32 = 8;
 const CMD_PROPERTIES: u32 = 9;
 const CMD_ALIGN_GRID: u32 = 10;
 const CMD_AUTO_ARRANGE: u32 = 11;
+const CMD_PERSONALIZE: u32 = 12;
+const CMD_SYSTEM: u32 = 13;
+const CMD_SORT_NAME: u32 = 14;
+/// View → Small / Medium / Large, in `ICON_SIZES` order.
+const CMD_VIEW_FIRST: u32 = 15;
+const CMD_VIEW_LAST: u32 = CMD_VIEW_FIRST + ICON_SIZES.len() as u32 - 1;
+/// Disabled «Власний (N px)» row, shown while the size is not one of the presets (H4).
+const CMD_VIEW_CUSTOM: u32 = CMD_VIEW_LAST + 1;
+
+/// Synthetic desktop entries (not filesystem paths under Desktop KF).
+const SHELL_THIS_PC: &str = "shell:MyComputerFolder";
+const SHELL_RECYCLE_BIN: &str = "shell:RecycleBinFolder";
+const SHELL_USER_FILES: &str = "shell:UsersFilesFolder";
+const SHELL_NETWORK: &str = "shell:NetworkPlacesFolder";
 
 static DESKTOP_HWND: AtomicIsize = AtomicIsize::new(0);
 static LAST_SYNC_LOG: AtomicU32 = AtomicU32::new(u32::MAX);
 /// After thin `explorer.exe` folder launch, re-assert shell slot for a few sync ticks (C4.2).
 static RECLAIM_SHELL_TICKS: AtomicU32 = AtomicU32::new(0);
+/// Bumped when the wallpaper pixels, its position, the background colour or the monitor
+/// layout change → cached wallpaper layer is stale.
+static WALLPAPER_GEN: AtomicU32 = AtomicU32::new(0);
+/// `HWINEVENTHOOK` for minimize events (F4.1); 0 = not installed.
+static MINIMIZE_HOOK: AtomicIsize = AtomicIsize::new(0);
+/// Minimize events whose window was not iconic yet: `(hwnd, ticks left)`, drained by `sync`.
+static PENDING_PARK: Mutex<Vec<(isize, u8)>> = Mutex::new(Vec::new());
+/// Bumped when the label font may have changed → the paint thread rebuilds its `HFONT`.
+static METRICS_GEN: AtomicU32 = AtomicU32::new(0);
+/// Ctrl+wheel remainder (precision touchpads send fractions of `WHEEL_DELTA`).
+static WHEEL_ACCUM: AtomicI32 = AtomicI32::new(0);
+/// Icon size asked for but not applied yet (0 = none) — see `request_icon_size`.
+static PENDING_ICON_PX: AtomicI32 = AtomicI32::new(0);
+static ICON_RESIZE_ARMED: AtomicBool = AtomicBool::new(false);
+
+/// Desktop view options the Personalize popout edits (H4); all kept in `desktop-layout.json`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ViewSettings {
+    /// 16…256 px.
+    pub icon_px: i32,
+    /// Space left around an icon, px; 0 = the system `ICONMETRICS` spacing.
+    pub icon_gap: i32,
+    pub this_pc: bool,
+    pub recycle_bin: bool,
+    pub user_files: bool,
+    pub network: bool,
+    /// Selection in the Windows accent colour instead of the chrome blue.
+    pub system_accent: bool,
+}
 
 #[derive(Clone, Debug)]
 pub struct DesktopItem {
@@ -103,13 +208,39 @@ struct RubberBand {
     current: (i32, i32),
 }
 
+/// Icon size, cell and label metrics of the current view (H1).
+#[derive(Clone, Copy)]
+struct Metrics {
+    icon: i32,
+    cell_w: i32,
+    cell_h: i32,
+    /// Height of one label line in the title font.
+    line_h: i32,
+    /// 2 when `ICONMETRICS.iTitleWrap` is set, else 1.
+    label_lines: i32,
+    font: LOGFONTW,
+}
+
+/// Icon grid: the layout area plus the cell size of the current view.
+#[derive(Clone, Copy)]
+struct Grid {
+    work: RECT,
+    cell_w: i32,
+    cell_h: i32,
+}
+
 struct DesktopState {
     items: Vec<DesktopItem>,
     wallpaper: Option<PathBuf>,
     /// Cached wallpaper as 32bpp BGRA for BitBlt (w, h, pixels).
     wallpaper_bgra: Option<(i32, i32, Vec<u8>)>,
-    /// Per-path icon BGRA cache (ICON_PX).
+    /// Fill / Fit / Stretch / Tile / Center / Span, from `HKCU\Control Panel\Desktop` (H2).
+    wallpaper_fit: WallpaperFit,
+    /// `COLOR_BACKGROUND`: the whole desktop without a wallpaper, the bars around one (H2).
+    background: COLORREF,
+    /// Per-path icon BGRA cache at `metrics.icon` px — cleared when the size changes.
     icon_bgra: HashMap<PathBuf, Vec<u8>>,
+    metrics: Metrics,
     /// Icon top-left in desktop client coords (keyed by full path).
     positions: HashMap<String, (i32, i32)>,
     /// Layout area in client coords (excludes taskbar / work-area chrome).
@@ -123,29 +254,84 @@ struct DesktopState {
     bar_overflow_px: i32,
     /// When true, icons stay packed to the grid (Explorer-style Auto arrange).
     auto_arrange: bool,
-    /// When true, free-placed icons snap to CELL_PX after drag (checkbox, not one-shot).
+    /// When true, free-placed icons snap to the grid after drag (checkbox, not one-shot).
     align_to_grid: bool,
+    /// Background-menu click / drop point (client coords) for the next items that appear
+    /// without a saved position (F4.2).
+    pending_place: Option<((i32, i32), Instant)>,
+    /// `ViewSettings::icon_gap`.
+    icon_gap: i32,
+    /// Which namespace icons `list_items` adds (H4).
+    show_this_pc: bool,
+    show_recycle_bin: bool,
+    show_user_files: bool,
+    show_network: bool,
+    system_accent: bool,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
+#[serde(default)]
 struct LayoutFile {
     positions: HashMap<String, [i32; 2]>,
-    #[serde(default)]
     auto_arrange: bool,
-    #[serde(default)]
     align_to_grid: bool,
+    /// Icon px, 16…256 (32 / 48 / 96 are Explorer's Bags `IconSize`); missing / 0 = Medium.
+    icon_size: i32,
+    /// Px around an icon; missing / 0 = system spacing.
+    icon_gap: i32,
+    show_this_pc: bool,
+    show_recycle_bin: bool,
+    show_user_files: bool,
+    show_network: bool,
+    system_accent: bool,
+}
+
+impl Default for LayoutFile {
+    fn default() -> Self {
+        Self {
+            positions: HashMap::new(),
+            auto_arrange: false,
+            align_to_grid: false,
+            icon_size: 0,
+            icon_gap: 0,
+            // Explorer parity until the user says otherwise.
+            show_this_pc: true,
+            show_recycle_bin: true,
+            show_user_files: false,
+            show_network: false,
+            system_accent: false,
+        }
+    }
+}
+
+impl DesktopState {
+    fn grid(&self) -> Grid {
+        Grid {
+            work: self.work_client,
+            cell_w: self.metrics.cell_w,
+            cell_h: self.metrics.cell_h,
+        }
+    }
 }
 
 fn state() -> &'static Mutex<DesktopState> {
     static STATE: OnceLock<Mutex<DesktopState>> = OnceLock::new();
     STATE.get_or_init(|| {
-        let (auto_arrange, align_to_grid) = load_layout_flags();
+        let file = load_layout_file();
+        let icon_gap = normalize_icon_gap(file.icon_gap);
         Mutex::new(DesktopState {
             items: Vec::new(),
             wallpaper: None,
             wallpaper_bgra: None,
+            wallpaper_fit: personalization::current_fit(),
+            background: personalization::background_color(),
             icon_bgra: HashMap::new(),
-            positions: load_layout(),
+            metrics: load_metrics(normalize_icon_px(file.icon_size), icon_gap),
+            positions: file
+                .positions
+                .into_iter()
+                .map(|(k, v)| (k, (v[0], v[1])))
+                .collect(),
             work_client: RECT {
                 left: PAD_PX,
                 top: PAD_PX,
@@ -158,8 +344,15 @@ fn state() -> &'static Mutex<DesktopState> {
             last_setting_refresh: None,
             bar_edge: BarEdge::Bottom,
             bar_overflow_px: 0,
-            auto_arrange,
-            align_to_grid,
+            auto_arrange: file.auto_arrange,
+            align_to_grid: file.align_to_grid,
+            pending_place: None,
+            icon_gap,
+            show_this_pc: file.show_this_pc,
+            show_recycle_bin: file.show_recycle_bin,
+            show_user_files: file.show_user_files,
+            show_network: file.show_network,
+            system_accent: file.system_accent,
         })
     })
 }
@@ -253,13 +446,38 @@ pub fn desktop_folder() -> Option<PathBuf> {
 }
 
 pub fn list_items() -> Vec<DesktopItem> {
-    let Some(root) = desktop_folder() else {
-        return Vec::new();
-    };
     let mut out = Vec::new();
+    // Namespace icons first (Explorer parity) — not under the Desktop KF path. Which ones
+    // show is the user's choice (H4).
+    let (this_pc, recycle_bin, user_files, network) = state()
+        .lock()
+        .map(|g| (g.show_this_pc, g.show_recycle_bin, g.show_user_files, g.show_network))
+        .unwrap_or((true, true, false, false));
+    let mut namespace = |show: bool, path: &str, name: String| {
+        if show {
+            out.push(DesktopItem {
+                path: PathBuf::from(path),
+                name,
+                is_dir: true,
+            });
+        }
+    };
+    namespace(this_pc, SHELL_THIS_PC, loc::t("Цей ПК", "This PC").to_string());
+    namespace(recycle_bin, SHELL_RECYCLE_BIN, loc::t("Кошик", "Recycle Bin").to_string());
+    namespace(
+        user_files,
+        SHELL_USER_FILES,
+        std::env::var("USERNAME")
+            .unwrap_or_else(|_| loc::t("Файли користувача", "User's Files").to_string()),
+    );
+    namespace(network, SHELL_NETWORK, loc::t("Мережа", "Network").to_string());
+    let Some(root) = desktop_folder() else {
+        return out;
+    };
     let Ok(entries) = std::fs::read_dir(&root) else {
         return out;
     };
+    let mut files = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -267,14 +485,26 @@ pub fn list_items() -> Vec<DesktopItem> {
             continue;
         }
         let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
-        out.push(DesktopItem { path, name, is_dir });
+        files.push(DesktopItem { path, name, is_dir });
     }
-    out.sort_by(|a, b| {
+    files.sort_by(|a, b| {
         b.is_dir
             .cmp(&a.is_dir)
             .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
     });
+    out.extend(files);
     out
+}
+
+fn is_shell_namespace_item(item: &DesktopItem) -> bool {
+    is_shell_namespace_path(&item.path)
+}
+
+fn is_shell_namespace_path(path: &Path) -> bool {
+    let s = path.to_string_lossy();
+    [SHELL_THIS_PC, SHELL_RECYCLE_BIN, SHELL_USER_FILES, SHELL_NETWORK]
+        .iter()
+        .any(|ns| s.eq_ignore_ascii_case(ns))
 }
 
 /// Call after starting a folder-only `explorer.exe` so Progman cannot steal the desk.
@@ -320,6 +550,7 @@ pub fn sync() {
                 force_claim_shell_window(h);
             }
         }
+        retry_pending_parks();
         refresh_content(false);
     } else {
         destroy_surface();
@@ -383,6 +614,7 @@ pub fn show_desktop() {
         // Own desktop: minimize apps (no animation ghosts), focus wallpaper surface.
         // Never un-hide LiteShell popouts — that created empty "halo" frames over the desk.
         minimize_foreign_windows();
+        sweep_minimized("show desktop");
         unsafe {
             let _ = SetForegroundWindow(h);
             let _ = ShowWindow(h, SW_SHOW);
@@ -443,6 +675,9 @@ fn ensure_surface() {
                 let _ = ShowWindow(hwnd, SW_SHOW);
                 let _ = UpdateWindow(hwnd);
                 update_work_client(hwnd);
+                set_minimized_hidden(true);
+                install_minimize_hook();
+                sweep_minimized("startup");
                 logutil::info(&format!(
                     "desktop B3: surface hwnd={:?} {}x{} @ {},{}",
                     hwnd.0, w, h, x, y
@@ -451,6 +686,189 @@ fn ensure_surface() {
             _ => logutil::info("desktop B3: CreateWindowExW failed"),
         }
     }
+}
+
+/// F3.1: without Explorer nobody sets `ARW_HIDE`, so minimized windows pile up as
+/// caption stubs at the bottom-left. Set it while we own the desktop; clear it on the
+/// Explorer handoff. GET → flip only that bit → SET, session-only (no ini update).
+fn set_minimized_hidden(hide: bool) {
+    static APPLIED: AtomicBool = AtomicBool::new(false);
+    // Only undo our own change — in overlay mode the flag belongs to Explorer.
+    if !hide && !APPLIED.swap(false, Ordering::SeqCst) {
+        return;
+    }
+    unsafe {
+        let size = std::mem::size_of::<MINIMIZEDMETRICS>() as u32;
+        let mut mm = MINIMIZEDMETRICS {
+            cbSize: size,
+            ..Default::default()
+        };
+        if let Err(err) = SystemParametersInfoW(
+            SPI_GETMINIMIZEDMETRICS,
+            size,
+            Some(&mut mm as *mut _ as *mut _),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        ) {
+            logutil::info(&format!("desktop F3: SPI_GETMINIMIZEDMETRICS failed: {err}"));
+            return;
+        }
+        let before = mm.iArrange.0;
+        if hide {
+            APPLIED.store(true, Ordering::SeqCst);
+            mm.iArrange.0 |= ARW_HIDE;
+        } else {
+            mm.iArrange.0 &= !ARW_HIDE;
+        }
+        if mm.iArrange.0 == before {
+            logutil::info(&format!("desktop F3: ARW_HIDE already {hide} (iArrange={before:#x})"));
+            return;
+        }
+        let result = SystemParametersInfoW(
+            SPI_SETMINIMIZEDMETRICS,
+            size,
+            Some(&mut mm as *mut _ as *mut _),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        );
+        logutil::info(&format!(
+            "desktop F3: ARW_HIDE={hide} iArrange {before:#x} -> {:#x} ok={}",
+            mm.iArrange.0,
+            result.is_ok()
+        ));
+    }
+}
+
+/// F4.1: Win11 keeps drawing iconic captions at the bottom-left even with `ARW_HIDE` when
+/// no Explorer taskbar exists. Move an iconic window off-screen instead — it stays visible
+/// to `IsWindowVisible`, so the taskbar button survives and `SW_RESTORE` brings it back to
+/// its normal placement. No-op unless LiteShell owns the desktop. `true` = moved now.
+pub fn park_minimized(target: HWND) -> bool {
+    if target.0.is_null() || hwnd().is_none() {
+        return false;
+    }
+    unsafe {
+        if !IsWindow(Some(target)).as_bool()
+            || !IsIconic(target).as_bool()
+            || !IsWindowVisible(target).as_bool()
+        {
+            return false;
+        }
+        let mut rect = RECT::default();
+        if GetWindowRect(target, &mut rect).is_err() || rect.left <= PARK_XY + 2000 {
+            return false; // already off-screen
+        }
+        // Async: never block the shell thread on a hung application.
+        let moved = SetWindowPos(
+            target,
+            None,
+            PARK_XY,
+            PARK_XY,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+        );
+        logutil::info(&format!(
+            "desktop F4: parked iconic hwnd={:?} from {},{} ok={}",
+            target.0,
+            rect.left,
+            rect.top,
+            moved.is_ok()
+        ));
+        moved.is_ok()
+    }
+}
+
+/// Park every already-iconic top-level window (startup, show-desktop).
+fn sweep_minimized(why: &str) {
+    let mut parked = 0u32;
+    unsafe {
+        let _ = EnumWindows(
+            Some(enum_park_minimized),
+            LPARAM(&mut parked as *mut u32 as isize),
+        );
+    }
+    logutil::info(&format!("desktop F4: minimized sweep ({why}) parked={parked}"));
+}
+
+unsafe extern "system" fn enum_park_minimized(
+    hwnd: HWND,
+    lparam: LPARAM,
+) -> windows::core::BOOL {
+    if park_minimized(hwnd) {
+        unsafe { *(lparam.0 as *mut u32) += 1 };
+    }
+    windows::core::BOOL(1)
+}
+
+/// Catch title-bar / Win+Down / app-initiated minimizes. Out-of-context: the callback runs
+/// on this (desktop) thread from its message loop.
+fn install_minimize_hook() {
+    if MINIMIZE_HOOK.load(Ordering::SeqCst) != 0 {
+        return;
+    }
+    let hook = unsafe {
+        SetWinEventHook(
+            EVENT_SYSTEM_MINIMIZESTART,
+            EVENT_SYSTEM_MINIMIZESTART,
+            std::ptr::null_mut(),
+            Some(minimize_event),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        )
+    };
+    MINIMIZE_HOOK.store(hook, Ordering::SeqCst);
+    logutil::info(&format!("desktop F4: minimize hook installed={}", hook != 0));
+}
+
+fn remove_minimize_hook() {
+    let hook = MINIMIZE_HOOK.swap(0, Ordering::SeqCst);
+    if hook != 0 {
+        unsafe {
+            let _ = UnhookWinEvent(hook);
+        }
+    }
+    if let Ok(mut pending) = PENDING_PARK.lock() {
+        pending.clear();
+    }
+}
+
+unsafe extern "system" fn minimize_event(
+    _hook: isize,
+    _event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    _id_child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    // OBJID_WINDOW only — not carets / child objects.
+    if id_object != 0 || hwnd.0.is_null() {
+        return;
+    }
+    // The event can outrun the minimize itself — retry on the next sync ticks.
+    if !park_minimized(hwnd) {
+        if let Ok(mut pending) = PENDING_PARK.lock() {
+            let raw = hwnd.0 as isize;
+            pending.retain(|(h, _)| *h != raw);
+            pending.push((raw, PARK_RETRY_TICKS));
+        }
+    }
+}
+
+fn retry_pending_parks() {
+    let Ok(mut pending) = PENDING_PARK.lock() else {
+        return;
+    };
+    pending.retain_mut(|(raw, ticks)| {
+        let target = HWND(*raw as *mut core::ffi::c_void);
+        let iconic = unsafe { IsWindow(Some(target)).as_bool() && IsIconic(target).as_bool() };
+        if iconic {
+            park_minimized(target);
+            return false;
+        }
+        *ticks = ticks.saturating_sub(1);
+        *ticks > 0
+    });
 }
 
 fn pin_desktop_zorder(hwnd: HWND) {
@@ -473,6 +891,7 @@ fn pin_desktop_zorder(hwnd: HWND) {
 
 fn destroy_surface() {
     if let Some(h) = hwnd() {
+        remove_minimize_hook();
         unsafe {
             let _ = ReleaseCapture();
             let _ = ShowWindow(h, SW_HIDE);
@@ -498,6 +917,7 @@ pub fn shutdown_for_explorer_restore() {
         }
     }
     destroy_surface();
+    set_minimized_hidden(false);
     pump_ui_messages_briefly();
     unsafe {
         let shell = windows::Win32::UI::WindowsAndMessaging::GetShellWindow();
@@ -534,15 +954,24 @@ fn pump_ui_messages_briefly() {
 
 fn refresh_content(force_repaint: bool) {
     let wall = wallpaper_path();
+    let fit = personalization::current_fit();
+    let background = personalization::background_color();
     let items = list_items();
     let fingerprint = items_fingerprint(&items, wall.as_ref());
     let changed = LAST_SYNC_LOG.swap(fingerprint, Ordering::Relaxed) != fingerprint;
+    let mut force_repaint = force_repaint;
 
     if let Ok(mut guard) = state().lock() {
         let wall_changed = guard.wallpaper != wall;
         if wall_changed {
             guard.wallpaper = wall.clone();
             guard.wallpaper_bgra = wall.as_ref().and_then(|p| load_wallpaper_bgra(p));
+        }
+        if wall_changed || guard.wallpaper_fit != fit || guard.background != background {
+            guard.wallpaper_fit = fit;
+            guard.background = background;
+            WALLPAPER_GEN.fetch_add(1, Ordering::Relaxed);
+            force_repaint = true;
         }
         // Drop icon cache entries for removed paths.
         guard
@@ -553,7 +982,10 @@ fn refresh_content(force_repaint: bool) {
             .map(|item| item.path.to_string_lossy().into_owned())
             .collect();
         guard.positions.retain(|key, _| live_keys.iter().any(|k| k == key));
-        ensure_default_positions(&mut guard, &items);
+        if ensure_default_positions(&mut guard, &items) && !guard.auto_arrange {
+            // Keep the cell a new item was given (click point / first free) across restarts.
+            persist_layout(&guard);
+        }
         guard
             .selected
             .retain(|sel| items.iter().any(|item| &item.path == sel));
@@ -580,8 +1012,33 @@ fn refresh_content(force_repaint: bool) {
     }
 }
 
+/// The Personalization window applied new settings (H2): reload the wallpaper even when its
+/// path is unchanged, re-read position and colour, repaint. Safe from any thread.
+pub fn wallpaper_changed() {
+    let wall = wallpaper_path();
+    // Decoded outside the lock — the desktop thread keeps painting meanwhile.
+    let pixels = wall.as_ref().and_then(|p| load_wallpaper_bgra(p));
+    let fit = personalization::current_fit();
+    let background = personalization::background_color();
+    if let Ok(mut guard) = state().lock() {
+        guard.wallpaper = wall;
+        guard.wallpaper_bgra = pixels;
+        guard.wallpaper_fit = fit;
+        guard.background = background;
+    }
+    WALLPAPER_GEN.fetch_add(1, Ordering::Relaxed);
+    if let Some(h) = hwnd() {
+        unsafe {
+            let _ = InvalidateRect(Some(h), None, false);
+        }
+    }
+}
+
 fn prefetch_desktop_icons(items: Vec<DesktopItem>) {
     std::thread::spawn(move || {
+        let Ok(px) = state().lock().map(|g| g.metrics.icon) else {
+            return;
+        };
         let mut warmed = 0u32;
         for item in items {
             let already = state()
@@ -591,11 +1048,15 @@ fn prefetch_desktop_icons(items: Vec<DesktopItem>) {
             if already {
                 continue;
             }
-            let Some(rgba) = icons::rgba_from_path(&item.path, ICON_PX) else {
+            let Some(rgba) = icons::rgba_from_path(&item.path, px) else {
                 continue;
             };
-            let bgra = rgba_to_bgra_bottom_up(&rgba, ICON_PX, ICON_PX);
+            let bgra = rgba_to_bgra_bottom_up(&rgba, px, px);
             if let Ok(mut guard) = state().lock() {
+                if guard.metrics.icon != px {
+                    // View size changed meanwhile — that change started its own prefetch.
+                    return;
+                }
                 guard.icon_bgra.insert(item.path, bgra);
             }
             warmed += 1;
@@ -611,6 +1072,7 @@ fn prefetch_desktop_icons(items: Vec<DesktopItem>) {
     });
 }
 
+/// Bottom-up BGRA with **premultiplied** alpha for `AlphaBlend` + `AC_SRC_ALPHA`.
 fn rgba_to_bgra_bottom_up(rgba: &[u8], w: i32, h: i32) -> Vec<u8> {
     let mut bgra = Vec::with_capacity((w * h * 4) as usize);
     for row in (0..h).rev() {
@@ -619,9 +1081,10 @@ fn rgba_to_bgra_bottom_up(rgba: &[u8], w: i32, h: i32) -> Vec<u8> {
             if i + 3 >= rgba.len() {
                 bgra.extend_from_slice(&[0, 0, 0, 0]);
             } else {
-                bgra.push(rgba[i + 2]);
-                bgra.push(rgba[i + 1]);
-                bgra.push(rgba[i]);
+                let a = u16::from(rgba[i + 3]);
+                bgra.push(((u16::from(rgba[i + 2]) * a) / 255) as u8);
+                bgra.push(((u16::from(rgba[i + 1]) * a) / 255) as u8);
+                bgra.push(((u16::from(rgba[i]) * a) / 255) as u8);
                 bgra.push(rgba[i + 3]);
             }
         }
@@ -708,35 +1171,33 @@ fn update_work_client(hwnd: HWND) {
     client.bottom = client.bottom.saturating_sub(PAD_PX);
 
     // Optional extra inset (normally 0). Wave zone stays usable via HTTRANSPARENT.
-    let (edge, overflow) = state()
-        .lock()
-        .map(|g| (g.bar_edge, g.bar_overflow_px))
-        .unwrap_or((BarEdge::Bottom, 0));
-    if overflow > 0 {
-        match edge {
-            BarEdge::Bottom => {
-                client.bottom = (client.bottom - overflow).max(client.top + CELL_PX)
-            }
-            BarEdge::Top => client.top = (client.top + overflow).min(client.bottom - CELL_PX),
-            BarEdge::Left => client.left = (client.left + overflow).min(client.right - CELL_PX),
-            BarEdge::Right => {
-                client.right = (client.right - overflow).max(client.left + CELL_PX)
+    if let Ok(mut guard) = state().lock() {
+        let (cell_w, cell_h) = (guard.metrics.cell_w, guard.metrics.cell_h);
+        let overflow = guard.bar_overflow_px;
+        if overflow > 0 {
+            match guard.bar_edge {
+                BarEdge::Bottom => {
+                    client.bottom = (client.bottom - overflow).max(client.top + cell_h)
+                }
+                BarEdge::Top => client.top = (client.top + overflow).min(client.bottom - cell_h),
+                BarEdge::Left => client.left = (client.left + overflow).min(client.right - cell_w),
+                BarEdge::Right => {
+                    client.right = (client.right - overflow).max(client.left + cell_w)
+                }
             }
         }
-    }
-
-    if client.right <= client.left + CELL_PX {
-        client.right = client.left + CELL_PX * 4;
-    }
-    if client.bottom <= client.top + CELL_PX {
-        client.bottom = client.top + CELL_PX * 4;
-    }
-    if let Ok(mut guard) = state().lock() {
+        if client.right <= client.left + cell_w {
+            client.right = client.left + cell_w * 4;
+        }
+        if client.bottom <= client.top + cell_h {
+            client.bottom = client.top + cell_h * 4;
+        }
         if guard.work_client != client {
             guard.work_client = client;
             // Clamp stored positions into the new work area.
+            let grid = guard.grid();
             for pos in guard.positions.values_mut() {
-                *pos = clamp_pos(*pos, &client);
+                *pos = clamp_pos(*pos, &grid);
             }
             unsafe {
                 let _ = InvalidateRect(Some(hwnd), None, false);
@@ -745,72 +1206,466 @@ fn update_work_client(hwnd: HWND) {
     }
 }
 
-fn clamp_pos(pos: (i32, i32), work: &RECT) -> (i32, i32) {
-    let max_x = (work.right - CELL_PX).max(work.left);
-    let max_y = (work.bottom - CELL_PX).max(work.top);
+fn clamp_pos(pos: (i32, i32), grid: &Grid) -> (i32, i32) {
+    let work = &grid.work;
+    let max_x = (work.right - grid.cell_w).max(work.left);
+    let max_y = (work.bottom - grid.cell_h).max(work.top);
     (pos.0.clamp(work.left, max_x), pos.1.clamp(work.top, max_y))
 }
 
-fn ensure_default_positions(guard: &mut DesktopState, items: &[DesktopItem]) {
+/// Grid size of the work area as `(cols, rows)`.
+fn grid_dims(grid: &Grid) -> (i32, i32) {
+    (
+        ((grid.work.right - grid.work.left) / grid.cell_w).max(1),
+        ((grid.work.bottom - grid.work.top) / grid.cell_h).max(1),
+    )
+}
+
+/// Nearest grid cell `(col, row)` for an icon's top-left corner.
+fn cell_of(pos: (i32, i32), grid: &Grid) -> (i32, i32) {
+    let (cols, rows) = grid_dims(grid);
+    let col = ((pos.0 - grid.work.left) as f32 / grid.cell_w as f32).round() as i32;
+    let row = ((pos.1 - grid.work.top) as f32 / grid.cell_h as f32).round() as i32;
+    (col.clamp(0, cols - 1), row.clamp(0, rows - 1))
+}
+
+/// Grid cell `(col, row)` that contains a client point (click / drop).
+fn cell_at_point(pt: (i32, i32), grid: &Grid) -> (i32, i32) {
+    let (cols, rows) = grid_dims(grid);
+    (
+        (pt.0 - grid.work.left).div_euclid(grid.cell_w).clamp(0, cols - 1),
+        (pt.1 - grid.work.top).div_euclid(grid.cell_h).clamp(0, rows - 1),
+    )
+}
+
+fn cell_pos(cell: (i32, i32), grid: &Grid) -> (i32, i32) {
+    clamp_pos(
+        (
+            grid.work.left + cell.0 * grid.cell_w,
+            grid.work.top + cell.1 * grid.cell_h,
+        ),
+        grid,
+    )
+}
+
+/// First cell not in `occupied`, walking row-major from `prefer` and wrapping around.
+/// A full grid returns `prefer` itself (stacking is unavoidable then).
+fn free_cell_from(grid: &Grid, occupied: &HashSet<(i32, i32)>, prefer: (i32, i32)) -> (i32, i32) {
+    let (cols, rows) = grid_dims(grid);
+    let prefer = (prefer.0.clamp(0, cols - 1), prefer.1.clamp(0, rows - 1));
+    let total = cols * rows;
+    let start = prefer.1 * cols + prefer.0;
+    (0..total)
+        .map(|step| {
+            let slot = (start + step) % total;
+            (slot % cols, slot / cols)
+        })
+        .find(|cell| !occupied.contains(cell))
+        .unwrap_or(prefer)
+}
+
+fn occupied_cells(guard: &DesktopState) -> HashSet<(i32, i32)> {
+    let grid = guard.grid();
+    guard
+        .positions
+        .values()
+        .map(|pos| cell_of(*pos, &grid))
+        .collect()
+}
+
+/// Top-left of the first grid cell no icon sits on, searching from `prefer` (F4.3).
+fn next_free_cell(guard: &DesktopState, prefer: (i32, i32)) -> (i32, i32) {
+    let grid = guard.grid();
+    cell_pos(free_cell_from(&grid, &occupied_cells(guard), prefer), &grid)
+}
+
+/// Give every item without a saved position a free cell: at the pending click point when
+/// one is armed (F4.2), else the first free cell from the top-left. `true` = placed any.
+fn ensure_default_positions(guard: &mut DesktopState, items: &[DesktopItem]) -> bool {
     if guard.auto_arrange {
         pack_icons_to_grid(guard, items);
-        return;
+        return false;
     }
-    let work = guard.work_client;
-    let cols = ((work.right - work.left) / CELL_PX).max(1);
-    let mut slot = 0i32;
+    let grid = guard.grid();
+    if guard
+        .pending_place
+        .is_some_and(|(_, at)| at.elapsed() > PENDING_PLACE_TTL)
+    {
+        guard.pending_place = None;
+    }
+    // With a click point: first item on that cell, the rest walk on from it.
+    let mut prefer = guard.pending_place.map(|(pt, _)| cell_at_point(pt, &grid));
+    let mut placed = 0u32;
     for item in items {
         let key = item.path.to_string_lossy().into_owned();
         if guard.positions.contains_key(&key) {
             continue;
         }
-        let col = slot % cols;
-        let row = slot / cols;
-        let pos = (
-            work.left + col * CELL_PX,
-            work.top + row * CELL_PX,
-        );
-        guard.positions.insert(key, clamp_pos(pos, &work));
-        slot += 1;
+        let pos = next_free_cell(guard, prefer.unwrap_or((0, 0)));
+        if prefer.is_some() {
+            prefer = Some(cell_of(pos, &grid));
+            logutil::info(&format!(
+                "desktop F4: placed {} at click cell {},{}",
+                item.name, pos.0, pos.1
+            ));
+        }
+        guard.positions.insert(key, pos);
+        placed += 1;
+    }
+    if placed > 0 {
+        guard.pending_place = None;
+    }
+    placed > 0
+}
+
+/// Arm (or clear) the point where the next new desktop items should land (F4.2).
+fn set_pending_place(point: Option<(i32, i32)>) {
+    if let Ok(mut guard) = state().lock() {
+        guard.pending_place = point.map(|pt| (pt, Instant::now()));
     }
 }
 
 fn pack_icons_to_grid(guard: &mut DesktopState, items: &[DesktopItem]) {
-    let work = guard.work_client;
-    let cols = ((work.right - work.left) / CELL_PX).max(1);
+    let grid = guard.grid();
+    let (cols, _) = grid_dims(&grid);
     guard.positions.clear();
     for (slot, item) in items.iter().enumerate() {
         let slot = slot as i32;
-        let col = slot % cols;
-        let row = slot / cols;
         let key = item.path.to_string_lossy().into_owned();
-        let pos = (
-            work.left + col * CELL_PX,
-            work.top + row * CELL_PX,
-        );
-        guard.positions.insert(key, clamp_pos(pos, &work));
+        guard
+            .positions
+            .insert(key, cell_pos((slot % cols, slot / cols), &grid));
     }
 }
 
-fn snap_positions_to_grid(guard: &mut DesktopState) {
-    let work = guard.work_client;
-    let keys: Vec<String> = guard.positions.keys().cloned().collect();
+/// Snap every icon to the grid. Two icons never share a cell (F4.3): icons in `moved`
+/// (the ones just dragged) are placed last and nudged to the next free cell.
+fn snap_positions_to_grid(guard: &mut DesktopState, moved: &HashSet<String>) {
+    let grid = guard.grid();
+    let mut keys: Vec<String> = guard.positions.keys().cloned().collect();
+    keys.sort();
+    keys.sort_by_key(|key| moved.contains(key));
+    let mut occupied = HashSet::new();
     for key in keys {
-        if let Some((x, y)) = guard.positions.get(&key).copied() {
-            let gx = work.left
-                + ((x - work.left) as f32 / CELL_PX as f32).round() as i32 * CELL_PX;
-            let gy = work.top
-                + ((y - work.top) as f32 / CELL_PX as f32).round() as i32 * CELL_PX;
-            guard.positions.insert(key, clamp_pos((gx, gy), &work));
+        let Some(pos) = guard.positions.get(&key).copied() else {
+            continue;
+        };
+        let cell = free_cell_from(&grid, &occupied, cell_of(pos, &grid));
+        occupied.insert(cell);
+        guard.positions.insert(key, cell_pos(cell, &grid));
+    }
+}
+
+/// Carry every icon over to the current grid after the cell size changed (H1): each keeps
+/// its `(col, row)` from `old`; cells the new grid no longer has spill to the next free one.
+fn regrid_positions(guard: &mut DesktopState, old: &Grid) {
+    if guard.auto_arrange {
+        let items = guard.items.clone();
+        pack_icons_to_grid(guard, &items);
+        return;
+    }
+    let grid = guard.grid();
+    let mut cells: Vec<((i32, i32), String)> = guard
+        .positions
+        .iter()
+        .map(|(key, pos)| (cell_of(*pos, old), key.clone()))
+        .collect();
+    cells.sort_by(|a, b| (a.0.1, a.0.0, &a.1).cmp(&(b.0.1, b.0.0, &b.1)));
+    let mut occupied = HashSet::new();
+    for (cell, key) in cells {
+        let cell = free_cell_from(&grid, &occupied, cell);
+        occupied.insert(cell);
+        guard.positions.insert(key, cell_pos(cell, &grid));
+    }
+}
+
+/// Any size in `MIN_ICON_PX`…`MAX_ICON_PX`; missing / broken = Medium.
+fn normalize_icon_px(px: i32) -> i32 {
+    if px <= 0 {
+        return DEFAULT_ICON_PX;
+    }
+    px.clamp(MIN_ICON_PX, MAX_ICON_PX)
+}
+
+/// 0 (system spacing) or a gap in `MIN_ICON_GAP_PX`…`MAX_ICON_GAP_PX`.
+fn normalize_icon_gap(px: i32) -> i32 {
+    if px <= 0 {
+        return 0;
+    }
+    px.clamp(MIN_ICON_GAP_PX, MAX_ICON_GAP_PX)
+}
+
+/// Cell `(w, h)` for an icon: the system spacing left around it, but never less than the
+/// label needs.
+fn cell_size(icon: i32, horz_gap: i32, vert_gap: i32, label_h: i32) -> (i32, i32) {
+    let w = icon + horz_gap.clamp(MIN_ICON_GAP_PX, MAX_ICON_GAP_PX);
+    let h = (icon + vert_gap.clamp(0, MAX_ICON_GAP_PX))
+        .max(ICON_TOP_PX + icon + LABEL_GAP_PX + label_h + LABEL_BOTTOM_PX);
+    (w, h)
+}
+
+/// `SPI_GETICONMETRICS` → title font, wrap and spacing for an `icon` px view. The system
+/// spacing is defined for the system icon size, so only the gap around it is taken;
+/// `gap_override` > 0 replaces that gap (H4).
+fn load_metrics(icon: i32, gap_override: i32) -> Metrics {
+    let size = std::mem::size_of::<ICONMETRICSW>() as u32;
+    let mut im = ICONMETRICSW {
+        cbSize: size,
+        ..Default::default()
+    };
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETICONMETRICS,
+            size,
+            Some(&mut im as *mut _ as *mut _),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    }
+    .is_ok();
+    let (horz_gap, vert_gap) = if ok {
+        unsafe {
+            (
+                im.iHorzSpacing - GetSystemMetrics(SM_CXICON),
+                im.iVertSpacing - GetSystemMetrics(SM_CYICON),
+            )
+        }
+    } else {
+        logutil::info("desktop H1: SPI_GETICONMETRICS failed — default label font / spacing");
+        im.iTitleWrap = 1;
+        im.lfFont.lfHeight = -12;
+        for (dst, src) in im.lfFont.lfFaceName.iter_mut().zip("Segoe UI".encode_utf16()) {
+            *dst = src;
+        }
+        (0, 0)
+    };
+    let (horz_gap, vert_gap) = if gap_override > 0 {
+        (gap_override, gap_override)
+    } else {
+        (horz_gap, vert_gap)
+    };
+    let line_h = measure_line_height(&im.lfFont);
+    let label_lines = if im.iTitleWrap != 0 { 2 } else { 1 };
+    let (cell_w, cell_h) = cell_size(icon, horz_gap, vert_gap, line_h * label_lines);
+    Metrics {
+        icon,
+        cell_w,
+        cell_h,
+        line_h,
+        label_lines,
+        font: im.lfFont,
+    }
+}
+
+fn measure_line_height(font: &LOGFONTW) -> i32 {
+    let fallback = font.lfHeight.abs().max(12) + 4;
+    unsafe {
+        let dc = CreateCompatibleDC(None);
+        if dc.is_invalid() {
+            return fallback;
+        }
+        let hfont = CreateFontIndirectW(font);
+        let old = SelectObject(dc, hfont.into());
+        let mut tm = TEXTMETRICW::default();
+        let ok = GetTextMetricsW(dc, &mut tm).as_bool();
+        let _ = SelectObject(dc, old);
+        let _ = DeleteObject(hfont.into());
+        let _ = DeleteDC(dc);
+        if ok && tm.tmHeight > 0 {
+            tm.tmHeight
+        } else {
+            fallback
         }
     }
+}
+
+/// Apply an icon size now: View → Small / Medium / Large, and the coalesced Ctrl+wheel /
+/// slider requests (H1, H4).
+fn set_icon_size(px: i32) {
+    let px = normalize_icon_px(px);
+    let items = {
+        let Ok(mut guard) = state().lock() else {
+            return;
+        };
+        if guard.metrics.icon == px {
+            return;
+        }
+        let old = guard.grid();
+        guard.metrics = load_metrics(px, guard.icon_gap);
+        guard.icon_bgra.clear();
+        regrid_positions(&mut guard, &old);
+        persist_layout(&guard);
+        logutil::info(&format!(
+            "desktop H1: icon size {px} cell {}x{}",
+            guard.metrics.cell_w, guard.metrics.cell_h
+        ));
+        guard.items.clone()
+    };
+    METRICS_GEN.fetch_add(1, Ordering::Relaxed);
+    prefetch_desktop_icons(items);
+    if let Some(h) = hwnd() {
+        unsafe {
+            let _ = InvalidateRect(Some(h), None, false);
+        }
+    }
+}
+
+/// Size the desktop is heading to: a request not applied yet, else the current one.
+fn icon_size_target() -> i32 {
+    match PENDING_ICON_PX.load(Ordering::Relaxed) {
+        0 => state().lock().map(|g| g.metrics.icon).unwrap_or(DEFAULT_ICON_PX),
+        pending => pending,
+    }
+}
+
+/// Ask for an icon size (H4). Requests are coalesced on the desktop thread — a fast wheel
+/// or a dragged slider rebuilds the icon cache once per `ICON_RESIZE_COALESCE_MS`, with
+/// the latest size. Safe from any thread.
+pub fn request_icon_size(px: i32) {
+    let px = normalize_icon_px(px);
+    let Some(h) = hwnd() else {
+        // No desktop window (Explorer owns the desktop) — nothing to throttle, just store.
+        set_icon_size(px);
+        return;
+    };
+    PENDING_ICON_PX.store(px, Ordering::Relaxed);
+    unsafe {
+        let _ = PostMessageW(Some(h), WM_APP_ICON_SIZE, WPARAM(0), LPARAM(0));
+    }
+}
+
+fn apply_pending_icon_size() -> bool {
+    match PENDING_ICON_PX.swap(0, Ordering::Relaxed) {
+        0 => false,
+        px => {
+            set_icon_size(px);
+            true
+        }
+    }
+}
+
+/// `WM_APP_ICON_SIZE`: the first request applies at once, later ones wait for the timer.
+fn on_icon_size_request(hwnd: HWND) {
+    if ICON_RESIZE_ARMED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    apply_pending_icon_size();
+    if unsafe { SetTimer(Some(hwnd), ICON_RESIZE_TIMER, ICON_RESIZE_COALESCE_MS, None) } == 0 {
+        ICON_RESIZE_ARMED.store(false, Ordering::Relaxed);
+    }
+}
+
+/// Coalescing timer: apply what piled up; a tick with nothing pending ends the burst.
+fn on_icon_resize_timer(hwnd: HWND) {
+    if apply_pending_icon_size() {
+        return;
+    }
+    unsafe {
+        let _ = KillTimer(Some(hwnd), ICON_RESIZE_TIMER);
+    }
+    ICON_RESIZE_ARMED.store(false, Ordering::Relaxed);
+    // A request that raced the check above still has its message queued.
+}
+
+/// Ctrl+wheel: `WHEEL_STEP_PX` per notch — up = larger, down = smaller (H4).
+fn step_icon_size(notches: i32) {
+    request_icon_size(wheel_icon_px(icon_size_target(), notches));
+}
+
+fn wheel_icon_px(current: i32, notches: i32) -> i32 {
+    current
+        .saturating_add(notches.saturating_mul(WHEEL_STEP_PX))
+        .clamp(MIN_ICON_PX, MAX_ICON_PX)
+}
+
+/// What the Personalize popout shows (H4). `icon_px` is the size being headed to, so a
+/// dragged slider does not jump back while its requests are coalesced.
+pub fn view_settings() -> ViewSettings {
+    let icon_px = icon_size_target();
+    state()
+        .lock()
+        .map(|g| ViewSettings {
+            icon_px,
+            icon_gap: g.icon_gap,
+            this_pc: g.show_this_pc,
+            recycle_bin: g.show_recycle_bin,
+            user_files: g.show_user_files,
+            network: g.show_network,
+            system_accent: g.system_accent,
+        })
+        .unwrap_or(ViewSettings {
+            icon_px,
+            icon_gap: 0,
+            this_pc: true,
+            recycle_bin: true,
+            user_files: false,
+            network: false,
+            system_accent: false,
+        })
+}
+
+/// Apply and persist what differs from the current view options (H4). Safe from any thread.
+pub fn apply_view_settings(new: ViewSettings) {
+    let current = view_settings();
+    if new.icon_px != current.icon_px {
+        request_icon_size(new.icon_px);
+    }
+    let icon_gap = normalize_icon_gap(new.icon_gap);
+    let namespace_changed = (new.this_pc, new.recycle_bin, new.user_files, new.network)
+        != (current.this_pc, current.recycle_bin, current.user_files, current.network);
+    let gap_changed = icon_gap != current.icon_gap;
+    if !gap_changed && !namespace_changed && new.system_accent == current.system_accent {
+        return;
+    }
+    if let Ok(mut guard) = state().lock() {
+        guard.show_this_pc = new.this_pc;
+        guard.show_recycle_bin = new.recycle_bin;
+        guard.show_user_files = new.user_files;
+        guard.show_network = new.network;
+        guard.system_accent = new.system_accent;
+        if gap_changed {
+            let old = guard.grid();
+            guard.icon_gap = icon_gap;
+            guard.metrics = load_metrics(guard.metrics.icon, icon_gap);
+            regrid_positions(&mut guard, &old);
+        }
+        persist_layout(&guard);
+        logutil::info(&format!(
+            "desktop H4: view gap={} this_pc={} recycle={} user={} network={} system_accent={}",
+            guard.icon_gap,
+            guard.show_this_pc,
+            guard.show_recycle_bin,
+            guard.show_user_files,
+            guard.show_network,
+            guard.system_accent
+        ));
+    }
+    if namespace_changed {
+        refresh_content(true);
+    } else if let Some(h) = hwnd() {
+        unsafe {
+            let _ = InvalidateRect(Some(h), None, false);
+        }
+    }
+}
+
+/// System icon font / spacing may have changed (`WM_SETTINGCHANGE`).
+fn reload_metrics() {
+    if let Ok(mut guard) = state().lock() {
+        let old = guard.grid();
+        guard.metrics = load_metrics(guard.metrics.icon, guard.icon_gap);
+        if (old.cell_w, old.cell_h) != (guard.metrics.cell_w, guard.metrics.cell_h) {
+            regrid_positions(&mut guard, &old);
+            persist_layout(&guard);
+        }
+    }
+    METRICS_GEN.fetch_add(1, Ordering::Relaxed);
 }
 
 fn toggle_align_to_grid() {
     if let Ok(mut guard) = state().lock() {
         guard.align_to_grid = !guard.align_to_grid;
         if guard.align_to_grid && !guard.auto_arrange {
-            snap_positions_to_grid(&mut guard);
+            snap_positions_to_grid(&mut guard, &HashSet::new());
         }
         persist_layout(&guard);
         logutil::info(&format!(
@@ -828,7 +1683,7 @@ fn toggle_auto_arrange() {
         if guard.auto_arrange {
             pack_icons_to_grid(&mut guard, &items);
         } else if guard.align_to_grid {
-            snap_positions_to_grid(&mut guard);
+            snap_positions_to_grid(&mut guard, &HashSet::new());
         }
         persist_layout(&guard);
         logutil::info(&format!(
@@ -839,44 +1694,46 @@ fn toggle_auto_arrange() {
     refresh_content(true);
 }
 
+/// One-shot "Sort by name": drop custom positions and re-pack in `list_items` order
+/// (namespace icons, then folders, then files by name). Flags are left untouched.
+fn sort_by_name() {
+    if let Ok(mut guard) = state().lock() {
+        let items = guard.items.clone();
+        pack_icons_to_grid(&mut guard, &items);
+        persist_layout(&guard);
+        logutil::info(&format!("desktop E6: sort by name ({} items)", items.len()));
+    }
+    refresh_content(true);
+}
+
 fn layout_path() -> PathBuf {
     logutil::app_dir().join(LAYOUT_FILE)
 }
 
-fn load_layout() -> HashMap<String, (i32, i32)> {
-    let Ok(bytes) = std::fs::read(layout_path()) else {
-        return HashMap::new();
-    };
-    let Ok(file) = serde_json::from_slice::<LayoutFile>(&bytes) else {
-        return HashMap::new();
-    };
-    file.positions
-        .into_iter()
-        .map(|(k, v)| (k, (v[0], v[1])))
-        .collect()
-}
-
-fn load_layout_flags() -> (bool, bool) {
-    let Ok(bytes) = std::fs::read(layout_path()) else {
-        return (false, false);
-    };
-    serde_json::from_slice::<LayoutFile>(&bytes)
-        .map(|f| (f.auto_arrange, f.align_to_grid))
-        .unwrap_or((false, false))
+/// Missing or unreadable file = defaults.
+fn load_layout_file() -> LayoutFile {
+    std::fs::read(layout_path())
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<LayoutFile>(&bytes).ok())
+        .unwrap_or_default()
 }
 
 fn persist_layout(guard: &DesktopState) {
-    save_layout(&guard.positions, guard.auto_arrange, guard.align_to_grid);
-}
-
-fn save_layout(positions: &HashMap<String, (i32, i32)>, auto_arrange: bool, align_to_grid: bool) {
     let file = LayoutFile {
-        positions: positions
+        positions: guard
+            .positions
             .iter()
             .map(|(k, (x, y))| (k.clone(), [*x, *y]))
             .collect(),
-        auto_arrange,
-        align_to_grid,
+        auto_arrange: guard.auto_arrange,
+        align_to_grid: guard.align_to_grid,
+        icon_size: guard.metrics.icon,
+        icon_gap: guard.icon_gap,
+        show_this_pc: guard.show_this_pc,
+        show_recycle_bin: guard.show_recycle_bin,
+        show_user_files: guard.show_user_files,
+        show_network: guard.show_network,
+        system_accent: guard.system_accent,
     };
     let path = layout_path();
     if let Some(parent) = path.parent() {
@@ -903,7 +1760,7 @@ fn item_at(x: i32, y: i32) -> Option<DesktopItem> {
     // Topmost in z-paint order = last in list wins for overlap; walk reverse.
     for item in guard.items.iter().rev() {
         let (ix, iy) = item_position(&guard, item);
-        if x >= ix && x < ix + CELL_PX && y >= iy && y < iy + CELL_PX {
+        if x >= ix && x < ix + guard.metrics.cell_w && y >= iy && y < iy + guard.metrics.cell_h {
             return Some(item.clone());
         }
     }
@@ -921,6 +1778,8 @@ unsafe extern "system" fn desktop_wndproc(
             paint(hwnd);
             LRESULT(0)
         }
+        // paint() covers the whole client from the back buffer — skip the black erase flash.
+        WM_ERASEBKGND => LRESULT(1),
         WM_LBUTTONDOWN => {
             let x = (lparam.0 & 0xffff) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xffff) as i16 as i32;
@@ -947,6 +1806,25 @@ unsafe extern "system" fn desktop_wndproc(
             }
             LRESULT(0)
         }
+        WM_MOUSEWHEEL if wparam.0 & MK_CONTROL != 0 => {
+            // Ctrl+wheel resizes the icons in fine steps, as on Explorer's desktop (H1, H4).
+            let delta = ((wparam.0 >> 16) & 0xffff) as i16 as i32;
+            let total = WHEEL_ACCUM.load(Ordering::Relaxed) + delta;
+            WHEEL_ACCUM.store(total % WHEEL_DELTA, Ordering::Relaxed);
+            let notches = total / WHEEL_DELTA;
+            if notches != 0 {
+                step_icon_size(notches);
+            }
+            LRESULT(0)
+        }
+        WM_APP_ICON_SIZE => {
+            on_icon_size_request(hwnd);
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == ICON_RESIZE_TIMER => {
+            on_icon_resize_timer(hwnd);
+            LRESULT(0)
+        }
         WM_DROPFILES => {
             let hdrop = HDROP(wparam.0 as *mut core::ffi::c_void);
             on_drop_files(hdrop);
@@ -963,14 +1841,45 @@ unsafe extern "system" fn desktop_wndproc(
                         guard.selected.insert(item.path.clone());
                     }
                 }
+            } else {
+                // Background menu: drop the selection first, as Explorer does (F3.2).
+                let cleared = state()
+                    .lock()
+                    .map(|mut guard| {
+                        let had = !guard.selected.is_empty();
+                        guard.selected.clear();
+                        had
+                    })
+                    .unwrap_or(false);
+                if cleared {
+                    unsafe {
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                        let _ = UpdateWindow(hwnd);
+                    }
+                }
             }
-            show_context_menu(hwnd, hit.as_ref());
+            show_context_menu(hwnd, hit.as_ref(), (x, y));
+            LRESULT(0)
+        }
+        WM_KEYDOWN if wparam.0 == VK_F2.0 as usize => {
+            // F2 renames the single selected filesystem icon (F4.4).
+            let target = state().lock().ok().and_then(|guard| {
+                let mut selected = guard.selected.iter();
+                match (selected.next(), selected.next()) {
+                    (Some(path), None) => Some(path.clone()),
+                    _ => None,
+                }
+            });
+            if let Some(path) = target.filter(|path| !is_shell_namespace_path(path)) {
+                rename_item(hwnd, &path);
+            }
             LRESULT(0)
         }
         WM_DISPLAYCHANGE => {
             resize_to_virtual_screen(hwnd);
             update_work_client(hwnd);
             pin_desktop_zorder(hwnd);
+            WALLPAPER_GEN.fetch_add(1, Ordering::Relaxed);
             refresh_content(true);
             LRESULT(0)
         }
@@ -987,6 +1896,7 @@ unsafe extern "system" fn desktop_wndproc(
                 }
             }
             if allow {
+                reload_metrics();
                 update_work_client(hwnd);
                 refresh_content(true);
             }
@@ -998,6 +1908,7 @@ unsafe extern "system" fn desktop_wndproc(
             LRESULT(0)
         }
         WM_DESTROY => {
+            drop_paint_cache();
             if DESKTOP_HWND.load(Ordering::Relaxed) == hwnd.0 as isize {
                 DESKTOP_HWND.store(0, Ordering::Relaxed);
             }
@@ -1088,8 +1999,8 @@ fn on_mouse_move(hwnd: HWND, x: i32, y: i32) {
                 let cell = RECT {
                     left: ix,
                     top: iy,
-                    right: ix + CELL_PX,
-                    bottom: iy + CELL_PX,
+                    right: ix + guard.metrics.cell_w,
+                    bottom: iy + guard.metrics.cell_h,
                 };
                 if rects_intersect(&rect, &cell) {
                     guard.selected.insert(item.path.clone());
@@ -1097,7 +2008,7 @@ fn on_mouse_move(hwnd: HWND, x: i32, y: i32) {
             }
             dirty = true;
         } else if guard.drag.is_some() {
-            let (dx, dy, origins, work) = {
+            let (dx, dy, origins, grid) = {
                 let drag = guard.drag.as_mut().unwrap();
                 if !drag.moved {
                     let adx = (x - drag.start.0).abs();
@@ -1111,11 +2022,11 @@ fn on_mouse_move(hwnd: HWND, x: i32, y: i32) {
                     x - drag.start.0,
                     y - drag.start.1,
                     drag.origins.clone(),
-                    guard.work_client,
+                    guard.grid(),
                 )
             };
             for (key, (ox, oy)) in origins {
-                let pos = clamp_pos((ox + dx, oy + dy), &work);
+                let pos = clamp_pos((ox + dx, oy + dy), &grid);
                 guard.positions.insert(key, pos);
             }
             dirty = true;
@@ -1135,9 +2046,11 @@ fn on_lbutton_up(hwnd: HWND, _x: i32, _y: i32) {
     let mut save = false;
     if let Ok(mut guard) = state().lock() {
         guard.band = None;
+        let mut moved = HashSet::new();
         if let Some(drag) = guard.drag.take() {
             if drag.moved {
                 save = true;
+                moved = drag.origins.into_keys().collect();
             }
         }
         if guard.auto_arrange {
@@ -1145,7 +2058,7 @@ fn on_lbutton_up(hwnd: HWND, _x: i32, _y: i32) {
             pack_icons_to_grid(&mut guard, &items);
             save = true;
         } else if guard.align_to_grid && save {
-            snap_positions_to_grid(&mut guard);
+            snap_positions_to_grid(&mut guard, &moved);
         }
         if save {
             persist_layout(&guard);
@@ -1169,6 +2082,86 @@ fn rects_intersect(a: &RECT, b: &RECT) -> bool {
     a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top
 }
 
+/// Off-screen surfaces for flicker-free paint (F1.2). Owned by the desktop window thread.
+struct PaintCache {
+    w: i32,
+    h: i32,
+    /// Frame composed here, then one `BitBlt` to the window.
+    back: MemSurface,
+    /// Wallpaper already placed per monitor — re-rendered only when `WALLPAPER_GEN` moves.
+    wall: MemSurface,
+    wall_gen: u32,
+}
+
+struct MemSurface {
+    dc: HDC,
+    bitmap: HBITMAP,
+    old: HGDIOBJ,
+}
+
+impl MemSurface {
+    fn new(hdc: HDC, w: i32, h: i32) -> Option<Self> {
+        unsafe {
+            let dc = CreateCompatibleDC(Some(hdc));
+            if dc.is_invalid() {
+                return None;
+            }
+            let bitmap = CreateCompatibleBitmap(hdc, w, h);
+            if bitmap.is_invalid() {
+                let _ = DeleteDC(dc);
+                return None;
+            }
+            let old = SelectObject(dc, bitmap.into());
+            Some(Self { dc, bitmap, old })
+        }
+    }
+}
+
+impl Drop for MemSurface {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = SelectObject(self.dc, self.old);
+            let _ = DeleteObject(self.bitmap.into());
+            let _ = DeleteDC(self.dc);
+        }
+    }
+}
+
+thread_local! {
+    static PAINT_CACHE: std::cell::RefCell<Option<PaintCache>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+thread_local! {
+    /// Label font of the paint thread, tagged with the `METRICS_GEN` it was built for.
+    static LABEL_FONT: std::cell::Cell<Option<(u32, HFONT)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn drop_paint_cache() {
+    PAINT_CACHE.with(|cache| cache.borrow_mut().take());
+    if let Some((_, font)) = LABEL_FONT.take() {
+        unsafe {
+            let _ = DeleteObject(font.into());
+        }
+    }
+}
+
+fn label_font(logfont: &LOGFONTW) -> HFONT {
+    let metrics_gen = METRICS_GEN.load(Ordering::Relaxed);
+    if let Some((font_gen, font)) = LABEL_FONT.get() {
+        if font_gen == metrics_gen {
+            return font;
+        }
+        unsafe {
+            let _ = DeleteObject(font.into());
+        }
+    }
+    let font = unsafe { CreateFontIndirectW(logfont) };
+    LABEL_FONT.set(Some((metrics_gen, font)));
+    font
+}
+
 fn paint(hwnd: HWND) {
     unsafe {
         let mut ps = PAINTSTRUCT::default();
@@ -1178,95 +2171,248 @@ fn paint(hwnd: HWND) {
         let cw = (rc.right - rc.left).max(1);
         let ch = (rc.bottom - rc.top).max(1);
 
-        // Wallpaper: stretch independently onto each monitor (C2.5), not one stretch
-        // across the whole virtual desktop (which distorts / leaves gaps).
-        if let Ok(guard) = state().lock() {
-            if let Some((ww, wh, pixels)) = guard.wallpaper_bgra.as_ref() {
-                paint_wallpaper_per_monitor(hdc, *ww, *wh, pixels);
-            } else {
-                let brush = CreateSolidBrush(COLORREF(0x0020_2018));
-                let _ = FillRect(hdc, &rc, brush);
-                let _ = DeleteObject(brush.into());
+        // Double-buffer: wallpaper + icons go to a memory DC, the window gets one BitBlt.
+        let buffered = PAINT_CACHE.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            if slot.as_ref().is_some_and(|c| c.w != cw || c.h != ch) {
+                *slot = None;
             }
-        }
-        let _ = (cw, ch);
-
-        let _ = SetBkMode(hdc, TRANSPARENT);
-        let _ = SetTextColor(hdc, COLORREF(0x00FF_FFFF));
-
-        if let Ok(mut guard) = state().lock() {
-            let selected = guard.selected.clone();
-            let band = guard.band.as_ref().map(|b| norm_rect(b.origin, b.current));
-            let items: Vec<DesktopItem> = guard.items.clone();
-            for item in &items {
-                let (cx, cy) = item_position(&guard, item);
-                if selected.contains(&item.path) {
-                    draw_selection(hdc, cx, cy);
-                }
-                draw_item_icon(hdc, &mut guard, item, cx, cy);
-                let label = truncate_label(&item.name, 12);
-                let wide: Vec<u16> = label.encode_utf16().chain(std::iter::once(0)).collect();
-                let _ = TextOutW(hdc, cx, cy + ICON_PX + 4, &wide[..wide.len() - 1]);
+            if slot.is_none() {
+                let (Some(back), Some(wall)) =
+                    (MemSurface::new(hdc, cw, ch), MemSurface::new(hdc, cw, ch))
+                else {
+                    return false;
+                };
+                *slot = Some(PaintCache {
+                    w: cw,
+                    h: ch,
+                    back,
+                    wall,
+                    wall_gen: u32::MAX,
+                });
             }
-            if let Some(rect) = band {
-                draw_rubber_band(hdc, &rect);
+            let Some(cache) = slot.as_mut() else {
+                return false;
+            };
+            let wall_gen = WALLPAPER_GEN.load(Ordering::Relaxed);
+            if cache.wall_gen != wall_gen {
+                paint_background(cache.wall.dc, &rc);
+                cache.wall_gen = wall_gen;
             }
+            let _ = BitBlt(cache.back.dc, 0, 0, cw, ch, Some(cache.wall.dc), 0, 0, SRCCOPY);
+            paint_items(cache.back.dc);
+            let dirty = ps.rcPaint;
+            let _ = BitBlt(
+                hdc,
+                dirty.left,
+                dirty.top,
+                dirty.right - dirty.left,
+                dirty.bottom - dirty.top,
+                Some(cache.back.dc),
+                dirty.left,
+                dirty.top,
+                SRCCOPY,
+            );
+            true
+        });
+        if !buffered {
+            // No memory surface (GDI out of resources) — paint straight to the window.
+            paint_background(hdc, &rc);
+            paint_items(hdc);
         }
         let _ = EndPaint(hwnd, &ps);
     }
 }
 
-fn draw_rubber_band(hdc: HDC, rect: &RECT) {
+fn paint_background(hdc: HDC, rc: &RECT) {
+    let Ok(guard) = state().lock() else {
+        return;
+    };
     unsafe {
-        let brush = CreateSolidBrush(COLORREF(0x00AA_8844));
+        // Background colour first: it is the whole desktop in solid mode, the bars around a
+        // Fit / Center wallpaper, and the gaps where monitors do not tile the virtual screen.
+        let brush = CreateSolidBrush(guard.background);
+        let _ = FillRect(hdc, rc, brush);
+        let _ = DeleteObject(brush.into());
+    }
+    // Wallpaper: placed independently on each monitor (C2.5), not once across the whole
+    // virtual desktop (which distorts / leaves gaps) — unless the position is Span.
+    if let Some((ww, wh, pixels)) = guard.wallpaper_bgra.as_ref() {
+        paint_wallpaper_per_monitor(hdc, *ww, *wh, pixels, guard.wallpaper_fit);
+    }
+}
+
+fn paint_items(hdc: HDC) {
+    unsafe {
+        let _ = SetBkMode(hdc, TRANSPARENT);
+
+        if let Ok(mut guard) = state().lock() {
+            let metrics = guard.metrics;
+            let old_font = SelectObject(hdc, label_font(&metrics.font).into());
+            let selected = guard.selected.clone();
+            let band = guard.band.as_ref().map(|b| norm_rect(b.origin, b.current));
+            let accent = selection_color(guard.system_accent);
+            let items: Vec<DesktopItem> = guard.items.clone();
+            for item in &items {
+                let (cx, cy) = item_position(&guard, item);
+                if selected.contains(&item.path) {
+                    draw_selection(hdc, cx, cy, &metrics, accent);
+                }
+                draw_item_icon(hdc, &mut guard, item, cx, cy);
+                draw_label(hdc, &display_label(item), cx, cy, &metrics);
+            }
+            let _ = SelectObject(hdc, old_font);
+            if let Some(rect) = band {
+                draw_rubber_band(hdc, &rect, accent);
+            }
+        }
+    }
+}
+
+/// Title under the icon in the system icon font: centered, wrapped to `label_lines` with
+/// an end ellipsis. A dark outline + drop shadow goes first so white text stays readable
+/// on light wallpapers.
+fn draw_label(hdc: HDC, text: &str, x: i32, y: i32, metrics: &Metrics) {
+    const SHADOW: [(i32, i32); 5] = [(-1, 0), (1, 0), (0, -1), (0, 1), (1, 2)];
+    let mut wide: Vec<u16> = text.encode_utf16().collect();
+    if wide.is_empty() {
+        return;
+    }
+    let top = y + ICON_TOP_PX + metrics.icon + LABEL_GAP_PX;
+    let rect = RECT {
+        left: x + LABEL_SIDE_PX,
+        top,
+        right: x + metrics.cell_w - LABEL_SIDE_PX,
+        bottom: top + metrics.line_h * metrics.label_lines,
+    };
+    let format = if metrics.label_lines > 1 {
+        // DT_EDITCONTROL: no partial last line, so the ellipsis lands on line 2.
+        DT_CENTER | DT_NOPREFIX | DT_WORDBREAK | DT_EDITCONTROL | DT_END_ELLIPSIS
+    } else {
+        DT_CENTER | DT_NOPREFIX | DT_SINGLELINE | DT_END_ELLIPSIS
+    };
+    unsafe {
+        let _ = SetTextColor(hdc, COLORREF(0x0000_0000));
+        for (dx, dy) in SHADOW {
+            let mut shadow = RECT {
+                left: rect.left + dx,
+                top: rect.top + dy,
+                right: rect.right + dx,
+                bottom: rect.bottom + dy,
+            };
+            let _ = DrawTextW(hdc, &mut wide, &mut shadow, format);
+        }
+        let _ = SetTextColor(hdc, COLORREF(0x00FF_FFFF));
+        let mut rect = rect;
+        let _ = DrawTextW(hdc, &mut wide, &mut rect, format);
+    }
+}
+
+/// Selection accent (H4): the chrome blue, or the Windows accent when the user asked for it
+/// and DWM reports one.
+fn selection_color(system_accent: bool) -> COLORREF {
+    if !system_accent {
+        return CHROME_SELECTION;
+    }
+    let mut argb = 0u32;
+    let mut opaque = windows::core::BOOL(0);
+    match unsafe { DwmGetColorizationColor(&mut argb, &mut opaque) } {
+        Ok(()) => argb_to_colorref(argb),
+        Err(_) => CHROME_SELECTION,
+    }
+}
+
+/// `0xAARRGGBB` → `0x00BBGGRR`.
+fn argb_to_colorref(argb: u32) -> COLORREF {
+    COLORREF(((argb & 0xFF) << 16) | (argb & 0xFF00) | ((argb >> 16) & 0xFF))
+}
+
+/// Translucent accent wash with a solid 1 px frame — rubber band and selected cells.
+fn draw_accent_rect(hdc: HDC, rect: &RECT, color: COLORREF) {
+    let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    unsafe {
+        let mem = CreateCompatibleDC(Some(hdc));
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: 1,
+                biHeight: 1,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0 as u32,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+        if let Ok(dib) = CreateDIBSection(Some(hdc), &info, DIB_RGB_COLORS, &mut bits, None, 0) {
+            if !bits.is_null() {
+                // One opaque BGRA pixel; `SourceConstantAlpha` carries the translucency.
+                let pixel = [
+                    ((color.0 >> 16) & 0xFF) as u8,
+                    ((color.0 >> 8) & 0xFF) as u8,
+                    (color.0 & 0xFF) as u8,
+                    0xFF,
+                ];
+                std::ptr::copy_nonoverlapping(pixel.as_ptr(), bits as *mut u8, pixel.len());
+                let old = SelectObject(mem, dib.into());
+                let blend = BLENDFUNCTION {
+                    BlendOp: AC_SRC_OVER as u8,
+                    BlendFlags: 0,
+                    SourceConstantAlpha: SELECTION_FILL_ALPHA,
+                    AlphaFormat: 0,
+                };
+                let _ = AlphaBlend(hdc, rect.left, rect.top, w, h, mem, 0, 0, 1, 1, blend);
+                let _ = SelectObject(mem, old);
+            }
+            let _ = DeleteObject(dib.into());
+        }
+        let _ = DeleteDC(mem);
+        let brush = CreateSolidBrush(color);
         let _ = FrameRect(hdc, rect, brush);
         let _ = DeleteObject(brush.into());
     }
 }
 
-fn draw_selection(hdc: HDC, x: i32, y: i32) {
-    unsafe {
-        let rect = RECT {
-            left: x,
-            top: y,
-            right: x + CELL_PX - 4,
-            bottom: y + CELL_PX - 4,
-        };
-        let brush = CreateSolidBrush(COLORREF(0x00C0_A060));
-        let _ = FrameRect(hdc, &rect, brush);
-        let _ = DeleteObject(brush.into());
-    }
+fn draw_rubber_band(hdc: HDC, rect: &RECT, color: COLORREF) {
+    draw_accent_rect(hdc, rect, color);
 }
 
-fn paint_wallpaper_per_monitor(hdc: HDC, ww: i32, wh: i32, pixels: &[u8]) {
+fn draw_selection(hdc: HDC, x: i32, y: i32, metrics: &Metrics, color: COLORREF) {
+    let rect = RECT {
+        left: x,
+        top: y,
+        right: x + metrics.cell_w - 2,
+        bottom: y + metrics.cell_h - 2,
+    };
+    draw_accent_rect(hdc, &rect, color);
+}
+
+fn paint_wallpaper_per_monitor(hdc: HDC, ww: i32, wh: i32, pixels: &[u8], fit: WallpaperFit) {
     let virt_x = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
     let virt_y = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
     let monitors = crate::work_area::list_monitor_rects();
-    if monitors.is_empty() {
+    // Target areas in client coords: every monitor, or the whole virtual screen for Span.
+    let areas: Vec<(i32, i32, i32, i32)> = if fit == WallpaperFit::Span || monitors.is_empty() {
         let cw = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) }.max(1);
         let ch = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) }.max(1);
-        blit_bgra_rect(hdc, 0, 0, cw, ch, ww, wh, pixels);
-        return;
-    }
-    for mon in monitors {
-        let x = mon.left - virt_x;
-        let y = mon.top - virt_y;
-        let w = (mon.right - mon.left).max(1);
-        let h = (mon.bottom - mon.top).max(1);
-        blit_bgra_rect(hdc, x, y, w, h, ww, wh, pixels);
-    }
-}
-
-fn blit_bgra_rect(
-    hdc: HDC,
-    dx: i32,
-    dy: i32,
-    dw: i32,
-    dh: i32,
-    ww: i32,
-    wh: i32,
-    pixels: &[u8],
-) {
+        vec![(0, 0, cw, ch)]
+    } else {
+        monitors
+            .iter()
+            .map(|mon| {
+                (
+                    mon.left - virt_x,
+                    mon.top - virt_y,
+                    (mon.right - mon.left).max(1),
+                    (mon.bottom - mon.top).max(1),
+                )
+            })
+            .collect()
+    };
     unsafe {
         let mem = CreateCompatibleDC(Some(hdc));
         let info = BITMAPINFO {
@@ -1292,7 +2438,20 @@ fn blit_bgra_rect(
                 );
             }
             let old = SelectObject(mem, dib.into());
-            let _ = StretchBlt(hdc, dx, dy, dw, dh, Some(mem), 0, 0, ww, wh, SRCCOPY);
+            // HALFTONE averages on downscale (the default mode drops rows / columns); the
+            // result is cached in the wallpaper layer, so the cost is paid once per change.
+            let _ = SetStretchBltMode(hdc, HALFTONE);
+            let _ = SetBrushOrgEx(hdc, 0, 0, None);
+            for (x, y, w, h) in areas {
+                if fit == WallpaperFit::Tile {
+                    tile_wallpaper(hdc, mem, (x, y, w, h), ww, wh);
+                    continue;
+                }
+                let place = personalization::placement(fit, ww, wh, w, h);
+                let (sx, sy, sw, sh) = place.src;
+                let (dx, dy, dw, dh) = place.dst;
+                let _ = StretchBlt(hdc, x + dx, y + dy, dw, dh, Some(mem), sx, sy, sw, sh, SRCCOPY);
+            }
             let _ = SelectObject(mem, old);
             let _ = DeleteObject(dib.into());
         }
@@ -1300,19 +2459,49 @@ fn blit_bgra_rect(
     }
 }
 
+/// Repeat the unscaled image from the area's top-left, cut off at its right / bottom edge.
+fn tile_wallpaper(hdc: HDC, source: HDC, area: (i32, i32, i32, i32), ww: i32, wh: i32) {
+    let (x, y, w, h) = area;
+    if ww <= 0 || wh <= 0 {
+        return;
+    }
+    let mut ty = 0;
+    while ty < h {
+        let mut tx = 0;
+        while tx < w {
+            unsafe {
+                let _ = BitBlt(
+                    hdc,
+                    x + tx,
+                    y + ty,
+                    ww.min(w - tx),
+                    wh.min(h - ty),
+                    Some(source),
+                    0,
+                    0,
+                    SRCCOPY,
+                );
+            }
+            tx += ww;
+        }
+        ty += wh;
+    }
+}
+
 fn draw_item_icon(hdc: HDC, guard: &mut DesktopState, item: &DesktopItem, x: i32, y: i32) {
+    let px = guard.metrics.icon;
     let bgra = if let Some(cached) = guard.icon_bgra.get(&item.path) {
         cached.clone()
     } else {
-        let Some(rgba) = icons::rgba_from_path(&item.path, ICON_PX) else {
+        let Some(rgba) = icons::rgba_from_path(&item.path, px) else {
             return;
         };
-        let bgra = rgba_to_bgra_bottom_up(&rgba, ICON_PX, ICON_PX);
+        let bgra = rgba_to_bgra_bottom_up(&rgba, px, px);
         guard.icon_bgra.insert(item.path.clone(), bgra.clone());
         bgra
     };
-    let w = ICON_PX;
-    let h = ICON_PX;
+    let w = px;
+    let h = px;
     unsafe {
         let mem = CreateCompatibleDC(Some(hdc));
         let info = BITMAPINFO {
@@ -1333,7 +2522,18 @@ fn draw_item_icon(hdc: HDC, guard: &mut DesktopState, item: &DesktopItem, x: i32
                 std::ptr::copy_nonoverlapping(bgra.as_ptr(), bits as *mut u8, bgra.len());
             }
             let old = SelectObject(mem, dib.into());
-            let _ = BitBlt(hdc, x + (CELL_PX - ICON_PX) / 2, y, w, h, Some(mem), 0, 0, SRCCOPY);
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: 255,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+            };
+            let dx = x + (guard.metrics.cell_w - px) / 2;
+            let dy = y + ICON_TOP_PX;
+            if !AlphaBlend(hdc, dx, dy, w, h, mem, 0, 0, w, h, blend).as_bool() {
+                // Fallback if msimg32 unavailable — may show black edges.
+                let _ = BitBlt(hdc, dx, dy, w, h, Some(mem), 0, 0, SRCCOPY);
+            }
             let _ = SelectObject(mem, old);
             let _ = DeleteObject(dib.into());
         }
@@ -1341,17 +2541,16 @@ fn draw_item_icon(hdc: HDC, guard: &mut DesktopState, item: &DesktopItem, x: i32
     }
 }
 
-fn truncate_label(name: &str, max_chars: usize) -> String {
-    let stem = Path::new(name)
+/// Icon title: files lose the extension, folders keep their full name («v1.2 release»).
+/// Fitting / ellipsis is `draw_label`'s job.
+fn display_label(item: &DesktopItem) -> String {
+    if item.is_dir {
+        return item.name.clone();
+    }
+    Path::new(&item.name)
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| name.to_string());
-    if stem.chars().count() <= max_chars {
-        stem
-    } else {
-        let t: String = stem.chars().take(max_chars.saturating_sub(1)).collect();
-        format!("{t}…")
-    }
+        .unwrap_or_else(|| item.name.clone())
 }
 
 fn append_menu_loc(
@@ -1367,39 +2566,269 @@ fn append_menu_loc(
     }
 }
 
-fn show_context_menu(hwnd: HWND, hit: Option<&DesktopItem>) {
+fn show_context_menu(hwnd: HWND, hit: Option<&DesktopItem>, at: (i32, i32)) {
     unsafe {
         let menu = match CreatePopupMenu() {
             Ok(m) => m,
             Err(_) => return,
         };
         let hit_path = hit.map(|i| i.path.clone());
-        let (auto_arrange, align_to_grid) = state()
+        let (auto_arrange, align_to_grid, icon_px) = state()
             .lock()
-            .map(|g| (g.auto_arrange, g.align_to_grid))
-            .unwrap_or((false, false));
-        if hit.is_some() {
-            append_menu_loc(menu, MF_STRING, CMD_OPEN as usize, "Відкрити", "Open");
-            append_menu_loc(menu, MF_STRING, CMD_RENAME as usize, "Перейменувати", "Rename");
-            append_menu_loc(menu, MF_STRING, CMD_DELETE as usize, "Видалити", "Delete");
-            append_menu_loc(menu, MF_STRING, CMD_PROPERTIES as usize, "Властивості", "Properties");
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        }
-        let paste_flags = if clipboard_has_files() {
-            MF_STRING
-        } else {
-            MF_STRING | MF_GRAYED
+            .map(|g| (g.auto_arrange, g.align_to_grid, g.metrics.icon))
+            .unwrap_or((false, false, DEFAULT_ICON_PX));
+
+        let folder = desktop_folder().unwrap_or_else(|| PathBuf::from("shell:Desktop"));
+        let selected: Vec<PathBuf> = state()
+            .lock()
+            .ok()
+            .map(|g| g.selected.iter().cloned().collect())
+            .unwrap_or_default();
+        // Item menu only for a right-clicked icon: the whole selection when the hit is part
+        // of it, else the hit alone. No hit → folder background menu (F3.2).
+        let shell_items: Vec<PathBuf> = match hit_path.as_ref() {
+            Some(path) if selected.contains(path) => selected,
+            Some(path) => vec![path.clone()],
+            None => Vec::new(),
         };
-        append_menu_loc(menu, paste_flags, CMD_PASTE as usize, "Вставити", "Paste");
-        append_menu_loc(menu, MF_STRING, CMD_REFRESH as usize, "Оновити", "Refresh");
-        let new_menu = CreatePopupMenu().ok();
-        if let Some(sub) = new_menu {
-            append_menu_loc(sub, MF_STRING, CMD_NEW_FOLDER as usize, "Тека", "Folder");
-            append_menu_loc(sub, MF_STRING, CMD_NEW_SHORTCUT as usize, "Ярлик", "Shortcut");
-            let new_w = loc::wide("Створити", "New");
-            let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, PCWSTR(new_w.as_ptr()));
+
+        let shell_ctx =
+            crate::shell_ops::fill_shell_context_menu(hwnd, menu, &folder, &shell_items);
+        let shell_ok = shell_ctx.is_some();
+        if !shell_ok {
+            // Fallback: minimal custom verbs when IContextMenu fails.
+            if let Some(item) = hit {
+                append_menu_loc(menu, MF_STRING, CMD_OPEN as usize, "Відкрити", "Open");
+                if !is_shell_namespace_item(item) {
+                    append_menu_loc(menu, MF_STRING, CMD_RENAME as usize, "Перейменувати", "Rename");
+                    append_menu_loc(menu, MF_STRING, CMD_DELETE as usize, "Видалити", "Delete");
+                }
+                append_menu_loc(
+                    menu,
+                    MF_STRING,
+                    CMD_PROPERTIES as usize,
+                    "Властивості",
+                    "Properties",
+                );
+            } else {
+                let paste_flags = if clipboard_has_files() {
+                    MF_STRING
+                } else {
+                    MF_STRING | MF_GRAYED
+                };
+                append_menu_loc(menu, paste_flags, CMD_PASTE as usize, "Вставити", "Paste");
+            }
         }
+        let labels = if shell_ok {
+            crate::shell_ops::menu_labels(menu)
+        } else {
+            Vec::new()
+        };
+        // Shell items LiteShell answers itself: `(shell id, LiteShell command)`.
+        let mut reroute: Vec<(u32, u32)> = Vec::new();
+        if hit.is_none() {
+            // Refresh / Sort / Align / settings are background-only — never on an icon (F3.2).
+            let (skip, dupes) = background_dedupe(&labels);
+            reroute = dupes;
+            append_background_items(menu, auto_arrange, align_to_grid, icon_px, &skip);
+            // New / Paste results land on the clicked cell (F4.2).
+            set_pending_place(Some(at));
+        } else if shell_ok && shell_items.len() == 1 && !is_shell_namespace_path(&shell_items[0]) {
+            // F4.4: without a DefView the shell's own Rename has nothing to put into edit
+            // mode (and is usually absent — only PowerRename shows). Always end up with one
+            // working Rename: take over the shell's item, or add ours.
+            match labels
+                .iter()
+                .find(|label| label.id != u32::MAX && is_rename_label(&label.text))
+            {
+                Some(label) => reroute.push((label.id, CMD_RENAME)),
+                None => insert_rename_item(menu, &labels),
+            }
+        }
+
+        let picked = crate::shell_ops::track_shell_menu(hwnd, menu, shell_ctx.as_ref());
+        let cmd = reroute
+            .iter()
+            .find(|(shell_id, _)| *shell_id == picked)
+            .map_or(picked, |(_, ours)| *ours);
+        let shell_cmd = cmd >= crate::shell_ops::SHELL_CMD_FIRST;
+        if hit.is_none()
+            && !shell_cmd
+            && !matches!(cmd, CMD_PASTE | CMD_NEW_FOLDER | CMD_NEW_SHORTCUT)
+        {
+            // Cancelled or a non-creating verb — nothing will arrive for the click point.
+            set_pending_place(None);
+        }
+        if shell_cmd {
+            if let Some(ctx) = shell_ctx.as_ref() {
+                crate::shell_ops::invoke_shell_command(
+                    ctx,
+                    hwnd,
+                    cmd - crate::shell_ops::SHELL_CMD_FIRST,
+                );
+            }
+        }
+        let _ = DestroyMenu(menu);
+        if shell_cmd {
+            // New / Paste / Delete done synchronously show up now; the rest on a sync tick.
+            refresh_content(true);
+            return;
+        }
+        if cmd == 0 {
+            return;
+        }
+        match cmd {
+            CMD_OPEN => {
+                if let Some(item) = hit {
+                    open_item(item);
+                }
+            }
+            CMD_DELETE => {
+                let paths: Vec<PathBuf> = state()
+                    .lock()
+                    .ok()
+                    .map(|g| g.selected.iter().cloned().collect())
+                    .unwrap_or_default();
+                let paths = if paths.is_empty() {
+                    hit_path.into_iter().collect()
+                } else {
+                    paths
+                };
+                let paths: Vec<PathBuf> = paths
+                    .into_iter()
+                    .filter(|p| !is_shell_namespace_path(p))
+                    .collect();
+                delete_items(hwnd, &paths);
+            }
+            CMD_RENAME => {
+                if let Some(path) = hit_path.as_ref() {
+                    if !is_shell_namespace_path(path) {
+                        rename_item(hwnd, path);
+                    }
+                }
+            }
+            CMD_PROPERTIES => {
+                if let Some(path) = hit_path.as_ref() {
+                    crate::shell_ops::show_properties(path);
+                }
+            }
+            _ => handle_command(cmd),
+        }
+    }
+}
+
+/// Exact Rename — not «PowerRename» / «Rename with …».
+fn is_rename_label(text: &str) -> bool {
+    text == "перейменувати" || text == "rename"
+}
+
+/// LiteShell Rename for an icon: right above the shell's Properties, else at the end.
+fn insert_rename_item(
+    menu: windows::Win32::UI::WindowsAndMessaging::HMENU,
+    labels: &[crate::shell_ops::MenuLabel],
+) {
+    let text = loc::wide("Перейменувати", "Rename");
+    let before = labels
+        .iter()
+        .rposition(|label| label.text == "властивості" || label.text == "properties");
+    unsafe {
+        match before {
+            Some(pos) => {
+                let _ = InsertMenuW(
+                    menu,
+                    pos as u32,
+                    MF_BYPOSITION | MF_STRING,
+                    CMD_RENAME as usize,
+                    PCWSTR(text.as_ptr()),
+                );
+            }
+            None => {
+                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+                let _ = AppendMenuW(menu, MF_STRING, CMD_RENAME as usize, PCWSTR(text.as_ptr()));
+            }
+        }
+    }
+}
+
+/// LiteShell background verbs the shell menu already carries (F4.5).
+#[derive(Default)]
+struct BackgroundSkip {
+    refresh: bool,
+    display: bool,
+    personalize: bool,
+    system: bool,
+}
+
+fn label_has_word(text: &str, prefixes: &[&str]) -> bool {
+    text.split(|c: char| !c.is_alphanumeric())
+        .any(|word| prefixes.iter().any(|prefix| word.starts_with(prefix)))
+}
+
+/// Which LiteShell background verbs duplicate shell items, plus `(shell id, LiteShell
+/// command)` pairs for the duplicates LiteShell must answer itself: the shell's Refresh
+/// has no DefView to refresh and its Display / Personalize go through `ms-settings:`,
+/// which is dead in sole-shell. Matching is by whole-word prefix so «Підсистема …» is
+/// not taken for «Система».
+fn background_dedupe(labels: &[crate::shell_ops::MenuLabel]) -> (BackgroundSkip, Vec<(u32, u32)>) {
+    let mut skip = BackgroundSkip::default();
+    let mut reroute = Vec::new();
+    for label in labels {
+        let text = label.text.as_str();
+        let ours = if text == "оновити" || text == "refresh" {
+            skip.refresh = true;
+            Some(CMD_REFRESH)
+        } else if label_has_word(text, &["екран", "display"]) {
+            skip.display = true;
+            Some(CMD_DISPLAY)
+        } else if label_has_word(text, &["персоналіз", "personali"]) {
+            skip.personalize = true;
+            Some(CMD_PERSONALIZE)
+        } else if label_has_word(text, &["систем", "system"]) {
+            // Unknown target — leave the shell item as is, just do not add a second one.
+            skip.system = true;
+            None
+        } else {
+            None
+        };
+        if let Some(ours) = ours {
+            if label.id != u32::MAX && label.id >= crate::shell_ops::SHELL_CMD_FIRST {
+                reroute.push((label.id, ours));
+            }
+        }
+    }
+    (skip, reroute)
+}
+
+/// LiteShell-only verbs of the desktop **background** menu (ids `< SHELL_CMD_FIRST`).
+/// View / Sort by / Refresh belong to Explorer's DefView, not to the folder background
+/// IContextMenu, so the shell menu normally lacks them (E6); whatever it does carry is
+/// left out via `skip` (F4.5).
+fn append_background_items(
+    menu: windows::Win32::UI::WindowsAndMessaging::HMENU,
+    auto_arrange: bool,
+    align_to_grid: bool,
+    icon_px: i32,
+    skip: &BackgroundSkip,
+) {
+    unsafe {
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        append_view_submenu(menu, icon_px);
+        if !skip.refresh {
+            append_menu_loc(menu, MF_STRING, CMD_REFRESH as usize, "Оновити", "Refresh");
+        }
+        // Auto arrange already keeps name order — nothing to sort.
+        let sort_flags = if auto_arrange {
+            MF_STRING | MF_GRAYED
+        } else {
+            MF_STRING
+        };
+        append_menu_loc(
+            menu,
+            sort_flags,
+            CMD_SORT_NAME as usize,
+            "Сортувати за іменем",
+            "Sort by name",
+        );
         let align_flags = if align_to_grid {
             MF_STRING | MF_CHECKED
         } else {
@@ -1424,70 +2853,84 @@ fn show_context_menu(hwnd: HWND, hit: Option<&DesktopItem>) {
             "Автоупорядкування значків",
             "Auto arrange icons",
         );
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        append_menu_loc(
-            menu,
-            MF_STRING,
-            CMD_DISPLAY as usize,
-            "Параметри екрана",
-            "Display settings",
-        );
-
-        let mut pt = POINT::default();
-        let _ = GetCursorPos(&mut pt);
-        let _ = SetForegroundWindow(hwnd);
-        let cmd = TrackPopupMenu(
-            menu,
-            TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_LEFTALIGN,
-            pt.x,
-            pt.y,
-            Some(0),
-            hwnd,
-            None,
-        )
-        .0 as u32;
-        // DestroyMenu on the root also tears down MF_POPUP children.
-        let _ = DestroyMenu(menu);
-        let _ = new_menu;
-        if cmd == 0 {
+        // Guaranteed settings entry points (sole-shell; shell menu may omit them).
+        if skip.display && skip.personalize && skip.system {
             return;
         }
-        match cmd {
-            CMD_OPEN => {
-                if let Some(item) = hit {
-                    open_item(item);
-                }
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        if !skip.display {
+            append_menu_loc(
+                menu,
+                MF_STRING,
+                CMD_DISPLAY as usize,
+                "Параметри екрана",
+                "Display settings",
+            );
+        }
+        if !skip.personalize {
+            append_menu_loc(
+                menu,
+                MF_STRING,
+                CMD_PERSONALIZE as usize,
+                "Персоналізація",
+                "Personalize",
+            );
+        }
+        if !skip.system {
+            append_menu_loc(menu, MF_STRING, CMD_SYSTEM as usize, "Система", "System");
+        }
+    }
+}
+
+/// «Вигляд» cascade: Large / Medium / Small presets, radio mark on the current size (H1).
+/// A size in between (Ctrl+wheel, Personalize slider) gets its own disabled, marked
+/// «Власний (N px)» row (H4). The submenu is owned by `menu` and goes away with it.
+fn append_view_submenu(menu: windows::Win32::UI::WindowsAndMessaging::HMENU, icon_px: i32) {
+    const LABELS: [(&str, &str); 3] = [
+        ("Дрібні значки", "Small icons"),
+        ("Звичайні значки", "Medium icons"),
+        ("Великі значки", "Large icons"),
+    ];
+    unsafe {
+        let Ok(view) = CreatePopupMenu() else {
+            return;
+        };
+        // Explorer order: largest first.
+        for (index, (uk, en)) in LABELS.iter().enumerate().rev() {
+            append_menu_loc(view, MF_STRING, CMD_VIEW_FIRST as usize + index, uk, en);
+        }
+        let checked = match ICON_SIZES.iter().position(|size| *size == icon_px) {
+            Some(index) => CMD_VIEW_FIRST + index as u32,
+            None => {
+                let text = loc::owned(
+                    format!("Власний ({icon_px} px)"),
+                    format!("Custom ({icon_px} px)"),
+                );
+                let text: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+                let _ = AppendMenuW(
+                    view,
+                    MF_STRING | MF_GRAYED,
+                    CMD_VIEW_CUSTOM as usize,
+                    PCWSTR(text.as_ptr()),
+                );
+                CMD_VIEW_CUSTOM
             }
-            CMD_DELETE => {
-                let paths: Vec<PathBuf> = state()
-                    .lock()
-                    .ok()
-                    .map(|g| g.selected.iter().cloned().collect())
-                    .unwrap_or_default();
-                let paths = if paths.is_empty() {
-                    hit_path.into_iter().collect()
-                } else {
-                    paths
-                };
-                delete_items(hwnd, &paths);
-            }
-            CMD_RENAME => {
-                if let Some(path) = hit_path.as_ref() {
-                    rename_item(hwnd, path);
-                }
-            }
-            CMD_PROPERTIES => {
-                if let Some(path) = hit_path.as_ref() {
-                    let _ = taskbar::shell_execute_verb("properties", &path.to_string_lossy());
-                }
-            }
-            _ => handle_command(cmd),
+        };
+        let _ = CheckMenuRadioItem(view, CMD_VIEW_FIRST, CMD_VIEW_CUSTOM, checked, MF_BYCOMMAND.0);
+        let text = loc::wide("Вигляд", "View");
+        if AppendMenuW(menu, MF_POPUP, view.0 as usize, PCWSTR(text.as_ptr())).is_err() {
+            let _ = DestroyMenu(view);
         }
     }
 }
 
 fn handle_command(cmd: u32) {
     match cmd {
+        CMD_VIEW_FIRST..=CMD_VIEW_LAST => {
+            // A preset wins over a wheel request still waiting for its timer.
+            PENDING_ICON_PX.store(0, Ordering::Relaxed);
+            set_icon_size(ICON_SIZES[(cmd - CMD_VIEW_FIRST) as usize]);
+        }
         CMD_REFRESH => refresh_content(true),
         CMD_PASTE => paste_clipboard_files(),
         CMD_NEW_FOLDER => {
@@ -1503,9 +2946,10 @@ fn handle_command(cmd: u32) {
         CMD_NEW_SHORTCUT => create_new_shortcut(),
         CMD_ALIGN_GRID => toggle_align_to_grid(),
         CMD_AUTO_ARRANGE => toggle_auto_arrange(),
-        CMD_DISPLAY => {
-            let _ = taskbar::shell_execute_open("ms-settings:display");
-        }
+        CMD_SORT_NAME => sort_by_name(),
+        CMD_DISPLAY => crate::shell_ops::open_display_settings(),
+        CMD_PERSONALIZE => crate::shell_ops::open_personalization_settings(),
+        CMD_SYSTEM => crate::shell_ops::open_system_settings(),
         _ => {}
     }
 }
@@ -1545,13 +2989,18 @@ fn paste_clipboard_files() {
 
 fn on_drop_files(hdrop: HDROP) {
     let paths = read_hdrop_paths(hdrop);
+    let mut pt = POINT::default();
     unsafe {
+        // Client coords of the drop — new icons land there (F4.2).
+        let _ = DragQueryPoint(hdrop, &mut pt);
         DragFinish(hdrop);
     }
     if paths.is_empty() {
         return;
     }
+    set_pending_place(Some((pt.x, pt.y)));
     copy_paths_onto_desktop(&paths, "drop");
+    set_pending_place(None);
 }
 
 fn copy_paths_onto_desktop(paths: &[PathBuf], via: &str) {
@@ -1715,6 +3164,17 @@ fn create_shell_link(lnk_path: &Path, target: &str) -> windows::core::Result<()>
 fn open_item(item: &DesktopItem) {
     let path = item.path.to_string_lossy();
     logutil::info(&format!("desktop B3: open {}", path));
+    if path.eq_ignore_ascii_case(SHELL_THIS_PC) {
+        taskbar::open_explorer_home();
+        return;
+    }
+    if path.eq_ignore_ascii_case(SHELL_USER_FILES) {
+        // The profile folder itself — a real path every folder opener understands.
+        if let Some(home) = std::env::var_os("USERPROFILE") {
+            let _ = taskbar::shell_execute_open(&home.to_string_lossy());
+            return;
+        }
+    }
     let _ = taskbar::shell_execute_open(&path);
 }
 
@@ -1795,78 +3255,21 @@ fn delete_items(owner: HWND, paths: &[PathBuf]) {
 }
 
 fn rename_item(owner: HWND, path: &Path) {
-    let current = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let Some(new_name) = prompt_rename(owner, &current) else {
+    let Some(dest) = crate::shell_ops::rename_path(Some(owner), path) else {
         return;
     };
-    let new_name = new_name.trim();
-    if new_name.is_empty() || new_name == current {
-        return;
-    }
-    if new_name.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|']) {
-        logutil::info("desktop B3: rename rejected — invalid characters");
-        return;
-    }
-    let Some(parent) = path.parent() else {
-        return;
-    };
-    let dest = parent.join(new_name);
-    if dest.exists() {
-        logutil::info(&format!(
-            "desktop B3: rename aborted — exists {}",
-            dest.display()
-        ));
-        return;
-    }
-    match std::fs::rename(path, &dest) {
-        Ok(()) => {
-            if let Ok(mut guard) = state().lock() {
-                if let Some(pos) = guard.positions.remove(&path.to_string_lossy().to_string()) {
-                    guard
-                        .positions
-                        .insert(dest.to_string_lossy().into_owned(), pos);
-                    persist_layout(&guard);
-                }
-            }
-            logutil::info(&format!(
-                "desktop B3: renamed {} → {}",
-                path.display(),
-                dest.display()
-            ));
-            refresh_content(true);
+    if let Ok(mut guard) = state().lock() {
+        if let Some(pos) = guard.positions.remove(&path.to_string_lossy().to_string()) {
+            guard
+                .positions
+                .insert(dest.to_string_lossy().into_owned(), pos);
+            persist_layout(&guard);
         }
-        Err(err) => logutil::info(&format!("desktop B3: rename failed: {err}")),
+        if guard.selected.remove(path) {
+            guard.selected.insert(dest.clone());
+        }
     }
-}
-
-/// Modal rename prompt (VB InputBox via PowerShell — no extra UI crate).
-fn prompt_rename(owner: HWND, current: &str) -> Option<String> {
-    let _ = owner;
-    let current_escaped = current.replace('\'', "''");
-    let prompt = loc::t("Нове імʼя:", "New name:").replace('\'', "''");
-    let title = loc::t("Перейменувати", "Rename").replace('\'', "''");
-    let ps = format!(
-        "Add-Type -AssemblyName Microsoft.VisualBasic; \
-         $r = [Microsoft.VisualBasic.Interaction]::InputBox('{prompt}','{title}','{current_escaped}'); \
-         if ($null -eq $r) {{ '' }} else {{ $r }}"
-    );
-    let output = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps])
-        .stdin(Stdio::null())
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if text.is_empty() {
-        None
-    } else {
-        Some(text)
-    }
+    refresh_content(true);
 }
 
 fn minimize_foreign_windows() {
@@ -1982,9 +3385,95 @@ mod tests {
     }
 
     #[test]
-    fn truncate_keeps_short_names() {
-        assert_eq!(truncate_label("Notes.txt", 12), "Notes");
-        assert!(truncate_label("VeryLongDesktopShortcutName.lnk", 12).ends_with('…'));
+    fn label_drops_file_extension_only() {
+        let item = |name: &str, is_dir| DesktopItem {
+            path: PathBuf::from(name),
+            name: name.to_string(),
+            is_dir,
+        };
+        assert_eq!(display_label(&item("Notes.txt", false)), "Notes");
+        assert_eq!(
+            display_label(&item("VeryLongDesktopShortcutName.lnk", false)),
+            "VeryLongDesktopShortcutName"
+        );
+        assert_eq!(display_label(&item("v1.2 release", true)), "v1.2 release");
+    }
+
+    #[test]
+    fn icon_size_keeps_any_value_in_range() {
+        assert_eq!(normalize_icon_px(0), 48);
+        assert_eq!(normalize_icon_px(-5), 48);
+        assert_eq!(normalize_icon_px(32), 32);
+        assert_eq!(normalize_icon_px(50), 50);
+        assert_eq!(normalize_icon_px(256), 256);
+        assert_eq!(normalize_icon_px(7), MIN_ICON_PX);
+        assert_eq!(normalize_icon_px(4000), MAX_ICON_PX);
+    }
+
+    #[test]
+    fn wheel_steps_four_px_and_stops_at_the_ends() {
+        assert_eq!(wheel_icon_px(48, 1), 52);
+        assert_eq!(wheel_icon_px(48, -1), 44);
+        assert_eq!(wheel_icon_px(50, 3), 62);
+        assert_eq!(wheel_icon_px(18, -1), MIN_ICON_PX);
+        assert_eq!(wheel_icon_px(254, 1), MAX_ICON_PX);
+        assert_eq!(wheel_icon_px(MAX_ICON_PX, i32::MAX), MAX_ICON_PX);
+    }
+
+    #[test]
+    fn icon_gap_is_system_or_in_range() {
+        assert_eq!(normalize_icon_gap(0), 0);
+        assert_eq!(normalize_icon_gap(-3), 0);
+        assert_eq!(normalize_icon_gap(5), MIN_ICON_GAP_PX);
+        assert_eq!(normalize_icon_gap(60), 60);
+        assert_eq!(normalize_icon_gap(999), MAX_ICON_GAP_PX);
+    }
+
+    #[test]
+    fn selection_color_conversion() {
+        // chrome::COLOR_SELECTED #8ab4f8.
+        assert_eq!(argb_to_colorref(0xFF8A_B4F8), CHROME_SELECTION);
+        assert_eq!(selection_color(false), CHROME_SELECTION);
+    }
+
+    #[test]
+    fn layout_file_round_trips_view_settings() {
+        // An old file: namespace icons default to Explorer's This PC + Recycle Bin.
+        let old: LayoutFile = serde_json::from_str(r#"{"positions":{}}"#).unwrap();
+        assert!(old.show_this_pc && old.show_recycle_bin);
+        assert!(!old.show_user_files && !old.show_network && !old.system_accent);
+        assert_eq!(old.icon_gap, 0);
+        let file = LayoutFile {
+            icon_size: 68,
+            icon_gap: 40,
+            show_this_pc: false,
+            show_network: true,
+            system_accent: true,
+            ..Default::default()
+        };
+        let back: LayoutFile =
+            serde_json::from_str(&serde_json::to_string(&file).unwrap()).unwrap();
+        assert_eq!((back.icon_size, back.icon_gap), (68, 40));
+        assert!(!back.show_this_pc && back.show_network && back.system_accent);
+    }
+
+    #[test]
+    fn cell_grows_with_icon_and_fits_label() {
+        // Default ICONMETRICS: 75 px spacing for a 32 px icon → 43 px gap.
+        assert_eq!(cell_size(32, 43, 43, 30), (75, 76));
+        assert_eq!(cell_size(96, 43, 43, 30), (139, 140));
+        // Broken spacing: still wide enough for a label and tall enough for two lines.
+        let (w, h) = cell_size(48, -100, -100, 30);
+        assert_eq!(w, 48 + MIN_ICON_GAP_PX);
+        assert_eq!(h, ICON_TOP_PX + 48 + LABEL_GAP_PX + 30 + LABEL_BOTTOM_PX);
+    }
+
+    #[test]
+    fn layout_file_without_icon_size_loads() {
+        let file: LayoutFile =
+            serde_json::from_str(r#"{"positions":{"a":[1,2]},"auto_arrange":true}"#).unwrap();
+        assert_eq!(normalize_icon_px(file.icon_size), DEFAULT_ICON_PX);
+        assert!(file.auto_arrange);
     }
 
     #[test]
@@ -2002,14 +3491,91 @@ mod tests {
 
     #[test]
     fn clamp_keeps_inside_work() {
-        let work = RECT {
-            left: 10,
-            top: 20,
-            right: 400,
-            bottom: 300,
+        let grid = Grid {
+            work: RECT {
+                left: 10,
+                top: 20,
+                right: 400,
+                bottom: 300,
+            },
+            cell_w: CELL_W,
+            cell_h: CELL_H,
         };
-        let p = clamp_pos((-5, 1000), &work);
+        let p = clamp_pos((-5, 1000), &grid);
         assert_eq!(p.0, 10);
-        assert_eq!(p.1, 300 - CELL_PX);
+        assert_eq!(p.1, 300 - CELL_H);
+    }
+
+    const CELL_W: i32 = 90;
+    const CELL_H: i32 = 100;
+
+    fn grid_work() -> Grid {
+        // 4 columns × 3 rows.
+        Grid {
+            work: RECT {
+                left: 16,
+                top: 16,
+                right: 16 + CELL_W * 4,
+                bottom: 16 + CELL_H * 3,
+            },
+            cell_w: CELL_W,
+            cell_h: CELL_H,
+        }
+    }
+
+    #[test]
+    fn free_cell_skips_occupied_and_wraps() {
+        let work = grid_work();
+        let mut occupied = HashSet::new();
+        assert_eq!(free_cell_from(&work, &occupied, (0, 0)), (0, 0));
+        occupied.insert((0, 0));
+        occupied.insert((1, 0));
+        assert_eq!(free_cell_from(&work, &occupied, (0, 0)), (2, 0));
+        // Last cell taken → wraps to the first free one.
+        occupied.insert((3, 2));
+        assert_eq!(free_cell_from(&work, &occupied, (3, 2)), (2, 0));
+        // Row end → continues on the next row.
+        occupied.insert((3, 0));
+        assert_eq!(free_cell_from(&work, &occupied, (3, 0)), (0, 1));
+    }
+
+    #[test]
+    fn click_point_maps_to_containing_cell() {
+        let work = grid_work();
+        assert_eq!(cell_at_point((16 + CELL_W + 5, 16 + CELL_H * 2 + 70), &work), (1, 2));
+        assert_eq!(cell_at_point((0, 0), &work), (0, 0));
+        assert_eq!(cell_at_point((5000, 5000), &work), (3, 2));
+        assert_eq!(cell_pos((1, 2), &work), (16 + CELL_W, 16 + CELL_H * 2));
+    }
+
+    #[test]
+    fn background_dedupe_matches_whole_words() {
+        let label = |id: u32, text: &str| crate::shell_ops::MenuLabel {
+            id,
+            text: crate::shell_ops::normalize_menu_label(text),
+        };
+        let labels = vec![
+            label(101, "&Оновити"),
+            label(102, "Параметри &екрана"),
+            label(103, "Персоналізація"),
+            label(104, "Підсистема Windows для Linux"),
+        ];
+        let (skip, reroute) = background_dedupe(&labels);
+        assert!(skip.refresh && skip.display && skip.personalize);
+        assert!(!skip.system, "«Підсистема» is not «Система»");
+        assert_eq!(
+            reroute,
+            vec![(101, CMD_REFRESH), (102, CMD_DISPLAY), (103, CMD_PERSONALIZE)]
+        );
+        let (skip, reroute) = background_dedupe(&[label(105, "System")]);
+        assert!(skip.system && !skip.display && reroute.is_empty());
+    }
+
+    #[test]
+    fn rename_label_is_exact() {
+        assert!(is_rename_label("перейменувати"));
+        assert!(is_rename_label("rename"));
+        assert!(!is_rename_label("powerrename"));
+        assert!(!is_rename_label("rename with powerrename"));
     }
 }

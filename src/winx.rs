@@ -40,7 +40,7 @@ pub fn launch(id: &str) {
         "apps" => taskbar::open_uri("ms-settings:appsfeatures"),
         "powercfg" => taskbar::open_uri("powercfg.cpl"),
         "eventvwr" => taskbar::open_uri("eventvwr.msc"),
-        "system" => taskbar::open_uri("ms-settings:about"),
+        "system" => crate::shell_ops::open_system_settings(),
         "devmgmt" => taskbar::open_uri("devmgmt.msc"),
         "ncpa" => taskbar::open_uri("ncpa.cpl"),
         "diskmgmt" => taskbar::open_uri("diskmgmt.msc"),
@@ -50,7 +50,7 @@ pub fn launch(id: &str) {
         }
         "terminal_admin" => taskbar::runas("wt.exe"),
         "taskmgr" => taskbar::open_uri("taskmgr"),
-        "settings" => taskbar::open_uri("ms-settings:"),
+        "settings" => crate::shell_ops::open_settings_home(),
         "explorer" => taskbar::open_uri("explorer"),
         "search" => taskbar::open_uri("ms-search:"),
         "run" => taskbar::open_uri("shell:::{2559a1f3-21d7-11d4-bdaf-00c04f79fbb0}"),

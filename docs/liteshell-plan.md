@@ -24,7 +24,8 @@ src/
   files.rs          # B4 Known Folders browser popout
   shell_swap.rs     # B0/B1 Winlogon Shell + host.cmd + exit 42
   explorer_bar.rs   # Cairo hide native taskbar
-  work_area.rs / slim_hosts.rs / cpl.rs / jumplist.rs / thumb_preview.rs
+  work_area.rs /   slim_hosts.rs / cpl.rs / jumplist.rs / thumb_preview.rs
+  startup_run.rs    # sole-shell: HK* Run + Startup folder (Explorer would do this)
   status.rs         # wlanapi SSID list, radio on/off, BT
   audio.rs          # IAudioEndpointVolume slider 0–100 + mute
   chrome.rs         # Chrome OS Flex tokens, TILE_SIZE_DIP 36, MDL2 glyphs
@@ -99,8 +100,8 @@ flowchart LR
 |---|---|---|---|
 | C1.1 | Panic: Settings / `panic.flag` → Progman **без logoff** (+ watchdog якщо не host.cmd) | rollback | [x] 2026-10-10 |
 | C1.2 | Panic: `scripts/restore-explorer-shell.ps1` (host exit 42 / Task Manager) | offline path | [x] той самий handoff |
-| C1.3 | Tray sole-shell: `owned=true` + `with_callback>0` (ПКМ Discord/Steam — spot-check) | B2 exit | [x] лог; spot-check UI |
-| C1.4 | Логін після reboot: лише LiteShell, стіл + бар, без другого taskbar | B1 exit | [~] було OK; re-check після reboot |
+| C1.3 | Tray sole-shell: `owned=true` + `with_callback>0` (ПКМ Discord/Steam — spot-check) | B2 exit; sole-shell Run/Startup via `startup_run` | [x] 2026-10-10; re-check після reboot |
+| C1.4 | Логін після reboot: лише LiteShell, стіл + бар, без другого taskbar | B1 exit | [x] 2026-10-10 (user re-check OK) |
 | C1.5 | Win+D / «Показати стіл»: hide popouts, FORCEMINIMIZE, лише бар | B3 | [x] код + prior fix |
 | C1.6 | Повторний `measure-shell-rss.ps1` на sole-shell після desktop+handoff | liteshell ~281; sum ~670 (hosts після panic) | [x] записано в b0 |
 
@@ -120,7 +121,7 @@ flowchart LR
 |---|---|---|---|
 | C3.1 | Hover thumbnail: **live** DWM content (не лише іконка) | show host first; GA_ROOT; skip cloaked; full-window thumb | [x] 2026-10-10; QA hover |
 | C3.2 | Візуальний polish hover-scale + Chrome OS dash | wave scale + ширший dash для FG вікна | [x] 2026-10-10 |
-| C3.3 | Folder-on-bar 2×2 | **зроблено** (`launcher_folders`); лиш візуальний QA | [~] |
+| C3.3 | Folder-on-bar 2×2 | `launcher_folders` + unit tests; daily visual OK | [x] 2026-10-10 |
 | C3.4 | Overlay icons на плитках (#18) | **blocked** — немає read API чужих SetOverlayIcon | skip / later |
 | C3.5 | Повний write `ICustomDestinationList` | out of scope; RemoveDestination є | skip |
 
@@ -132,7 +133,7 @@ flowchart LR
 | C4.2 | Thin `explorer.exe` після «У Explorer» не піднімає Progman | `/n` + `after_thin_explorer_launch` reclaim ticks | [x] 2026-10-10 |
 | C4.3 | `ShellHost` ~70 MB лишається | soft-hide only; kill/rename — never | accept |
 | C4.4 | `slim_hosts` RegSetValueEx failures у логу | `KEY_WRITE` + status у логу | [x] 2026-10-10 |
-| C4.5 | Store / UWP каталог у Start | не в scope MVP | skip |
+| C4.5 | Store / UWP каталог у Start | superseded by **D10** AppsFolder | [x] via D10 |
 
 #### C5 — Інфра / якість
 
@@ -142,13 +143,101 @@ flowchart LR
 | C5.2 | Оновити `src/` дерево в шапці плану | [x] 2026-10-10 |
 | C5.3 | Fallback WinForms лише після зафіксованого блокера Rust | idle |
 
-**Зроблено 2026-10-10:** черга C майже закрита (C1.4 лишається reboot checklist у b1). **Далі після reboot:** пройти C1.4; інакше polish / C3.3 folder QA.
+**Зроблено 2026-10-10:** черга **C закрита**. Sole-shell: `startup_run` (SW_HIDE + 12s suppress main windows), tray overflow 5×cols + footer, `BAR_ICON_SIZE=28`.
+
+### D — Daily-use gaps (після C)
+
+| # | Що | Пріоритет | Статус |
+|---|---|---|---|
+| D1 | Автозапуск: не ховати UI (Docker/LM Studio) | high | [x] 2026-10-10 — лише `SW_HIDE` start, без EnumWindows suppress |
+| D2 | Tray overflow 5 cols / footer | high | [x] код; spot-check після reboot |
+| D3 | Pin/running icons 28 DIP / DPI | med | [x] код; spot-check DPI |
+| D7 | Win+N → системний Notification Center | high | [x] ReplayChord; календар — ЛКМ годинника |
+| D8 | Files: ПКМ Open / Rename / Delete / Properties | high | [x] `shell_ops` + Files context menu |
+| D9 | Wi‑Fi: пароль WPA2 для нових SSID | high | [x] InputBox → `WlanSetProfile` → connect |
+| D10 | Start: AppsFolder / UWP у пошуку | med | [x] `FOLDERID_AppsFolder` → група Apps |
+| D11 | Toast history popout (не лише Win+N) | med | [x] `UserNotificationListener` + fallback Win+N |
+| D12 | BT connect / pair / disconnect | med | [x] `BluetoothSetServiceState` / AuthenticateEx |
+| D4 | #18 overlay icons | blocked | немає read API |
+| D5 | Jump list write ICDL | skip | RemoveDestination достатньо |
+| D6 | C5.3 WinForms fallback | idle | лише якщо Rust blocker |
+
+**Зараз:** D / E / F закриті; G1 частково; **G2 відкладено**. Фокус — **H** (персоналізація столу).
+
+### E — Desktop / Explorer replacements (поточний фокус)
+
+| # | Що | Пріоритет | Статус |
+|---|---|---|---|
+| E1 | AlphaBlend іконки (без чорної рамки) | high | [x] код 2026-10-10 |
+| E2 | Display / Personalize / System fallbacks (не лише ms-settings) | high | [x] `shell_ops` + desktop RMB |
+| E3 | Namespace: Цей ПК + Кошик на столі + Properties | high | [x] код; spot-check Properties |
+| E4 | Desktop `IContextMenu` | high | [x] код; spot-check ПКМ |
+| E5 | Files `IContextMenu` + This PC у корені | high | [x] код 2026-10-11; spot-check ПКМ у Files |
+| E6 | Дрібні View/Sort gaps | med | [x] код 2026-10-11: Refresh + Sort by name (LiteShell-only); View/розмір іконок пропущено; spot-check ПКМ |
+| E7 | Spot-check reboot/tray + settings/This PC + F1–F4 daily | med | [x] 2026-10-11 (user OK після F4) |
+
+**E закрита** (код + user smoke). Поза E лишалось: інсталер, write ICDL, overlay icons (#18), WinForms → частково в **G**.
+
+### F — fixes
+
+| # | Що | Пріоритет | Статус |
+|---|---|---|---|
+| F1.1 | Settings launchers: реальна перевірка успіху, поза UI-потоком | high | [~] код 2026-10-11. Проби: у sole-shell packaged-активація мертва (`0x80040900` / 45 с), тож Personalize → класична сторінка, System → `msinfo32`, **Display — немає лаунчера** (MessageBox → закрито F2: власне вікно). Деталі: [desktop-shell-verbs.md](./desktop-shell-verbs.md#settings-launchers) |
+| F1.2 | Desktop flicker: double-buffer `paint()` + кеш шару шпалер | high | [x] 2026-10-11 user OK |
+| F1.3 | Start search: Enter/стрілки лише по видимих результатах, підсвітка, пошук у теках | med | [x] 2026-10-11 user OK |
+| F2.1–F2.2 | Власне вікно Display + wire-up | high | [x] 2026-10-11 user OK |
+| F2.3 | Масштаб / DPI (зміна) | low | skip / later — лише read-only рядок |
+| F3.1–F3.3 | ARW_HIDE + меню фон/іконка + IContextMenu2/3 New | high | [x] 2026-10-11 (New OK; minimize → F4.1) |
+| F4.1–F4.5 | Park iconic / New у клітинці / no stack / Win32 rename / dedupe меню | high | [x] 2026-10-11 user OK («Так, все є») |
+
+### G — Sole-shell apps + ship
+
+| # | Що | Пріоритет | Статус |
+|---|---|---|---|
+| G1 | Start Apps / UWP: запуск у sole-shell (не «Class not registered») | high | [~] full-trust OK; чисті UWP — MessageBox (немає immersive shell) |
+| G2 | Інсталер / portable layout | med | **відкладено** (зарано) — скрипти є в `scripts/`, не фокус |
+| G3 | Display scale change (розширення F2.3) | low | idle |
+| — | write ICDL / overlay #18 / WinForms | — | skip / blocked |
+
+### H — Desktop personalization (поточний фокус)
+
+Детальна матриця Windows↔LiteShell: [desktop-personalization.md](./desktop-personalization.md).
+
+| # | Що | Пріоритет | Статус |
+|---|---|---|---|
+| H0 | Gap-doc + план (ICONMETRICS, View sizes, wallpaper fit, Personalize UI) | high | [x] 2026-10-11 |
+| H1 | View: Small/Medium/Large + Ctrl+wheel; підписи з `ICONMETRICS` (шрифт/wrap/тінь); `CELL` від spacing | high | [~] код 2026-10-11 (`cargo check` + юніт-тести; наживо в sole-shell ще не перевірено). ПКМ → «Вигляд», `icon_size` у `desktop-layout.json`. Деталі: [desktop-personalization.md](./desktop-personalization.md#h1--зроблено) |
+| H2 | Власне вікно «Персоналізація»: шпалери + Fill/Fit/Stretch/Tile/Center (+ solid); замість бідного classic-only | high | [~] код 2026-10-11 (`cargo check` + юніт-тести `placement`; наживо в sole-shell ще не перевірено). `src/personalization.rs`; стіл малює за позицією + `COLOR_BACKGROUND`. Деталі: [desktop-personalization.md](./desktop-personalization.md#h2--зроблено) |
+| H3 | Desktop icon settings (які namespace-іконки) + accent selection | med | → folded into **H4** |
+| H4 | Chrome-style Personalize popout + гнучка кастомізація; Ctrl+wheel ±4 px (16…256) | high | [~] код 2026-10-11 (`cargo check` + юніт-тести; наживо в sole-shell ще не перевірено). `PopoutId::Personalize` замість Win32-вікна H2; розмір іконок 16…256 (колесо ±4 px, повзунок, 60 мс coalesce), проміжок, namespace-іконки, колір виділення — усе в `desktop-layout.json`. Display лишився Win32 — наступний на chrome. Деталі: [desktop-personalization.md](./desktop-personalization.md#h4--зроблено) |
+
+G1: проби наживо — `ShellExecute shell:AppsFolder\…!App` → `0x80040154`, `ActivateApplication` → 45 с / `0x80040900` (процес UWP стартує без вікна), thin `explorer.exe` → діалог помилки, `IContextMenu` з `IShellItem` → `E_NOINTERFACE`. Працює лише прямий запуск `Executable` з `AppxManifest.xml` для full-trust застосунків — `shell_ops::open_packaged_app`, усі `shell:AppsFolder\Family!App` ідуть через `open_special_uri`. UWP без immersive shell не відкрити; таблиця проб і ланцюг: [desktop-shell-verbs.md](./desktop-shell-verbs.md#packaged-apps-зі-start-g1).
+
+G1 smoke (після перезбирання й рестарту LiteShell): (1) Start → Apps → Блокнот / Paint / Фотографії / Термінал — вікно відкривається, Progman не зʼявляється, лог `shell_ops: app … via package exe …`; (2) той самий застосунок із пошуку — так само; (3) Калькулятор — через ~6 с повідомлення «застосунок UWP…», удруге — одразу; бар не зависає; (4) значки групи Apps на місці (шлях у каталозі тепер `shell:AppsFolder\<AUMID>`).
+
+H4 smoke (після перезбирання й рестарту LiteShell): (1) Ctrl+колесо над столом — іконки ростуть / меншають по 4 px плавно, без стрибків 32→48→96, зупиняються на 16 і 256; швидке прокручування не гальмує (лог `desktop H1: icon size N` не частіше ніж раз на ~60 мс); після рестарту розмір той самий; (2) ПКМ → «Вигляд»: на проміжному розмірі — неактивний позначений «Власний (N px)», пресети Дрібні / Звичайні / Великі працюють і позначаються; (3) ПКМ → «Персоналізація» — popout LiteShell у стилі «Налаштувань» (темна панель, заокруглені картки, сині пігулки), не Win32-вікно; лог `ui personalize popout`; повторний виклик піднімає той самий; Esc / «✕» закривають, клік по столу — ні; (4) «Огляд…» → JPG / PNG / BMP — стіл змінюється одразу, бар під час діалогу живий; пігулки розташування змінюють шпалери одразу (лог `personalization: apply … fit=…`); (5) «Суцільний колір» + зразок / «Інший колір…» — стіл одного кольору; назад на «Зображення» повертає останню картинку; (6) повзунок розміру тягнеться плавно, іконки встигають, число px збігається з «Вигляд»; «Як у системі» вимкнути → повзунок проміжку розсуває / стискає сітку; (7) чекбокси Цей ПК / Кошик / Файли користувача / Мережа додають і прибирають іконки одразу, після рестарту так само; «Файли користувача» відкриває профіль; (8) виділення іконок і гумка — синя рамка з напівпрозорою заливкою; «Акцент Windows» перемикає на системний колір; (9) файл, який не читається (WebP) — повідомлення внизу панелі, стіл не змінюється.
+
+H2 smoke (Win32-вікно замінено popout-ом H4 — пункти про «Застосувати» / OK неактуальні; після перезбирання й рестарту LiteShell): (1) ПКМ на порожньому місці столу → «Персоналізація» — одразу вікно LiteShell (не класична сторінка), лог `shell_ops: personalization via LiteShell window`; шлях, розташування й колір відповідають поточним; повторний виклик піднімає те саме вікно; (2) «Огляд…» → JPG / PNG / BMP → «Застосувати» — стіл змінюється одразу, лог `personalization: apply wallpaper=… fit=… ok=true`; після рестарту LiteShell те саме; (3) по черзі Заповнення / За розміром / Розтягнути / Плитка / По центру / Розширення з картинкою іншої пропорції, ніж монітор — обрізання по центру, смуги кольору фону, спотворення, повтор, 1:1, одна картинка на всі дисплеї; на двох моніторах кожен рахується окремо (крім Розширення); (4) «Вибрати колір…» → інший колір → «Застосувати» — смуги навколо «За розміром» / «По центру» того кольору; (5) «Суцільний колір» → «Застосувати» — стіл одного кольору, іконки й підписи на місці; назад на «Зображення» з тим самим шляхом працює, доки вікно відкрите; (6) файл, який не читається (наприклад WebP) — повідомлення у вікні, стіл не змінюється; (7) після panic-restore Explorer показує ті самі шпалери / позицію / колір.
+
+H1 smoke (після перезбирання й рестарту LiteShell): (1) ПКМ на порожньому місці → «Вигляд» → Великі / Звичайні / Дрібні значки — позначка на поточному, іконки й сітка змінюються одразу, не накладаються; лог `desktop H1: icon size 96 cell WxH`; після рестарту розмір той самий; (2) Ctrl+колесо над столом — вгору більші, вниз менші, зупиняється на Дрібних / Великих; колесо без Ctrl нічого не робить; (3) довга назва — два рядки по центру з «…», шрифт як у Explorer; тека «v1.2 release» показує повну назву; (4) світлі шпалери — білий підпис читається (темний контур); (5) «Автоупорядкування» / «Вирівнювати за сіткою» / створення в клітинці кліку працюють на кожному розмірі.
+
+F4 smoke: (1) згорнути вікно кнопкою бару, кнопкою заголовка і Win+↓ — внизу ліворуч нічого не лишається, клік по кнопці бару відновлює вікно на тому ж місці; лог `desktop F4: parked iconic hwnd=…`, на старті `desktop F4: minimized sweep (startup) parked=N`; вікно, запущене від адміністратора, може не переміститися (`ok=false`); (2) ПКМ посеред столу → Створити → Папку / Текстовий документ — іконка в клітинці кліку; Вставити кількох файлів — перший у клітинці, решта поруч, без накладання; після рестарту на місці; (3) «Вирівнювати за сіткою» увімкнено → перетягнути іконку на іншу — стає в сусідню вільну клітинку; (4) ПКМ на файлі → рівно один «Перейменувати» (не лише PowerRename) → вікно LiteShell без консолі, імʼя без розширення виділене, Enter / Esc працюють, іконка лишається на місці; F2 на виділеній іконці — те саме; Rename у Files і пароль Wi‑Fi — те саме вікно; (5) ПКМ на порожньому місці — немає двох «Параметри екрана» / «Персоналізація» / «Оновити»; пункти, що лишилися, відкривають вікно дисплея LiteShell / класичну персоналізацію.
+
+F3 smoke: (1) sole-shell: згорнути 2–3 вікна — внизу ліворуч немає заголовків-«пеньків», вікна відновлюються з бару; лог `desktop F3: ARW_HIDE=true iArrange 0x.. -> 0x..`; після panic-restore — `ARW_HIDE=false`, Explorer працює як звично; (2) ПКМ на іконці столу — тільки shell-пункти, без Refresh / Sort / Display…; ПКМ на порожньому місці знімає виділення й показує shell-пункти + блок LiteShell; ПКМ на невиділеній іконці при мультивиділенні — меню лише для неї; (3) ПКМ на порожньому місці столу та cwd у Files → «Створити» розгортається: Папку / Ярлик / зареєстровані ShellNew-типи, створення працює; «Надіслати» / «Відкрити за допомогою» на файлі теж заповнені; (4) лівий клік по рядку Files просто відкриває, без egui-меню.
+
+F2 smoke: (1) ПКМ столу → Display — вікно одразу, поточний режим виділено; повторний виклик піднімає те саме вікно; (2) інший режим → «Застосувати» → режим змінюється, відлік 15 с; «Зберегти» лишає (і після рестарту), «Повернути» / Esc / закриття / таймаут повертають попередній; (3) OK на поточному режимі просто закриває; (4) два монітори — список перемикається разом із комбо «Дисплей».
+
+F1.3 smoke: (1) Win+S → `кальк` / `КАЛЬК` → перша клітинка підсвічена, ↓/↑ рухають підсвітку, Enter запускає саме її; (2) порожній запит + Enter — нічого не запускається, а Enter у полі перейменування теки зберігає назву; (3) застосунок, перенесений у теку, знаходиться пошуком; прихований — ні (доки не «Показати приховані значки»).
+
+G2 smoke (після `cargo build --release`; перевірено лише в пісочниці з `-Root` у TEMP і підставним exe — на живому профілі ще ні): (1) `install-liteshell.ps1` → `bin\liteshell.exe` + `liteshell_tray_hook.dll`, ярлик LiteShell у Start Menu, HKCU Shell не змінився; повторний запуск — без помилок; (2) LiteShell запущений із `bin` → інсталер відмовляє з підказкою, з `-Force` зупиняє, оновлює й запускає знову (під host.cmd перезапуск робить сам host); (3) `-RegisterShell` → host.cmd вказує на `bin\liteshell.exe`, після sign-out/in стартує встановлена копія, panic restore (exit 42) працює як раніше; (4) `uninstall-liteshell.ps1 -WhatIf` показує план; без `-WhatIf` у sole-shell — Explorer/Progman повертається, Shell = `explorer.exe`, `bin`, host.cmd і ярлик зникли, `settings.json` / `desktop-layout.json` на місці; (5) `-PurgeData` прибирає всю теку.
+
+Відкрите → **H1 / H2 / H4 smoke наживо**, Display у chrome popout; G1 UWP без immersive shell; **G2 інсталер відкладено**.
 
 ### A. Панель керування (закрито як інкремент)
 
 1. [x] CPL hub: canonical `control.exe /name` (+ NotificationAreaIcons / Taskbar); власні Taskbar/мережа/звук у Settings / popouts.
 2. [x] Chrome OS folder-on-bar (drag → папка 2×2) — код + unit tests; візуальний QA → C3.2/C3.3.
-3. [~] Дрібні polish таскбару → перенесено в **C3**.
+3. [x] Дрібні polish таскбару → **C3** закрито.
 4. Недавні: read + RemoveDestination є; повний write ICDL — out of scope (C3.5).
 5. Fallback WinForms — C5.3.
 
@@ -220,7 +309,7 @@ flowchart LR
 
 **Exit:** типова tray-апка (Discord/Steam/etc.) показує меню ПКМ; corner pin працює.
 - [x] Sole-shell: власний `Shell_TrayWnd` + NIM_ADD `with_callback>0` / `owned=true` (лог 2026-10-10).
-- [ ] Ручна перевірка ПКМ Discord/Steam → **C1.3**.
+- [x] Ручна перевірка ПКМ Discord/Steam/Tailscale → **C1.3** (2026-10-10).
 
 #### B3 — Власний desktop
 

@@ -1,0 +1,19 @@
+
+> C:\Users\RedStiff\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-0.61.3\src\Windows\Win32\UI\Shell\mod.rs:6639:pub struct CMINVOKECOMMANDINFO {
+  C:\Users\RedStiff\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-0.61.3\src\Windows\Win32\UI\Shell\mod.rs:6640:    pub cbSize: u32,
+  C:\Users\RedStiff\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-0.61.3\src\Windows\Win32\UI\Shell\mod.rs:6641:    pub fMask: u32,
+  C:\Users\RedStiff\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-0.61.3\src\Windows\Win32\UI\Shell\mod.rs:6642:    pub hwnd: super::super::Foundation::HWND,
+  C:\Users\RedStiff\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-0.61.3\src\Windows\Win32\UI\Shell\mod.rs:6643:    pub lpVerb: windows_core::PCSTR,
+  C:\Users\RedStiff\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-0.61.3\src\Windows\Win32\UI\Shell\mod.rs:6644:    pub lpParameters: windows_core::PCSTR,
+  C:\Users\RedStiff\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-0.61.3\src\Windows\Win32\UI\Shell\mod.rs:6645:    pub lpDirectory: windows_core::PCSTR,
+  C:\Users\RedStiff\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-0.61.3\src\Windows\Win32\UI\Shell\mod.rs:6646:    pub nShow: i32,
+  C:\Users\RedStiff\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-0.61.3\src\Windows\Win32\UI\Shell\mod.rs:6647:    pub dwHotKey: u32,
+  C:\Users\RedStiff\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-0.61.3\src\Windows\Win32\UI\Shell\mod.rs:6648:    pub hIcon: super::super::Foundation::HANDLE,
+  C:\Users\RedStiff\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-0.61.3\src\Windows\Win32\UI\Shell\mod.rs:6649:}
+  C:\Users\RedStiff\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-0.61.3\src\Windows\Win32\UI\Shell\mod.rs:6650:#[repr(C)]
+  C:\Users\RedStiff\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-0.61.3\src\Windows\Win32\UI\Shell\mod.rs:6651:#[derive(Clone, Copy, Debug, Default, PartialEq)]
+  C:\Users\RedStiff\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-0.61.3\src\Windows\Win32\UI\Shell\mod.rs:6652:pub struct CMINVOKECOMMANDINFOEX {
+  C:\Users\RedStiff\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-0.61.3\src\Windows\Win32\UI\Shell\mod.rs:6653:    pub cbSize: u32,
+  C:\Users\RedStiff\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-0.61.3\src\Windows\Win32\UI\Shell\mod.rs:6654:    pub fMask: u32,
+  C:\Users\RedStiff\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-0.61.3\src\Windows\Win32\UI\Shell\mod.rs:6655:    pub hwnd: super::super::Foundation::HWND,
+

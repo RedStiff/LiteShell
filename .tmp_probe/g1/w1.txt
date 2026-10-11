@@ -1,0 +1,5 @@
+RESULT shellexec : ShellExecute ok  ( ms)
+elapsed_ms=59
+NEW WINDOWS:
+4917106|29224|#32770|Таблиця символ?в
+ShellWindow=1377790 Progman=0 Tray=0

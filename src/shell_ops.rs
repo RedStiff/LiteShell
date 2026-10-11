@@ -1,0 +1,1440 @@
+//! Shared filesystem shell ops (Recycle delete, rename prompt, properties, IContextMenu).
+//! Used by desktop and Files browser.
+
+use std::cell::RefCell;
+use std::os::windows::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::sync::{mpsc, Mutex};
+use std::time::{Duration, Instant};
+
+use windows::core::{w, Interface, BOOL, PCSTR, PCWSTR};
+use windows::Win32::Foundation::{
+    CloseHandle, HWND, LPARAM, LRESULT, POINT, PROPERTYKEY, RECT, STILL_ACTIVE, WPARAM,
+};
+use windows::Win32::UI::Shell::PropertiesSystem::PSGetPropertyKeyFromName;
+use windows::Win32::System::Threading::{
+    GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+};
+use windows::Win32::UI::Shell::Common::ITEMIDLIST;
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_LOCAL_SERVER,
+    COINIT_APARTMENTTHREADED,
+};
+use windows::Win32::Graphics::Gdi::{
+    CreateFontIndirectW, DeleteObject, GetMonitorInfoW, GetSysColorBrush, MonitorFromPoint,
+    COLOR_BTNFACE, DEFAULT_CHARSET, HBRUSH, HGDIOBJ, LOGFONTW, MONITORINFO,
+    MONITOR_DEFAULTTOPRIMARY,
+};
+use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForSystem};
+use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Shell::{
+    ApplicationActivationManager, IApplicationActivationManager, ILFree, SHBindToParent,
+    SHCreateItemFromParsingName, SHCreateShellItemArrayFromShellItem, SHFileOperationW,
+    SHParseDisplayName, AO_NONE, CMF_EXPLORE, CMF_NORMAL, CMINVOKECOMMANDINFO, FO_DELETE,
+    FOF_ALLOWUNDO, FOF_NOCONFIRMMKDIR, IContextMenu, IContextMenu2, IContextMenu3, IShellFolder,
+    IShellItem, IShellItem2, IShellItemArray, SHFILEOPSTRUCTW,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
+    DispatchMessageW, GetCursorPos, GetDlgItem, GetMenuItemCount, GetMenuItemID, GetMenuStringW,
+    GetMessageW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, IsDialogMessageW, IsWindow,
+    LoadCursorW, MessageBoxW, PostQuitMessage, RegisterClassW, SendMessageW, SetForegroundWindow,
+    SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, BS_DEFPUSHBUTTON, BS_PUSHBUTTON,
+    CS_DBLCLKS, ES_AUTOHSCROLL, HMENU, IDC_ARROW, IDYES, MB_ICONINFORMATION, MB_ICONWARNING,
+    MB_OK, MB_SETFOREGROUND, MB_YESNO, MF_BYPOSITION, MSG, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOW,
+    SW_SHOWNORMAL, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DRAWITEM, WM_INITMENUPOPUP, WM_MEASUREITEM, WM_MENUCHAR,
+    WM_SETFONT, WNDCLASSW, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_EX_CONTROLPARENT,
+    WS_EX_DLGMODALFRAME, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_SYSMENU,
+    WS_TABSTOP, WS_VISIBLE,
+};
+
+use crate::loc;
+use crate::logutil;
+use crate::taskbar;
+
+/// Shell verb IDs occupy this range inside the popup; LiteShell-only IDs stay below it.
+pub const SHELL_CMD_FIRST: u32 = 100;
+const SHELL_CMD_LAST: u32 = 0x7FFF;
+
+/// Move paths to the Recycle Bin after a Yes/No confirm.
+pub fn delete_to_recycle(owner: Option<HWND>, paths: &[PathBuf]) -> bool {
+    if paths.is_empty() {
+        return false;
+    }
+    let prompt = if paths.len() == 1 {
+        let name = paths[0]
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| paths[0].to_string_lossy().into_owned());
+        loc::owned(
+            format!("Перемістити «{name}» до Кошика?"),
+            format!("Move '{name}' to the Recycle Bin?"),
+        )
+    } else {
+        let n = paths.len();
+        loc::owned(
+            format!("Перемістити {n} елементів до Кошика?"),
+            format!("Move {n} items to the Recycle Bin?"),
+        )
+    };
+    let prompt_w: Vec<u16> = prompt.encode_utf16().chain(std::iter::once(0)).collect();
+    let title = loc::wide("LiteShell", "LiteShell");
+    let hwnd = owner.unwrap_or_default();
+    let answer = unsafe {
+        MessageBoxW(
+            Some(hwnd),
+            PCWSTR(prompt_w.as_ptr()),
+            PCWSTR(title.as_ptr()),
+            MB_YESNO | MB_ICONWARNING,
+        )
+    };
+    if answer != IDYES {
+        return false;
+    }
+    let mut from: Vec<u16> = Vec::new();
+    for path in paths {
+        from.extend(path.as_os_str().encode_wide());
+        from.push(0);
+    }
+    from.push(0);
+    let mut op = SHFILEOPSTRUCTW {
+        hwnd,
+        wFunc: FO_DELETE,
+        pFrom: PCWSTR(from.as_mut_ptr()),
+        pTo: PCWSTR::null(),
+        fFlags: FOF_ALLOWUNDO.0 as u16 | FOF_NOCONFIRMMKDIR.0 as u16,
+        fAnyOperationsAborted: BOOL(0),
+        hNameMappings: std::ptr::null_mut(),
+        lpszProgressTitle: PCWSTR::null(),
+    };
+    let result = unsafe { SHFileOperationW(&mut op) };
+    let ok = result == 0 && !op.fAnyOperationsAborted.as_bool();
+    if ok {
+        logutil::info(&format!("shell_ops: deleted {} item(s)", paths.len()));
+    } else {
+        logutil::info(&format!(
+            "shell_ops: delete failed count={} code={result}",
+            paths.len()
+        ));
+    }
+    ok
+}
+
+/// Prompt for a new name and rename `path` in place. Returns the new path on success.
+/// `owner` (a window of the calling thread) is disabled while the prompt is open.
+pub fn rename_path(owner: Option<HWND>, path: &Path) -> Option<PathBuf> {
+    let current = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let new_name = prompt_text_owned(
+        owner,
+        loc::t("Нове імʼя:", "New name:"),
+        loc::t("Перейменувати", "Rename"),
+        &current,
+    )?;
+    let new_name = new_name.trim();
+    if new_name.is_empty() || new_name == current {
+        return None;
+    }
+    if new_name.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|']) {
+        logutil::info("shell_ops: rename rejected — invalid characters");
+        return None;
+    }
+    let parent = path.parent()?;
+    let dest = parent.join(new_name);
+    if dest.exists() {
+        logutil::info(&format!(
+            "shell_ops: rename aborted — exists {}",
+            dest.display()
+        ));
+        return None;
+    }
+    match std::fs::rename(path, &dest) {
+        Ok(()) => {
+            logutil::info(&format!(
+                "shell_ops: renamed {} → {}",
+                path.display(),
+                dest.display()
+            ));
+            Some(dest)
+        }
+        Err(err) => {
+            logutil::info(&format!("shell_ops: rename failed: {err}"));
+            None
+        }
+    }
+}
+
+pub fn show_properties(path: &Path) {
+    taskbar::shell_execute_verb("properties", &path.to_string_lossy());
+}
+
+/// Settings (immersive control panel) AUMID — activated directly, no `ms-settings:` association.
+const SETTINGS_AUMID: &str =
+    "windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel";
+const SETTINGS_EXE: &str = r"%SystemRoot%\ImmersiveControlPanel\SystemSettings.exe";
+const SETTINGS_SCHEME: &str = "ms-settings:";
+/// A healthy immersive shell answers in ~1–2 s; without it the call blocks 45 s (0x80040900).
+const ACTIVATION_WAIT: Duration = Duration::from_secs(6);
+/// After a timed-out activation, skip straight to the classic fallbacks for this long.
+const ACTIVATION_RETRY: Duration = Duration::from_secs(600);
+const SETTINGS_EXE_SETTLE: Duration = Duration::from_secs(2);
+
+static ACTIVATION_DOWN: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Sole-shell: `ms-settings:` has no association (0x80070483) and packaged-app activation
+/// has no immersive shell to talk to. Runs off the UI thread — see [`open_settings_uri`].
+/// Display has no classic stand-in at all, so it skips the chain for LiteShell's own window.
+pub fn open_display_settings() {
+    logutil::info("shell_ops: display via LiteShell window");
+    crate::display_settings::open();
+}
+
+/// Personalization: LiteShell's chrome popout (H4) — the classic page is thin and
+/// `ms-settings:personalization` is dead in sole-shell.
+pub fn open_personalization_settings() {
+    logutil::info("shell_ops: personalization via LiteShell popout");
+    crate::personalization::open();
+}
+
+pub fn open_system_settings() {
+    spawn_settings("system", "ms-settings:about");
+}
+
+/// Settings home page (Win+X «Налаштування»).
+pub fn open_settings_home() {
+    spawn_settings("settings", SETTINGS_SCHEME);
+}
+
+/// Hook for `taskbar::open_uri`: every `ms-settings:` URI goes through the Settings chain,
+/// every packaged `shell:AppsFolder\Family!App` through [`open_packaged_app`].
+pub fn open_special_uri(uri: &str) -> bool {
+    if let Some(aumid) = packaged_aumid(uri) {
+        let (uri, aumid) = (uri.to_string(), aumid.to_string());
+        std::thread::spawn(move || {
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            }
+            open_packaged_app(&uri, &aumid);
+        });
+        return true;
+    }
+    if !has_prefix_ignore_case(uri, SETTINGS_SCHEME) {
+        return false;
+    }
+    let page = &uri[SETTINGS_SCHEME.len()..];
+    if page.eq_ignore_ascii_case("display") {
+        open_display_settings();
+        return true;
+    }
+    // Every `personalization*` page (background, colors, …) lands on the one popout.
+    if has_prefix_ignore_case(page, "personalization") {
+        open_personalization_settings();
+        return true;
+    }
+    spawn_settings(if page.is_empty() { "settings" } else { page }, uri);
+    true
+}
+
+fn has_prefix_ignore_case(text: &str, prefix: &str) -> bool {
+    text.get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+}
+
+fn settings_page(uri: &str) -> String {
+    uri.get(SETTINGS_SCHEME.len()..)
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+
+fn spawn_settings(label: &str, uri: &str) {
+    let (label, uri) = (label.to_string(), uri.to_string());
+    std::thread::spawn(move || {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        open_settings_uri(&label, &uri);
+    });
+}
+
+/// `page=` launch arguments for the pages LiteShell opens by name; other pages → Home.
+fn settings_page_args(page: &str) -> &'static [&'static str] {
+    match page {
+        "personalization" => &["page=SettingsPagePersonalization"],
+        "about" => &["page=SettingsPageAbout", "page=SettingsPageSystem"],
+        _ => &[""],
+    }
+}
+
+/// Win32 stand-ins that need no packaged-app activation: `(file, params, via thin explorer)`.
+fn classic_fallback(page: &str) -> Option<(&'static str, Option<&'static str>, bool)> {
+    Some(match page {
+        "" => ("explorer.exe", Some("shell:::{26EE0668-A00A-44D7-9371-BEB064C98683}"), true),
+        "personalization" => (
+            "explorer.exe",
+            Some("shell:::{ED834ED6-4B5A-4bfe-8F11-A626DCB6A921}"),
+            true,
+        ),
+        "about" => ("msinfo32.exe", None, false),
+        "sound" => ("mmsys.cpl", None, false),
+        "network-wifi" => ("ncpa.cpl", None, false),
+        "regionlanguage" => ("intl.cpl", None, false),
+        "powersleep" => ("powercfg.cpl", None, false),
+        "appsfeatures" => ("appwiz.cpl", None, false),
+        _ => return None,
+    })
+}
+
+/// Open a Settings page; a step counts only on real success:
+/// 1. `IApplicationActivationManager` (protocol, then `page=` args) — HRESULT + non-zero PID,
+///    time-boxed because it blocks 45 s when the immersive shell is absent;
+/// 2. `SystemSettings.exe` — PID still alive after [`SETTINGS_EXE_SETTLE`];
+/// 3. `ms-settings:` ShellExecute — only while activation answers (else ~45 s → 0x80070483);
+/// 4. classic Win32 stand-in, else a message box (nothing can show that page).
+fn open_settings_uri(label: &str, uri: &str) -> bool {
+    let page = settings_page(uri);
+    // False once activation timed out: the `ms-settings:` ShellExecute rides the same
+    // broken activation and blocks ~45 s before 0x80070483, so it is skipped as well.
+    let mut packaged = !activation_down();
+    if !packaged {
+        logutil::info(&format!(
+            "shell_ops: {label} — packaged activation unavailable, skipping to fallbacks"
+        ));
+    } else {
+        match activate_settings(label, uri, &page) {
+            Activation::Launched => return true,
+            Activation::TimedOut => packaged = false,
+            Activation::Failed => {
+                for args in settings_page_args(&page) {
+                    let params = (!args.is_empty()).then_some(*args);
+                    let Some(pid) = taskbar::open_cmd_pid(SETTINGS_EXE, params) else {
+                        continue;
+                    };
+                    std::thread::sleep(SETTINGS_EXE_SETTLE);
+                    if process_alive(pid) {
+                        logutil::info(&format!(
+                            "shell_ops: {label} via SystemSettings.exe {args} pid={pid}"
+                        ));
+                        return true;
+                    }
+                    logutil::info(&format!(
+                        "shell_ops: {label} SystemSettings.exe {args} pid={pid} exited — no UI"
+                    ));
+                }
+            }
+        }
+    }
+    if packaged && taskbar::open_uri_raw(uri) {
+        logutil::info(&format!("shell_ops: {label} via {uri}"));
+        return true;
+    }
+    if let Some((file, params, thin_explorer)) = classic_fallback(&page) {
+        if taskbar::open_cmd_checked(file, params) {
+            if thin_explorer {
+                crate::desktop::after_thin_explorer_launch();
+            }
+            logutil::info(&format!(
+                "shell_ops: {label} via classic {file} {}",
+                params.unwrap_or("")
+            ));
+            return true;
+        }
+    }
+    logutil::info(&format!("shell_ops: {label} — all launchers failed"));
+    let text = loc::wide(
+        "Не вдалося відкрити «Параметри Windows»: у режимі sole-shell застосунки Microsoft Store не активуються, а класичного відповідника цієї сторінки немає.",
+        "Windows Settings could not be opened: packaged apps cannot be activated in sole-shell mode and this page has no classic equivalent.",
+    );
+    let title = loc::wide("LiteShell", "LiteShell");
+    unsafe {
+        MessageBoxW(
+            None,
+            PCWSTR(text.as_ptr()),
+            PCWSTR(title.as_ptr()),
+            MB_OK | MB_ICONINFORMATION,
+        );
+    }
+    false
+}
+
+/// Parsing-name prefixes of the AppsFolder namespace (`catalog::apps_folder_launch_path`).
+const APPS_FOLDER_PREFIXES: [&str; 3] = [
+    "shell:AppsFolder\\",
+    "shell:::{4234d49b-0245-4df3-b780-3893943456e1}\\",
+    "::{4234d49b-0245-4df3-b780-3893943456e1}\\",
+];
+const FULL_TRUST_ENTRY: &str = "Windows.FullTrustApplication";
+
+/// `Family!AppId` of a packaged AppsFolder item. Unpackaged ids (`{KnownFolder}\app.exe`,
+/// `Microsoft.AutoGenerated.{…}`) return `None` — plain ShellExecute opens those in sole-shell.
+fn packaged_aumid(uri: &str) -> Option<&str> {
+    let id = APPS_FOLDER_PREFIXES
+        .iter()
+        .find(|prefix| has_prefix_ignore_case(uri, prefix))
+        .map(|prefix| &uri[prefix.len()..])?;
+    let (family, app) = id.split_once('!')?;
+    (!family.is_empty() && !app.is_empty() && !id.contains(['\\', '/'])).then_some(id)
+}
+
+/// `<Application>` of an `AppxManifest.xml`, see [`manifest_application`].
+#[derive(Debug, PartialEq)]
+struct ManifestApp {
+    /// Relative to the package root, `\`-separated.
+    executable: String,
+    /// Plain Win32 process: starts from its exe, no CoreWindow / immersive shell needed.
+    full_trust: bool,
+}
+
+/// Entry `app_id` of a package manifest; `None` if absent or it has no `Executable`.
+fn manifest_application(manifest: &str, app_id: &str) -> Option<ManifestApp> {
+    const OPEN: &str = "<Application";
+    let mut rest = manifest;
+    while let Some(start) = rest.find(OPEN) {
+        rest = &rest[start + OPEN.len()..];
+        // `<Applications>` shares the prefix.
+        if !rest.starts_with(char::is_whitespace) {
+            continue;
+        }
+        let tag = &rest[..rest.find('>')?];
+        if !xml_attr(tag, "Id").is_some_and(|id| id.eq_ignore_ascii_case(app_id)) {
+            continue;
+        }
+        let executable = xml_attr(tag, "Executable")?.replace('/', "\\");
+        if executable.is_empty() {
+            return None;
+        }
+        let full_trust = xml_attr(tag, "EntryPoint")
+            .is_some_and(|entry| entry.eq_ignore_ascii_case(FULL_TRUST_ENTRY))
+            || xml_attr(tag, "RuntimeBehavior").is_some_and(|behavior| {
+                behavior.eq_ignore_ascii_case("win32App")
+                    || behavior.eq_ignore_ascii_case("packagedClassicApp")
+            });
+        return Some(ManifestApp {
+            executable,
+            full_trust,
+        });
+    }
+    None
+}
+
+/// Value of attribute `name` (any namespace prefix) inside one start tag.
+fn xml_attr<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
+    let mut from = 0;
+    while let Some(found) = tag[from..].find(name) {
+        let at = from + found;
+        from = at + name.len();
+        let boundary = tag[..at]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_whitespace() || c == ':');
+        let Some(value) = tag[from..].trim_start().strip_prefix('=') else {
+            continue;
+        };
+        let value = value.trim_start();
+        let Some(quote) = value.chars().next().filter(|c| matches!(c, '"' | '\'')) else {
+            continue;
+        };
+        if boundary {
+            return value[1..].split(quote).next();
+        }
+    }
+    None
+}
+
+/// Package root of an AppsFolder item (`System.AppUserModel.PackageInstallPath`).
+fn package_install_path(uri: &str) -> Result<PathBuf, String> {
+    let uri_w = wide_null(uri);
+    unsafe {
+        let item: IShellItem2 = SHCreateItemFromParsingName(PCWSTR(uri_w.as_ptr()), None)
+            .map_err(|e| format!("SHCreateItemFromParsingName hr=0x{:08X}", e.code().0 as u32))?;
+        let mut key = PROPERTYKEY::default();
+        PSGetPropertyKeyFromName(w!("System.AppUserModel.PackageInstallPath"), &mut key)
+            .map_err(|e| format!("PSGetPropertyKeyFromName hr=0x{:08X}", e.code().0 as u32))?;
+        let raw = item
+            .GetString(&key)
+            .map_err(|e| format!("PackageInstallPath hr=0x{:08X}", e.code().0 as u32))?;
+        let path = raw.to_string().unwrap_or_default();
+        CoTaskMemFree(Some(raw.0 as *const core::ffi::c_void));
+        if path.is_empty() {
+            Err("PackageInstallPath empty".into())
+        } else {
+            Ok(PathBuf::from(path))
+        }
+    }
+}
+
+/// Executable of packaged app `aumid` and whether it is full-trust (Win32).
+fn packaged_app_exe(uri: &str, aumid: &str) -> Result<(PathBuf, bool), String> {
+    let root = package_install_path(uri)?;
+    let manifest_path = root.join("AppxManifest.xml");
+    let bytes = std::fs::read(&manifest_path)
+        .map_err(|e| format!("read {}: {e}", manifest_path.display()))?;
+    let app_id = aumid.split_once('!').map(|(_, app)| app).unwrap_or_default();
+    let app = manifest_application(&String::from_utf8_lossy(&bytes), app_id)
+        .ok_or_else(|| format!("no Application Id={app_id} in {}", manifest_path.display()))?;
+    Ok((root.join(&app.executable), app.full_trust))
+}
+
+/// Launch a packaged (Store / MSIX / UWP) app from `shell:AppsFolder\Family!App` (G1).
+/// Runs off the UI thread; a step counts only on real success:
+/// 1. plain ShellExecute — works under an Explorer shell; sole-shell fails fast with
+///    «Class not registered» (the AppsFolder execute handler lives in the shell process);
+/// 2. full-trust app (`Windows.FullTrustApplication` / `win32App`): start the package
+///    executable directly — needs no immersive shell;
+/// 3. UWP app: `ActivateApplication`, time-boxed like Settings (dead in sole-shell);
+/// 4. message box — a UWP app cannot show a window without the immersive shell.
+fn open_packaged_app(uri: &str, aumid: &str) -> bool {
+    if taskbar::open_uri_raw(uri) {
+        logutil::info(&format!("shell_ops: app {aumid} via ShellExecute"));
+        return true;
+    }
+    let full_trust = match packaged_app_exe(uri, aumid) {
+        Ok((exe, true)) => {
+            let exe = exe.to_string_lossy().into_owned();
+            if taskbar::open_cmd_checked(&exe, None) {
+                logutil::info(&format!("shell_ops: app {aumid} via package exe {exe}"));
+                return true;
+            }
+            logutil::info(&format!("shell_ops: app {aumid} package exe {exe} failed"));
+            true
+        }
+        Ok((exe, false)) => {
+            // Started directly, a UWP exe only leaves a windowless process behind.
+            logutil::info(&format!(
+                "shell_ops: app {aumid} is UWP ({}) — needs packaged activation",
+                exe.display()
+            ));
+            false
+        }
+        Err(err) => {
+            logutil::info(&format!("shell_ops: app {aumid} manifest lookup failed: {err}"));
+            false
+        }
+    };
+    if activation_down() {
+        logutil::info(&format!(
+            "shell_ops: app {aumid} — packaged activation unavailable, not retried"
+        ));
+    } else {
+        let aumid_t = aumid.to_string();
+        let launched = run_activation(aumid, move || {
+            match activate_application(&aumid_t, "") {
+                Ok(pid) => {
+                    logutil::info(&format!(
+                        "shell_ops: app {aumid_t} via ActivateApplication pid={pid}"
+                    ));
+                    true
+                }
+                Err(err) => {
+                    logutil::info(&format!(
+                        "shell_ops: app {aumid_t} ActivateApplication failed: {err}"
+                    ));
+                    false
+                }
+            }
+        });
+        if matches!(launched, Activation::Launched) {
+            return true;
+        }
+    }
+    logutil::info(&format!("shell_ops: app {aumid} — all launchers failed"));
+    let text = if full_trust {
+        loc::owned(
+            format!("Не вдалося запустити застосунок «{aumid}»."),
+            format!("The app '{aumid}' could not be started."),
+        )
+    } else {
+        loc::owned(
+            format!(
+                "Не вдалося запустити «{aumid}»: це застосунок UWP, а в режимі sole-shell (без оболонки Explorer) такі застосунки не активуються."
+            ),
+            format!(
+                "'{aumid}' could not be started: it is a UWP app, and UWP apps cannot be activated in sole-shell mode (no Explorer shell)."
+            ),
+        )
+    };
+    let text = wide_null(&text);
+    let title = loc::wide("LiteShell", "LiteShell");
+    unsafe {
+        MessageBoxW(
+            None,
+            PCWSTR(text.as_ptr()),
+            PCWSTR(title.as_ptr()),
+            MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND,
+        );
+    }
+    false
+}
+
+enum Activation {
+    Launched,
+    Failed,
+    TimedOut,
+}
+
+fn activation_down() -> bool {
+    ACTIVATION_DOWN
+        .lock()
+        .ok()
+        .and_then(|guard| *guard)
+        .is_some_and(|since| since.elapsed() < ACTIVATION_RETRY)
+}
+
+fn set_activation_down(down: bool) {
+    if let Ok(mut guard) = ACTIVATION_DOWN.lock() {
+        *guard = down.then(Instant::now);
+    }
+}
+
+fn activate_settings(label: &str, uri: &str, page: &str) -> Activation {
+    let (label_t, uri_t) = (label.to_string(), uri.to_string());
+    let pages = settings_page_args(page);
+    run_activation(label, move || {
+        let label = label_t.as_str();
+        let mut launched = false;
+        match activate_for_protocol(SETTINGS_AUMID, &uri_t) {
+            Ok(pid) => {
+                logutil::info(&format!(
+                    "shell_ops: {label} via ActivateForProtocol {uri_t} pid={pid}"
+                ));
+                launched = true;
+            }
+            Err(err) => logutil::info(&format!(
+                "shell_ops: {label} ActivateForProtocol {uri_t} failed: {err}"
+            )),
+        }
+        for args in pages {
+            if launched {
+                break;
+            }
+            match activate_application(SETTINGS_AUMID, args) {
+                Ok(pid) => {
+                    logutil::info(&format!(
+                        "shell_ops: {label} via ActivateApplication {args} pid={pid}"
+                    ));
+                    launched = true;
+                }
+                Err(err) => logutil::info(&format!(
+                    "shell_ops: {label} ActivateApplication {args} failed: {err}"
+                )),
+            }
+        }
+        launched
+    })
+}
+
+/// Runs the blocking activation `job` (`true` = launched) on a helper thread and waits
+/// [`ACTIVATION_WAIT`].
+fn run_activation(label: &str, job: impl FnOnce() -> bool + Send + 'static) -> Activation {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        let launched = job();
+        // Receiver gone = we already timed out; a late success means activation works again.
+        if tx.send(launched).is_err() && launched {
+            set_activation_down(false);
+        }
+    });
+    match rx.recv_timeout(ACTIVATION_WAIT) {
+        Ok(true) => Activation::Launched,
+        Ok(false) => Activation::Failed,
+        Err(_) => {
+            set_activation_down(true);
+            logutil::info(&format!(
+                "shell_ops: {label} activation gave no answer in {}s — immersive shell absent",
+                ACTIVATION_WAIT.as_secs()
+            ));
+            Activation::TimedOut
+        }
+    }
+}
+
+fn process_alive(pid: u32) -> bool {
+    unsafe {
+        let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return false;
+        };
+        let mut code = 0u32;
+        let ok = GetExitCodeProcess(handle, &mut code).is_ok();
+        let _ = CloseHandle(handle);
+        ok && code == STILL_ACTIVE.0 as u32
+    }
+}
+
+fn activation_manager() -> windows::core::Result<IApplicationActivationManager> {
+    unsafe { CoCreateInstance(&ApplicationActivationManager, None, CLSCTX_LOCAL_SERVER) }
+}
+
+/// `IApplicationActivationManager::ActivateApplication`; `Ok` only with a non-zero PID.
+/// Blocks up to 45 s without an immersive shell — never call it on a UI thread.
+fn activate_application(aumid: &str, args: &str) -> Result<u32, String> {
+    let aumid_w = wide_null(aumid);
+    let args_w = wide_null(args);
+    unsafe {
+        let manager = activation_manager().map_err(|e| format!("CoCreateInstance: {e}"))?;
+        let pid = manager
+            .ActivateApplication(PCWSTR(aumid_w.as_ptr()), PCWSTR(args_w.as_ptr()), AO_NONE)
+            .map_err(|e| format!("hr=0x{:08X}", e.code().0 as u32))?;
+        if pid == 0 {
+            Err("pid=0".into())
+        } else {
+            Ok(pid)
+        }
+    }
+}
+
+/// Deliver `uri` to the app as a protocol activation — no association lookup involved.
+fn activate_for_protocol(aumid: &str, uri: &str) -> Result<u32, String> {
+    let aumid_w = wide_null(aumid);
+    let uri_w = wide_null(uri);
+    unsafe {
+        let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(uri_w.as_ptr()), None)
+            .map_err(|e| format!("SHCreateItemFromParsingName hr=0x{:08X}", e.code().0 as u32))?;
+        let items: IShellItemArray = SHCreateShellItemArrayFromShellItem(&item)
+            .map_err(|e| format!("item array hr=0x{:08X}", e.code().0 as u32))?;
+        let manager = activation_manager().map_err(|e| format!("CoCreateInstance: {e}"))?;
+        let pid = manager
+            .ActivateForProtocol(PCWSTR(aumid_w.as_ptr()), &items)
+            .map_err(|e| format!("hr=0x{:08X}", e.code().0 as u32))?;
+        if pid == 0 {
+            Err("pid=0".into())
+        } else {
+            Ok(pid)
+        }
+    }
+}
+
+fn wide_null(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Show the native shell context menu for `items` in `folder`.
+/// Empty `items` → folder background menu (`CreateViewObject`).
+/// Returns the selected command id, `Ok(None)` if cancelled, `Err` if the menu could
+/// not be built (callers fall back to their own verbs).
+/// Shell verbs use ids in `[SHELL_CMD_FIRST, SHELL_CMD_LAST]`; caller may append
+/// LiteShell-only items with ids `< SHELL_CMD_FIRST` before calling
+/// [`track_shell_menu`] — or use this all-in-one helper.
+pub fn show_shell_context_menu(
+    owner: HWND,
+    folder: &Path,
+    items: &[PathBuf],
+) -> Result<Option<u32>, ()> {
+    unsafe {
+        let menu = CreatePopupMenu().map_err(|_| ())?;
+        let ctx = match build_context_menu(owner, folder, items) {
+            Ok(c) => c,
+            Err(err) => {
+                logutil::info(&format!("shell_ops: IContextMenu build failed: {err}"));
+                let _ = DestroyMenu(menu);
+                return Err(());
+            }
+        };
+        let hr = ctx.QueryContextMenu(
+            menu,
+            0,
+            SHELL_CMD_FIRST,
+            SHELL_CMD_LAST,
+            CMF_NORMAL | CMF_EXPLORE,
+        );
+        if hr.is_err() {
+            logutil::info(&format!(
+                "shell_ops: QueryContextMenu hr=0x{:08X}",
+                hr.0 as u32
+            ));
+            let _ = DestroyMenu(menu);
+            return Err(());
+        }
+        let cmd = track_shell_menu(owner, menu, Some(&ctx));
+        if (SHELL_CMD_FIRST..=SHELL_CMD_LAST).contains(&cmd) {
+            invoke_shell_command(&ctx, owner, cmd - SHELL_CMD_FIRST);
+        }
+        let _ = DestroyMenu(menu);
+        Ok((cmd != 0).then_some(cmd))
+    }
+}
+
+/// `IContextMenu3` / `IContextMenu2` of the menu being tracked on this thread (F3.3).
+#[derive(Clone)]
+struct MenuHost {
+    ctx3: Option<IContextMenu3>,
+    ctx2: Option<IContextMenu2>,
+}
+
+thread_local! {
+    static MENU_HOST: RefCell<Option<MenuHost>> = const { RefCell::new(None) };
+}
+
+const MENU_HOST_CLASS: PCWSTR = w!("LiteShellMenuHost");
+
+/// `TrackPopupMenu(TPM_RETURNCMD)` at the cursor; returns the chosen id (0 = cancelled).
+/// Uses a dedicated owner HWND whose WndProc forwards `WM_INITMENUPOPUP` / owner-draw
+/// messages to `IContextMenu2`/`IContextMenu3` — required for New / Send to cascades.
+/// `owner` is only used for foreground activation (may be an egui HWND).
+pub fn track_shell_menu(owner: HWND, menu: HMENU, ctx: Option<&IContextMenu>) -> u32 {
+    unsafe {
+        let host = ctx
+            .map(|ctx| MenuHost {
+                ctx3: ctx.cast::<IContextMenu3>().ok(),
+                ctx2: ctx.cast::<IContextMenu2>().ok(),
+            })
+            .filter(|host| host.ctx3.is_some() || host.ctx2.is_some());
+        let track_owner = ensure_menu_host().unwrap_or(owner);
+        let forwarding = host.is_some();
+        if forwarding {
+            MENU_HOST.with(|slot| *slot.borrow_mut() = host);
+        } else if ctx.is_some() {
+            logutil::info("shell_ops: no IContextMenu2/3 forwarding — cascades may be empty");
+        }
+        let mut pt = windows::Win32::Foundation::POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        if !owner.0.is_null() {
+            let _ = SetForegroundWindow(owner);
+        }
+        let cmd = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_LEFTALIGN,
+            pt.x,
+            pt.y,
+            Some(0),
+            track_owner,
+            None,
+        )
+        .0 as u32;
+        if forwarding {
+            let _ = MENU_HOST.with(|slot| slot.borrow_mut().take());
+        }
+        cmd
+    }
+}
+
+fn ensure_menu_host() -> Option<HWND> {
+    thread_local! {
+        static HOST: RefCell<Option<HWND>> = const { RefCell::new(None) };
+    }
+    HOST.with(|slot| {
+        if let Some(hwnd) = *slot.borrow() {
+            unsafe {
+                if IsWindow(Some(hwnd)).as_bool() {
+                    return Some(hwnd);
+                }
+            }
+        }
+        unsafe {
+            let instance = GetModuleHandleW(None).unwrap_or_default();
+            let wc = WNDCLASSW {
+                style: CS_DBLCLKS,
+                lpfnWndProc: Some(menu_host_wndproc),
+                hInstance: instance.into(),
+                hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+                hbrBackground: HBRUSH::default(),
+                lpszClassName: MENU_HOST_CLASS,
+                ..Default::default()
+            };
+            let _ = RegisterClassW(&wc);
+            let created = CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                MENU_HOST_CLASS,
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                Some(instance.into()),
+                None,
+            );
+            match created {
+                Ok(hwnd) if !hwnd.0.is_null() => {
+                    *slot.borrow_mut() = Some(hwnd);
+                    logutil::info(&format!("shell_ops: menu host hwnd={:?}", hwnd.0));
+                    Some(hwnd)
+                }
+                _ => {
+                    logutil::info("shell_ops: menu host CreateWindowExW failed");
+                    None
+                }
+            }
+        }
+    })
+}
+
+unsafe extern "system" fn menu_host_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    // WM_DRAWITEM / WM_MEASUREITEM with wParam != 0 come from controls, not menus.
+    let menu_msg = match msg {
+        WM_INITMENUPOPUP | WM_MENUCHAR => true,
+        WM_DRAWITEM | WM_MEASUREITEM => wparam.0 == 0,
+        _ => false,
+    };
+    if menu_msg {
+        if let Some(host) = MENU_HOST.with(|slot| slot.borrow().clone()) {
+            unsafe {
+                if let Some(ctx3) = host.ctx3 {
+                    let mut result = LRESULT(0);
+                    if ctx3
+                        .HandleMenuMsg2(msg, wparam, lparam, Some(&mut result))
+                        .is_ok()
+                    {
+                        return result;
+                    }
+                } else if let Some(ctx2) = host.ctx2 {
+                    if msg != WM_MENUCHAR && ctx2.HandleMenuMsg(msg, wparam, lparam).is_ok() {
+                        return LRESULT(if msg == WM_INITMENUPOPUP { 0 } else { 1 });
+                    }
+                }
+            }
+        }
+    }
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+/// Populate `menu` with shell verbs starting at [`SHELL_CMD_FIRST`].
+/// Returns the `IContextMenu` so the caller can show it with [`track_shell_menu`] and
+/// `InvokeCommand` afterwards.
+pub fn fill_shell_context_menu(
+    owner: HWND,
+    menu: HMENU,
+    folder: &Path,
+    items: &[PathBuf],
+) -> Option<IContextMenu> {
+    unsafe {
+        let ctx = build_context_menu(owner, folder, items).ok()?;
+        let hr = ctx.QueryContextMenu(
+            menu,
+            0,
+            SHELL_CMD_FIRST,
+            SHELL_CMD_LAST,
+            CMF_NORMAL | CMF_EXPLORE,
+        );
+        if hr.is_err() {
+            logutil::info(&format!(
+                "shell_ops: QueryContextMenu hr=0x{:08X}",
+                hr.0 as u32
+            ));
+            return None;
+        }
+        Some(ctx)
+    }
+}
+
+pub fn invoke_shell_command(ctx: &IContextMenu, owner: HWND, id_offset: u32) {
+    unsafe {
+        let info = CMINVOKECOMMANDINFO {
+            cbSize: std::mem::size_of::<CMINVOKECOMMANDINFO>() as u32,
+            fMask: 0,
+            hwnd: owner,
+            lpVerb: PCSTR((id_offset as usize) as *const u8),
+            lpParameters: PCSTR::null(),
+            lpDirectory: PCSTR::null(),
+            nShow: SW_SHOWNORMAL.0,
+            dwHotKey: 0,
+            hIcon: windows::Win32::Foundation::HANDLE::default(),
+        };
+        if let Err(err) = ctx.InvokeCommand(&info) {
+            logutil::info(&format!("shell_ops: InvokeCommand failed: {err}"));
+        }
+    }
+}
+
+fn build_context_menu(
+    owner: HWND,
+    folder: &Path,
+    items: &[PathBuf],
+) -> Result<IContextMenu, String> {
+    unsafe {
+        if items.is_empty() {
+            let desktop = windows::Win32::UI::Shell::SHGetDesktopFolder()
+                .map_err(|e| format!("SHGetDesktopFolder: {e}"))?;
+            let folder_pidl = parse_pidl(folder)?;
+            let folder_iface: IShellFolder = desktop.BindToObject(folder_pidl, None).map_err(|e| {
+                ILFree(Some(folder_pidl));
+                format!("BindToObject {}: {e}", folder.display())
+            })?;
+            ILFree(Some(folder_pidl));
+            return folder_iface
+                .CreateViewObject::<IContextMenu>(owner)
+                .map_err(|e| format!("CreateViewObject: {e}"));
+        }
+
+        // Relative PIDLs via SHBindToParent — works for FS paths and shell: namespace items.
+        let mut abs_pidls: Vec<*mut ITEMIDLIST> = Vec::new();
+        let mut child_ptrs: Vec<*const ITEMIDLIST> = Vec::new();
+        let mut parent_folder: Option<IShellFolder> = None;
+        for item in items {
+            match parse_pidl(item) {
+                Ok(abs) => {
+                    let mut child: *mut ITEMIDLIST = std::ptr::null_mut();
+                    match SHBindToParent::<IShellFolder>(abs, Some(&mut child as *mut _)) {
+                        Ok(parent) if !child.is_null() => {
+                            if parent_folder.is_none() {
+                                parent_folder = Some(parent);
+                            }
+                            child_ptrs.push(child);
+                            abs_pidls.push(abs);
+                        }
+                        _ => ILFree(Some(abs)),
+                    }
+                }
+                Err(err) => logutil::info(&format!("shell_ops: parse item: {err}")),
+            }
+        }
+        let Some(folder_iface) = parent_folder else {
+            for p in abs_pidls {
+                ILFree(Some(p));
+            }
+            return Err("no item PIDLs".into());
+        };
+        let result = folder_iface.GetUIObjectOf::<IContextMenu>(owner, &child_ptrs, None);
+        for p in abs_pidls {
+            ILFree(Some(p));
+        }
+        result.map_err(|e| format!("GetUIObjectOf: {e}"))
+    }
+}
+
+fn parse_pidl(path: &Path) -> Result<*mut ITEMIDLIST, String> {
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
+        SHParseDisplayName(PCWSTR(wide.as_ptr()), None, &mut pidl, 0, None)
+            .map_err(|e| format!("SHParseDisplayName {}: {e}", path.display()))?;
+        if pidl.is_null() {
+            Err(format!("null PIDL for {}", path.display()))
+        } else {
+            Ok(pidl)
+        }
+    }
+}
+
+/// One top-level item of a popup menu, see [`menu_labels`].
+pub struct MenuLabel {
+    /// Command id; `u32::MAX` for separators and submenus.
+    pub id: u32,
+    /// Normalized by [`normalize_menu_label`]; empty for separators / owner-draw items.
+    pub text: String,
+}
+
+/// Top-level items of `menu` in position order (index = menu position).
+pub fn menu_labels(menu: HMENU) -> Vec<MenuLabel> {
+    unsafe {
+        let count = GetMenuItemCount(Some(menu)).max(0);
+        (0..count)
+            .map(|pos| {
+                let mut buf = [0u16; 160];
+                let len = GetMenuStringW(menu, pos as u32, Some(&mut buf), MF_BYPOSITION);
+                let len = (len.max(0) as usize).min(buf.len());
+                MenuLabel {
+                    id: GetMenuItemID(menu, pos),
+                    text: normalize_menu_label(&String::from_utf16_lossy(&buf[..len])),
+                }
+            })
+            .collect()
+    }
+}
+
+/// Lower-case label without the `&` mnemonic, accelerator tail (`\tCtrl+V`) or ellipsis.
+pub fn normalize_menu_label(raw: &str) -> String {
+    raw.split('\t')
+        .next()
+        .unwrap_or("")
+        .replace('&', "")
+        .trim()
+        .trim_end_matches(['.', '…'])
+        .trim_end()
+        .to_lowercase()
+}
+
+const PROMPT_CLASS: PCWSTR = w!("LiteShellPrompt");
+// IDOK / IDCANCEL — `IsDialogMessageW` maps Enter / Esc to them.
+const PROMPT_ID_OK: i32 = 1;
+const PROMPT_ID_CANCEL: i32 = 2;
+const PROMPT_ID_EDIT: i32 = 100;
+const EM_SETSEL: u32 = 0x00B1;
+
+// Client layout at 96 DPI.
+const PROMPT_W: i32 = 360;
+const PROMPT_H: i32 = 112;
+const PROMPT_MARGIN: i32 = 12;
+
+struct PromptState {
+    active: bool,
+    done: bool,
+    result: Option<String>,
+    owner: Option<HWND>,
+}
+
+thread_local! {
+    // Never held across a Win32 call: focus moves and DestroyWindow re-enter the wndproc.
+    static PROMPT: RefCell<PromptState> = const {
+        RefCell::new(PromptState {
+            active: false,
+            done: false,
+            result: None,
+            owner: None,
+        })
+    };
+}
+
+/// Modal text prompt without an owner window, see [`prompt_text_owned`].
+pub fn prompt_text(prompt: &str, title: &str, default: &str) -> Option<String> {
+    prompt_text_owned(None, prompt, title, default)
+}
+
+/// Modal text prompt (F4.4): own Win32 window — label + EDIT + OK / Cancel, no console and
+/// no PowerShell. Runs a nested message loop on the calling thread; `owner` (if any) is
+/// disabled meanwhile. `None` = cancelled or empty input.
+pub fn prompt_text_owned(
+    owner: Option<HWND>,
+    prompt: &str,
+    title: &str,
+    default: &str,
+) -> Option<String> {
+    let owner = owner.filter(|h| !h.0.is_null());
+    let busy = PROMPT.with(|state| {
+        let mut state = state.borrow_mut();
+        if state.active {
+            return true;
+        }
+        *state = PromptState {
+            active: true,
+            done: false,
+            result: None,
+            owner,
+        };
+        false
+    });
+    if busy {
+        logutil::info("shell_ops: prompt already open on this thread");
+        return None;
+    }
+    unsafe {
+        let instance = GetModuleHandleW(None).unwrap_or_default();
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(prompt_wndproc),
+            hInstance: instance.into(),
+            lpszClassName: PROMPT_CLASS,
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            hbrBackground: GetSysColorBrush(COLOR_BTNFACE),
+            ..Default::default()
+        };
+        let _ = RegisterClassW(&wc);
+
+        let dpi = GetDpiForSystem().max(96) as i32;
+        let s = |v: i32| v * dpi / 96;
+        let style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
+        let ex_style = WS_EX_CONTROLPARENT | WS_EX_DLGMODALFRAME | WS_EX_TOPMOST;
+        let mut frame = RECT {
+            left: 0,
+            top: 0,
+            right: s(PROMPT_W),
+            bottom: s(PROMPT_H),
+        };
+        let _ = AdjustWindowRectExForDpi(&mut frame, style, false, ex_style, dpi as u32);
+        let caption = wide_null(&format!("{title} — LiteShell"));
+        let created = CreateWindowExW(
+            ex_style,
+            PROMPT_CLASS,
+            PCWSTR(caption.as_ptr()),
+            style,
+            0,
+            0,
+            frame.right - frame.left,
+            frame.bottom - frame.top,
+            owner,
+            None,
+            Some(instance.into()),
+            None,
+        );
+        let hwnd = match created {
+            Ok(hwnd) if !hwnd.0.is_null() => hwnd,
+            _ => {
+                logutil::info("shell_ops: prompt CreateWindowExW failed");
+                PROMPT.with(|state| state.borrow_mut().active = false);
+                return None;
+            }
+        };
+
+        let mut logfont = LOGFONTW {
+            lfHeight: -s(15),
+            lfWeight: 400,
+            lfCharSet: DEFAULT_CHARSET,
+            ..Default::default()
+        };
+        for (slot, unit) in logfont.lfFaceName.iter_mut().zip("Segoe UI".encode_utf16()) {
+            *slot = unit;
+        }
+        let font = CreateFontIndirectW(&logfont);
+        let child = |class: PCWSTR, text: &[u16], style: u32, ex: WINDOW_EX_STYLE, id: i32, rect: (i32, i32, i32, i32)| {
+            let ctl = CreateWindowExW(
+                ex,
+                class,
+                PCWSTR(text.as_ptr()),
+                WS_CHILD | WS_VISIBLE | WINDOW_STYLE(style),
+                s(rect.0),
+                s(rect.1),
+                s(rect.2),
+                s(rect.3),
+                Some(hwnd),
+                Some(HMENU(id as isize as *mut core::ffi::c_void)),
+                Some(instance.into()),
+                None,
+            )
+            .unwrap_or_default();
+            SendMessageW(ctl, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
+            ctl
+        };
+        let none = WINDOW_EX_STYLE(0);
+        let tab = WS_TABSTOP.0;
+        let width = PROMPT_W - 2 * PROMPT_MARGIN;
+        child(w!("STATIC"), &wide_null(prompt), 0, none, -1, (PROMPT_MARGIN, 12, width, 18));
+        let edit = child(
+            w!("EDIT"),
+            &wide_null(default),
+            tab | ES_AUTOHSCROLL as u32,
+            WS_EX_CLIENTEDGE,
+            PROMPT_ID_EDIT,
+            (PROMPT_MARGIN, 34, width, 24),
+        );
+        let button_y = PROMPT_H - PROMPT_MARGIN - 28;
+        let button_x = |slot: i32| PROMPT_W - PROMPT_MARGIN - 100 - (1 - slot) * 108;
+        child(
+            w!("BUTTON"),
+            &loc::wide("OK", "OK"),
+            tab | BS_DEFPUSHBUTTON as u32,
+            none,
+            PROMPT_ID_OK,
+            (button_x(0), button_y, 100, 28),
+        );
+        child(
+            w!("BUTTON"),
+            &loc::wide("Скасувати", "Cancel"),
+            tab | BS_PUSHBUTTON as u32,
+            none,
+            PROMPT_ID_CANCEL,
+            (button_x(1), button_y, 100, 28),
+        );
+        // Preselect the stem so typing replaces the name but keeps the extension.
+        let units = default.encode_utf16().count();
+        let stem = match default.rfind('.') {
+            Some(dot) if dot > 0 => default[..dot].encode_utf16().count(),
+            _ => units,
+        };
+        SendMessageW(edit, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(stem as isize)));
+
+        center_on_cursor_monitor(hwnd);
+        if let Some(owner) = owner {
+            let _ = EnableWindow(owner, false);
+        }
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetForegroundWindow(hwnd);
+        let _ = SetFocus(Some(edit));
+
+        let mut msg = MSG::default();
+        while !PROMPT.with(|state| state.borrow().done) {
+            let got = GetMessageW(&mut msg, None, 0, 0).0;
+            if got <= 0 {
+                // WM_QUIT belongs to the outer loop — close the prompt and pass it on.
+                finish_prompt(hwnd, None);
+                if got == 0 {
+                    PostQuitMessage(msg.wParam.0 as i32);
+                }
+                break;
+            }
+            if IsDialogMessageW(hwnd, &msg).as_bool() {
+                continue;
+            }
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        let _ = DeleteObject(HGDIOBJ(font.0));
+    }
+    let result = PROMPT.with(|state| {
+        let mut state = state.borrow_mut();
+        state.active = false;
+        state.owner = None;
+        state.result.take()
+    });
+    result.filter(|text| !text.is_empty())
+}
+
+/// Re-enable the owner first (so activation returns to it), then destroy the prompt.
+fn finish_prompt(hwnd: HWND, result: Option<String>) {
+    let owner = PROMPT.with(|state| {
+        let mut state = state.borrow_mut();
+        state.result = result;
+        state.owner.take()
+    });
+    unsafe {
+        if let Some(owner) = owner {
+            let _ = EnableWindow(owner, true);
+        }
+        if IsWindow(Some(hwnd)).as_bool() {
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+}
+
+unsafe extern "system" fn prompt_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_COMMAND => {
+            match (wparam.0 & 0xFFFF) as i32 {
+                PROMPT_ID_OK => {
+                    let text = unsafe {
+                        let edit = GetDlgItem(Some(hwnd), PROMPT_ID_EDIT).unwrap_or_default();
+                        let mut buf = vec![0u16; GetWindowTextLengthW(edit).max(0) as usize + 1];
+                        let len = GetWindowTextW(edit, &mut buf).max(0) as usize;
+                        String::from_utf16_lossy(&buf[..len])
+                    };
+                    finish_prompt(hwnd, Some(text));
+                }
+                PROMPT_ID_CANCEL => finish_prompt(hwnd, None),
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            finish_prompt(hwnd, None);
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            PROMPT.with(|state| state.borrow_mut().done = true);
+            LRESULT(0)
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+/// Centre on the work area of the monitor under the cursor.
+fn center_on_cursor_monitor(hwnd: HWND) {
+    unsafe {
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let mut window = RECT::default();
+        if !GetMonitorInfoW(MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY), &mut info).as_bool()
+            || GetWindowRect(hwnd, &mut window).is_err()
+        {
+            return;
+        }
+        let work = info.rcWork;
+        let x = work.left + ((work.right - work.left) - (window.right - window.left)) / 2;
+        let y = work.top + ((work.bottom - work.top) - (window.bottom - window.top)) / 2;
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            x.max(work.left),
+            y.max(work.top),
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn menu_label_normalized() {
+        assert_eq!(normalize_menu_label("Пере&йменувати"), "перейменувати");
+        assert_eq!(normalize_menu_label("&Paste\tCtrl+V"), "paste");
+        assert_eq!(normalize_menu_label("Display settings..."), "display settings");
+        assert_eq!(normalize_menu_label(""), "");
+    }
+
+    #[test]
+    fn packaged_aumid_from_apps_folder_path() {
+        assert_eq!(
+            packaged_aumid(r"shell:AppsFolder\Microsoft.Paint_8wekyb3d8bbwe!App"),
+            Some("Microsoft.Paint_8wekyb3d8bbwe!App")
+        );
+        assert_eq!(
+            packaged_aumid(r"SHELL:appsfolder\Claude_pzs8sxrjxfjjc!Claude"),
+            Some("Claude_pzs8sxrjxfjjc!Claude")
+        );
+        assert_eq!(
+            packaged_aumid(r"::{4234D49B-0245-4DF3-B780-3893943456E1}\Fam_x!App"),
+            Some("Fam_x!App")
+        );
+        // Unpackaged AppsFolder ids and everything else stay on plain ShellExecute.
+        assert_eq!(
+            packaged_aumid(r"shell:AppsFolder\{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\charmap.exe"),
+            None
+        );
+        assert_eq!(packaged_aumid(r"shell:AppsFolder\Microsoft.Windows.ControlPanel"), None);
+        assert_eq!(packaged_aumid(r"C:\Tools\run!me.exe"), None);
+        assert_eq!(packaged_aumid("ms-settings:display"), None);
+    }
+
+    #[test]
+    fn manifest_application_trust() {
+        let manifest = r#"<Package><Applications>
+            <Application Id="App" Executable="PaintApp/mspaint.exe" EntryPoint="Windows.FullTrustApplication">
+              <uap:VisualElements DisplayName="Paint" />
+            </Application>
+            <Application Id="Calc" Executable="CalculatorApp.exe" EntryPoint="Calculator.App" />
+            <Application Id="Copilot" Executable='proxy.exe' uap10:TrustLevel="mediumIL" uap10:RuntimeBehavior="win32App">
+            <Application Id="Backup" Executable="Backup.exe" EntryPoint="WindowsBackup.App" uap10:RuntimeBehavior="windowsApp" uap10:TrustLevel="mediumIL" />
+            <Application Id="Web" StartPage="index.html" />
+        </Applications></Package>"#;
+        let app = |id| manifest_application(manifest, id);
+        assert_eq!(
+            app("app"),
+            Some(ManifestApp {
+                executable: r"PaintApp\mspaint.exe".into(),
+                full_trust: true
+            })
+        );
+        assert_eq!(app("Calc").map(|a| a.full_trust), Some(false));
+        assert_eq!(
+            app("Copilot"),
+            Some(ManifestApp {
+                executable: "proxy.exe".into(),
+                full_trust: true
+            })
+        );
+        assert_eq!(app("Backup").map(|a| a.full_trust), Some(false));
+        assert_eq!(app("Web"), None);
+        assert_eq!(app("Missing"), None);
+    }
+
+    /// Live probe: `LITESHELL_G1_URI=shell:AppsFolder\…` → runs the real launch chain.
+    #[test]
+    #[ignore]
+    fn g1_live_launch() {
+        let uri = std::env::var("LITESHELL_G1_URI").expect("LITESHELL_G1_URI");
+        let aumid = packaged_aumid(&uri).expect("packaged AppsFolder path");
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        println!("resolved: {:?}", packaged_app_exe(&uri, aumid));
+        if std::env::var("LITESHELL_G1_RESOLVE_ONLY").is_err() {
+            println!("launched: {}", open_packaged_app(&uri, aumid));
+        }
+    }
+}

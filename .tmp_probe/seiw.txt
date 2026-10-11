@@ -1,0 +1,48 @@
+
+> C:\Users\RedStiff\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-0.61.3\src\Windows\Win32\UI\Shell\mod.rs:54264:pub struct SHELLEXECUTEINFOW {
+  C:\Users\RedStiff\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-0.61.3\src\Windows\Win32\UI\Shell\mod.rs:54265:    pub cbSize: u32,
+  C:\Users\RedStiff\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-0.61.3\src\Windows\Win32\UI\Shell\mod.rs:54266:    pub fMask: u32,
+  C:\Users\RedStiff\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-0.61.3\src\Windows\Win32\UI\Shell\mod.rs:54267:    pub hwnd: super::super::Foundation::HWND,
+  C:\Users\RedStiff\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-0.61.3\src\Windows\Win32\UI\Shell\mod.rs:54268:    pub lpVerb: windows_core::PCWSTR,
+  C:\Users\RedStiff\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-0.61.3\src\Windows\Win32\UI\Shell\mod.rs:54269:    pub lpFile: windows_core::PCWSTR,
+  C:\Users\RedStiff\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-0.61.3\src\Windows\Win32\UI\Shell\mod.rs:54270:    pub lpParameters: windows_core::PCWSTR,
+  C:\Users\RedStiff\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-0.61.3\src\Windows\Win32\UI\Shell\mod.rs:54271:    pub lpDirectory: windows_core::PCWSTR,
+  C:\Users\RedStiff\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-0.61.3\src\Windows\Win32\UI\Shell\mod.rs:54272:    pub nShow: i32,
+  C:\Users\RedStiff\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-0.61.3\src\Windows\Win32\UI\Shell\mod.rs:54273:    pub hInstApp: super::super::Foundation::HINSTANCE,
+  C:\Users\RedStiff\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-0.61.3\src\Windows\Win32\UI\Shell\mod.rs:54274:    pub lpIDList: *mut core::ffi::c_void,
+  C:\Users\RedStiff\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-0.61.3\src\Windows\Win32\UI\Shell\mod.rs:54275:    pub lpClass: windows_core::PCWSTR,
+  C:\Users\RedStiff\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-0.61.3\src\Windows\Win32\UI\Shell\mod.rs:54276:    pub hkeyClass: super::super::System::Registry::HKEY,
+  C:\Users\RedStiff\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-0.61.3\src\Windows\Win32\UI\Shell\mod.rs:54277:    pub dwHotKey: u32,
+  C:\Users\RedStiff\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-0.61.3\src\Windows\Win32\UI\Shell\mod.rs:54278:    pub Anonymous: SHELLEXECUTEINFOW_0,
+  C:\Users\RedStiff\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-0.61.3\src\Windows\Win32\UI\Shell\mod.rs:54279:    pub hProcess: super::super::Foundation::HANDLE,
+  C:\Users\RedStiff\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-0.61.3\src\Windows\Win32\UI\Shell\mod.rs:54280:}
+  C:\Users\RedStiff\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-0.61.3\src\Windows\Win32\UI\Shell\mod.rs:54281:#[cfg(target_arch = "x86")]
+  C:\Users\RedStiff\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-0.61.3\src\Windows\Win32\UI\Shell\mod.rs:54282:#[cfg(feature = "Win32_System_Registry")]
+  C:\Users\RedStiff\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-0.61.3\src\Windows\Win32\UI\Shell\mod.rs:54283:impl Default for SHELLEXECUTEINFOW {
+  C:\Users\RedStiff\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-0.61.3\src\Windows\Win32\UI\Shell\mod.rs:54284:    fn default() -> Self {
+  C:\Users\RedStiff\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-0.61.3\src\Windows\Win32\UI\Shell\mod.rs:54285:        unsafe { core::mem::zeroed() }
+  C:\Users\RedStiff\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-0.61.3\src\Windows\Win32\UI\Shell\mod.rs:54286:    }
+> C:\Users\RedStiff\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-0.61.3\src\Windows\Win32\UI\Shell\mod.rs:54307:pub struct SHELLEXECUTEINFOW {
+  C:\Users\RedStiff\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-0.61.3\src\Windows\Win32\UI\Shell\mod.rs:54308:    pub cbSize: u32,
+  C:\Users\RedStiff\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-0.61.3\src\Windows\Win32\UI\Shell\mod.rs:54309:    pub fMask: u32,
+  C:\Users\RedStiff\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-0.61.3\src\Windows\Win32\UI\Shell\mod.rs:54310:    pub hwnd: super::super::Foundation::HWND,
+  C:\Users\RedStiff\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-0.61.3\src\Windows\Win32\UI\Shell\mod.rs:54311:    pub lpVerb: windows_core::PCWSTR,
+  C:\Users\RedStiff\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-0.61.3\src\Windows\Win32\UI\Shell\mod.rs:54312:    pub lpFile: windows_core::PCWSTR,
+  C:\Users\RedStiff\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-0.61.3\src\Windows\Win32\UI\Shell\mod.rs:54313:    pub lpParameters: windows_core::PCWSTR,
+  C:\Users\RedStiff\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-0.61.3\src\Windows\Win32\UI\Shell\mod.rs:54314:    pub lpDirectory: windows_core::PCWSTR,
+  C:\Users\RedStiff\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-0.61.3\src\Windows\Win32\UI\Shell\mod.rs:54315:    pub nShow: i32,
+  C:\Users\RedStiff\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-0.61.3\src\Windows\Win32\UI\Shell\mod.rs:54316:    pub hInstApp: super::super::Foundation::HINSTANCE,
+  C:\Users\RedStiff\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-0.61.3\src\Windows\Win32\UI\Shell\mod.rs:54317:    pub lpIDList: *mut core::ffi::c_void,
+  C:\Users\RedStiff\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-0.61.3\src\Windows\Win32\UI\Shell\mod.rs:54318:    pub lpClass: windows_core::PCWSTR,
+  C:\Users\RedStiff\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-0.61.3\src\Windows\Win32\UI\Shell\mod.rs:54319:    pub hkeyClass: super::super::System::Registry::HKEY,
+  C:\Users\RedStiff\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-0.61.3\src\Windows\Win32\UI\Shell\mod.rs:54320:    pub dwHotKey: u32,
+  C:\Users\RedStiff\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-0.61.3\src\Windows\Win32\UI\Shell\mod.rs:54321:    pub Anonymous: SHELLEXECUTEINFOW_0,
+  C:\Users\RedStiff\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-0.61.3\src\Windows\Win32\UI\Shell\mod.rs:54322:    pub hProcess: super::super::Foundation::HANDLE,
+  C:\Users\RedStiff\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-0.61.3\src\Windows\Win32\UI\Shell\mod.rs:54323:}
+  C:\Users\RedStiff\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-0.61.3\src\Windows\Win32\UI\Shell\mod.rs:54324:#[cfg(any(target_arch = "aarch64", target_arch = "arm64ec", target_arch = "x86_64"))]
+  C:\Users\RedStiff\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-0.61.3\src\Windows\Win32\UI\Shell\mod.rs:54325:#[cfg(feature = "Win32_System_Registry")]
+  C:\Users\RedStiff\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-0.61.3\src\Windows\Win32\UI\Shell\mod.rs:54326:impl Default for SHELLEXECUTEINFOW {
+  C:\Users\RedStiff\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-0.61.3\src\Windows\Win32\UI\Shell\mod.rs:54327:    fn default() -> Self {
+  C:\Users\RedStiff\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-0.61.3\src\Windows\Win32\UI\Shell\mod.rs:54328:        unsafe { core::mem::zeroed() }
+  C:\Users\RedStiff\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-0.61.3\src\Windows\Win32\UI\Shell\mod.rs:54329:    }
+

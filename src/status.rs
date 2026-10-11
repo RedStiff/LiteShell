@@ -1,22 +1,25 @@
 //! Wi-Fi / Bluetooth status. Flyouts list SSIDs / radio; missing APIs must not panic.
-//! WPA password UI is not implemented — connect only if a WLAN profile already exists.
+//! New WPA2-PSK networks: password prompt → `WlanSetProfile` → connect.
 
 use windows::core::{GUID, PCWSTR};
 use windows::Win32::Devices::Bluetooth::{
-    BluetoothEnableIncomingConnections, BluetoothFindDeviceClose, BluetoothFindFirstDevice,
-    BluetoothFindFirstRadio, BluetoothFindNextDevice, BluetoothFindRadioClose,
-    BluetoothGetRadioInfo, BluetoothIsConnectable, BLUETOOTH_DEVICE_INFO,
-    BLUETOOTH_DEVICE_SEARCH_PARAMS, BLUETOOTH_FIND_RADIO_PARAMS, BLUETOOTH_RADIO_INFO,
+    BluetoothAuthenticateDeviceEx, BluetoothEnableIncomingConnections, BluetoothEnumerateInstalledServices,
+    BluetoothFindDeviceClose, BluetoothFindFirstDevice, BluetoothFindFirstRadio,
+    BluetoothFindNextDevice, BluetoothFindRadioClose, BluetoothGetDeviceInfo, BluetoothGetRadioInfo,
+    BluetoothIsConnectable, BluetoothSetServiceState, BLUETOOTH_ADDRESS, BLUETOOTH_ADDRESS_0,
+    BLUETOOTH_DEVICE_INFO, BLUETOOTH_DEVICE_SEARCH_PARAMS, BLUETOOTH_FIND_RADIO_PARAMS,
+    BLUETOOTH_RADIO_INFO, BLUETOOTH_SERVICE_DISABLE, BLUETOOTH_SERVICE_ENABLE,
+    MITMProtectionNotRequiredBonding,
 };
 use windows::Win32::Foundation::{CloseHandle, FALSE, HANDLE, TRUE};
 use windows::Win32::NetworkManagement::WiFi::{
     dot11_BSS_type_any, dot11_radio_state_off, dot11_radio_state_on, wlan_connection_mode_profile,
     wlan_intf_opcode_current_connection, wlan_intf_opcode_radio_state, wlan_interface_state_connected,
     WlanCloseHandle, WlanConnect, WlanEnumInterfaces, WlanFreeMemory, WlanGetAvailableNetworkList,
-    WlanOpenHandle, WlanQueryInterface, WlanScan, WlanSetInterface, DOT11_SSID, WLAN_AVAILABLE_NETWORK,
-    WLAN_AVAILABLE_NETWORK_CONNECTED, WLAN_AVAILABLE_NETWORK_HAS_PROFILE, WLAN_AVAILABLE_NETWORK_LIST,
-    WLAN_CONNECTION_ATTRIBUTES, WLAN_CONNECTION_PARAMETERS, WLAN_INTERFACE_INFO,
-    WLAN_INTERFACE_INFO_LIST, WLAN_PHY_RADIO_STATE, WLAN_RADIO_STATE,
+    WlanOpenHandle, WlanQueryInterface, WlanScan, WlanSetInterface, WlanSetProfile, DOT11_SSID,
+    WLAN_AVAILABLE_NETWORK, WLAN_AVAILABLE_NETWORK_CONNECTED, WLAN_AVAILABLE_NETWORK_HAS_PROFILE,
+    WLAN_AVAILABLE_NETWORK_LIST, WLAN_CONNECTION_ATTRIBUTES, WLAN_CONNECTION_PARAMETERS,
+    WLAN_INTERFACE_INFO, WLAN_INTERFACE_INFO_LIST, WLAN_PHY_RADIO_STATE, WLAN_RADIO_STATE,
 };
 
 use crate::logutil;
@@ -414,6 +417,93 @@ pub fn connect_profile(guid: GUID, profile: &str) -> bool {
     }
 }
 
+/// Create a per-user WPA2-PSK profile for `ssid` and connect.
+pub fn connect_with_passphrase(guid: GUID, ssid: &str, passphrase: &str) -> Result<(), String> {
+    let ssid = ssid.trim();
+    let passphrase = passphrase.trim();
+    if ssid.is_empty() {
+        return Err("empty SSID".into());
+    }
+    if passphrase.len() < 8 || passphrase.len() > 63 {
+        return Err("passphrase must be 8–63 characters".into());
+    }
+    let xml = wpa2_psk_profile_xml(ssid, passphrase);
+    let xml_wide: Vec<u16> = xml.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut name_wide: Vec<u16> = ssid.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let mut version = 0u32;
+        let mut handle = HANDLE::default();
+        if WlanOpenHandle(2, None, &mut version, &mut handle) != 0 {
+            return Err("WlanOpenHandle failed".into());
+        }
+        let mut reason = 0u32;
+        let set = WlanSetProfile(
+            handle,
+            &guid,
+            0,
+            PCWSTR(xml_wide.as_ptr()),
+            PCWSTR::null(),
+            true,
+            None,
+            &mut reason,
+        );
+        if set != 0 {
+            let _ = WlanCloseHandle(handle, None);
+            return Err(format!("WlanSetProfile failed status={set} reason={reason}"));
+        }
+        let params = WLAN_CONNECTION_PARAMETERS {
+            wlanConnectionMode: wlan_connection_mode_profile,
+            strProfile: PCWSTR(name_wide.as_mut_ptr()),
+            pDot11Ssid: std::ptr::null_mut(),
+            pDesiredBssidList: std::ptr::null_mut(),
+            dot11BssType: dot11_BSS_type_any,
+            dwFlags: 0,
+        };
+        let status = WlanConnect(handle, &guid, &params, None);
+        let _ = WlanCloseHandle(handle, None);
+        if status == 0 {
+            logutil::info(&format!("wifi: connected new profile ssid={ssid}"));
+            Ok(())
+        } else {
+            Err(format!("WlanConnect failed status={status}"))
+        }
+    }
+}
+
+fn wpa2_psk_profile_xml(ssid: &str, passphrase: &str) -> String {
+    let ssid_x = xml_escape(ssid);
+    let key_x = xml_escape(passphrase);
+    format!(
+        r#"<?xml version="1.0"?>
+<WLANProfile xmlns="http://www.microsoft.com/networking/WLAN/profile/v1">
+  <name>{ssid_x}</name>
+  <SSIDConfig><SSID><name>{ssid_x}</name></SSID></SSIDConfig>
+  <connectionType>ESS</connectionType>
+  <connectionMode>auto</connectionMode>
+  <MSM><security>
+    <authEncryption>
+      <authentication>WPA2PSK</authentication>
+      <encryption>AES</encryption>
+      <useOneX>false</useOneX>
+    </authEncryption>
+    <sharedKey>
+      <keyType>passPhrase</keyType>
+      <protected>false</protected>
+      <keyMaterial>{key_x}</keyMaterial>
+    </sharedKey>
+  </security></MSM>
+</WLANProfile>"#
+    )
+}
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
 #[derive(Clone, Debug)]
 pub struct BtDevice {
     pub name: String,
@@ -476,6 +566,152 @@ pub fn set_bluetooth_connectable(on: bool) -> bool {
     })
     .unwrap_or(false)
 }
+
+/// Enable installed services (and common profiles) for a remembered device.
+pub fn connect_bluetooth_device(address: &str) -> Result<(), String> {
+    with_bluetooth_radio(|radio| {
+        let mut info = device_info_for_address(radio, address)?;
+        set_device_services(radio, &info, true)?;
+        unsafe {
+            let _ = BluetoothGetDeviceInfo(Some(radio), &mut info);
+        }
+        if info.fConnected.as_bool() {
+            logutil::info(&format!("bluetooth: connected {}", info_name(&info)));
+            Ok(())
+        } else {
+            // Soft success — some profiles connect asynchronously.
+            logutil::info(&format!(
+                "bluetooth: connect requested {}",
+                info_name(&info)
+            ));
+            Ok(())
+        }
+    })
+    .unwrap_or_else(|| Err("Bluetooth radio not found".into()))
+}
+
+pub fn disconnect_bluetooth_device(address: &str) -> Result<(), String> {
+    with_bluetooth_radio(|radio| {
+        let info = device_info_for_address(radio, address)?;
+        set_device_services(radio, &info, false)?;
+        logutil::info(&format!("bluetooth: disconnect {}", info_name(&info)));
+        Ok(())
+    })
+    .unwrap_or_else(|| Err("Bluetooth radio not found".into()))
+}
+
+/// Pair (authenticate) an available device; shows system UI when needed.
+pub fn pair_bluetooth_device(address: &str) -> Result<(), String> {
+    with_bluetooth_radio(|radio| {
+        let mut info = device_info_for_address(radio, address)?;
+        let code = unsafe {
+            BluetoothAuthenticateDeviceEx(
+                None,
+                Some(radio),
+                &mut info,
+                None,
+                MITMProtectionNotRequiredBonding,
+            )
+        };
+        if code == 0 {
+            let _ = set_device_services(radio, &info, true);
+            logutil::info(&format!("bluetooth: paired {}", info_name(&info)));
+            Ok(())
+        } else {
+            Err(format!("pair failed code={code}"))
+        }
+    })
+    .unwrap_or_else(|| Err("Bluetooth radio not found".into()))
+}
+
+fn parse_bt_address(address: &str) -> Result<u64, String> {
+    let cleaned: String = address.chars().filter(|c| c.is_ascii_hexdigit()).collect();
+    if cleaned.is_empty() {
+        return Err("empty Bluetooth address".into());
+    }
+    u64::from_str_radix(&cleaned, 16).map_err(|_| format!("bad Bluetooth address {address}"))
+}
+
+fn device_info_for_address(radio: HANDLE, address: &str) -> Result<BLUETOOTH_DEVICE_INFO, String> {
+    let ull = parse_bt_address(address)?;
+    let mut info = BLUETOOTH_DEVICE_INFO {
+        dwSize: std::mem::size_of::<BLUETOOTH_DEVICE_INFO>() as u32,
+        Address: BLUETOOTH_ADDRESS {
+            Anonymous: BLUETOOTH_ADDRESS_0 { ullLong: ull },
+        },
+        ..Default::default()
+    };
+    unsafe {
+        let code = BluetoothGetDeviceInfo(Some(radio), &mut info);
+        if code != 0 {
+            // Inquiry result may not be in the radio cache yet — still usable for Authenticate.
+            info.Address = BLUETOOTH_ADDRESS {
+                Anonymous: BLUETOOTH_ADDRESS_0 { ullLong: ull },
+            };
+        }
+    }
+    Ok(info)
+}
+
+fn set_device_services(
+    radio: HANDLE,
+    info: &BLUETOOTH_DEVICE_INFO,
+    enable: bool,
+) -> Result<(), String> {
+    let flag = if enable {
+        BLUETOOTH_SERVICE_ENABLE
+    } else {
+        BLUETOOTH_SERVICE_DISABLE
+    };
+    unsafe {
+        let mut count = 0u32;
+        let _ = BluetoothEnumerateInstalledServices(Some(radio), info, &mut count, None);
+        let mut guids = if count > 0 {
+            let mut buf = vec![GUID::default(); count as usize];
+            let enum_code = BluetoothEnumerateInstalledServices(
+                Some(radio),
+                info,
+                &mut count,
+                Some(buf.as_mut_ptr()),
+            );
+            if enum_code == 0 {
+                buf.truncate(count as usize);
+                buf
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+        if guids.is_empty() {
+            guids.extend_from_slice(&COMMON_BT_SERVICES);
+        }
+        let mut any_ok = false;
+        for guid in &guids {
+            let code = BluetoothSetServiceState(Some(radio), info, guid, flag);
+            if code == 0 {
+                any_ok = true;
+            }
+        }
+        if any_ok || enable {
+            Ok(())
+        } else {
+            Err("BluetoothSetServiceState failed".into())
+        }
+    }
+}
+
+fn info_name(info: &BLUETOOTH_DEVICE_INFO) -> String {
+    utf16z(&info.szName).unwrap_or_else(|| "device".into())
+}
+
+/// Common Classic Bluetooth profiles used when EnumerateInstalledServices is empty.
+const COMMON_BT_SERVICES: [GUID; 4] = [
+    GUID::from_u128(0x0000110b_0000_1000_8000_00805f9b34fb), // Audio Sink
+    GUID::from_u128(0x0000111e_0000_1000_8000_00805f9b34fb), // Handsfree
+    GUID::from_u128(0x00001108_0000_1000_8000_00805f9b34fb), // Headset
+    GUID::from_u128(0x00001124_0000_1000_8000_00805f9b34fb), // HID
+];
 
 fn probe_wifi_ssid() -> Option<String> {
     unsafe {

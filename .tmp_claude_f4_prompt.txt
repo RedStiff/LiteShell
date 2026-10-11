@@ -1,0 +1,43 @@
+You are in d:\Projects\LiteShell (Rust, windows 0.61, sole-shell Win11). Implement **F4** desktop polish. No commit.
+
+## Confirmed facts (do not re-argue)
+1. `SPI_SETMINIMIZEDMETRICS` + `ARW_HIDE` is set (`iArrange=0x8`) but **Win11 still shows iconic captions** at bottom-left (~y=1048). `ArrangeIconicWindows` only reorders them there — does NOT hide. Need a real hide path.
+2. Shell «New» works (F3.3 menu host) but new folder/file/shortcut get default layout slot → **top-left**, not RMB click cell.
+3. `ensure_default_positions` assigns sequential slots only for keys **missing** from the map; it does **not** avoid cells already occupied → icons can stack.
+4. Rename uses `prompt_text` → PowerShell + VB InputBox (console flash, no LiteShell chrome). Shell menu on files often shows PowerRename but not a working classic Rename for our surface.
+5. Background menu appends Display/Personalize/System even when shell already added similar verbs → duplicates.
+
+## F4.1 Minimized windows (must fix)
+- After minimize (taskbar click `SW_MINIMIZE` and any other minimize path you find), move the iconic HWND **off-screen** with `SetWindowPos` (e.g. -32000,-32000) **without** `SW_HIDE` if that drops taskbar buttons — OR `SW_HIDE` **and** change `taskbar::classify_window` so `IsIconic` windows still count as tasks when not visible (`is_task = (visible || iconic) && !cloaked && …`). Prefer the approach that keeps taskbar buttons + restore via `SW_RESTORE`.
+- On startup after `set_minimized_hidden(true)`, sweep already-iconic top-level windows the same way.
+- Optional: `SetWinEventHook(EVENT_SYSTEM_MINIMIZESTART)` or shell hook to catch title-bar / Win+Down minimizes.
+- Log once per sweep / per hwnd at info level (not spam every frame).
+- Verify mentally: restore from taskbar still works.
+
+## F4.2 New item at click position
+- Store last desktop RMB client coordinates when opening the background context menu.
+- After shell New / Paste / any background shell verb that may create items: `refresh_content`, then for brand-new paths with no saved position (or just created), place them on the grid cell under that click (snap to CELL_PX). Clear the pending point after use.
+- If multiple items appear at once, place the first at the click cell and walk free cells for the rest.
+
+## F4.3 No stacking
+- Add `next_free_cell(guard, prefer)` that skips cells already used by `positions` values (snapped).
+- Use it in `ensure_default_positions` for new keys and for F4.2 placement.
+- When align-to-grid snaps two icons onto one cell, nudge the moved one to the next free cell.
+
+## F4.4 Rename without PowerShell
+- Replace `prompt_text` PowerShell InputBox with a small Win32 dialog (CreateDialog/own window + EDIT + OK/Cancel) in `shell_ops` — no console, LiteShell title. Reuse for desktop + Files `rename_path`.
+- On desktop **item** menu: even when shell `IContextMenu` succeeds, ensure a working Rename is available — either invoke shell verb `rename` if present, or append LiteShell `CMD_RENAME` when the shell menu has no usable rename (detect by scanning menu strings for «Перейменувати»/«Rename» vs only PowerRename). Simplest reliable approach: always append LiteShell Rename for FS items (not This PC / Recycle) after the shell block, accepting a possible duplicate only if shell already has exact Rename — prefer scanning and skip if exact match exists.
+- F2 key on selected desktop icon → rename (if easy).
+
+## F4.5 Deduplicate background menu
+- When `shell_ok`, do **not** append Display / Personalize / System if the shell menu already contains those (scan `GetMenuItemCount` + `GetMenuStringW`, case-insensitive contains «екран»/Display, «Персоналіз»/Personalize, «Систем»/System — be careful not to strip unrelated items).
+- Keep LiteShell-only Refresh / Sort / Align / Auto arrange (DefView gap).
+- If shell already has Refresh, skip our Refresh too.
+
+## Docs
+- F4 rows + short smoke in `docs/liteshell-plan.md`; brief note in `docs/desktop-shell-verbs.md`.
+
+## Constraints
+- `cargo check --bin liteshell` + cheap tests.
+- No commit. `loc::t` for UA/EN.
+- End with summary + `F4_EXIT=0` or `F4_EXIT=1`.
