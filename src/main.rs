@@ -35,6 +35,7 @@ mod thumb_preview;
 mod tray;
 mod ui;
 mod win_key_state;
+mod window_accent;
 mod winx;
 mod work_area;
 

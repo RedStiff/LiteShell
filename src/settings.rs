@@ -79,6 +79,18 @@ pub struct Settings {
     pub edge_accent_rgb: [u8; 3],
     #[serde(default)]
     pub edge_accent_enabled: bool,
+    /// N7 — accent (`edge_accent_rgb`) as the DWM window border; independent of the bar
+    /// strip (`edge_accent_enabled`).
+    #[serde(default)]
+    pub window_accent_enabled: bool,
+    /// Border scopes (only while `window_accent_enabled`):
+    /// LiteShell windows / Explorer folder windows / every top-level app window.
+    #[serde(default = "default_true")]
+    pub window_accent_liteshell: bool,
+    #[serde(default = "default_true")]
+    pub window_accent_explorer: bool,
+    #[serde(default)]
+    pub window_accent_all: bool,
     /// Bar *body* fill alpha 0.0–1.0 (icons stay opaque). Default solid.
     #[serde(default = "default_bar_opacity")]
     pub bar_opacity: f32,
@@ -161,6 +173,10 @@ impl Default for Settings {
             panel_rgb: None,
             edge_accent_rgb: default_edge_accent_rgb(),
             edge_accent_enabled: false,
+            window_accent_enabled: false,
+            window_accent_liteshell: true,
+            window_accent_explorer: true,
+            window_accent_all: false,
             bar_opacity: default_bar_opacity(),
             popout_opacity: default_popout_opacity(),
             bar_on_cursor_monitor: true,
@@ -307,5 +323,26 @@ mod tests {
         assert_eq!(parsed.panel_rgb, Some([32, 64, 96]));
         assert!(parsed.edge_accent_enabled);
         assert_eq!(parsed.edge_accent_rgb, [255, 128, 0]);
+    }
+
+    #[test]
+    fn window_accent_scopes_default_and_roundtrip() {
+        let legacy: Settings = serde_json::from_str(r#"{"edge":"bottom"}"#).unwrap();
+        assert!(legacy.window_accent_liteshell && legacy.window_accent_explorer);
+        assert!(!legacy.window_accent_all);
+        // Window frames are opt-in and do not follow the bar strip.
+        assert!(!legacy.window_accent_enabled);
+        let strip_only: Settings =
+            serde_json::from_str(r#"{"edge":"bottom","edge_accent_enabled":true}"#).unwrap();
+        assert!(strip_only.edge_accent_enabled && !strip_only.window_accent_enabled);
+        let s = Settings {
+            window_accent_enabled: true,
+            window_accent_liteshell: false,
+            window_accent_explorer: false,
+            window_accent_all: true,
+            ..Settings::default()
+        };
+        let parsed: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(parsed, s);
     }
 }

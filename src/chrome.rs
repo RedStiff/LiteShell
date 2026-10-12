@@ -275,6 +275,12 @@ pub fn paint_start_mark(ui: &mut Ui) -> egui::Response {
 
 pub fn apply(ctx: &egui::Context) {
     install_fonts(ctx);
+    apply_style(ctx);
+}
+
+/// Palette only — a theme / panel colour change must not rebuild the font atlas
+/// (that is a blank frame on every surface).
+pub fn apply_style(ctx: &egui::Context) {
     let t = tokens();
     let mut style = Style {
         visuals: if t.dark_chrome {

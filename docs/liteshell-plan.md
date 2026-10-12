@@ -220,6 +220,7 @@ flowchart LR
 | N2b | Start: без мерехтіння; Win debounce; dismiss flyouts по ЛКМ на столі | high | [~] Claude |
 | N2c | Wave: 0.30s quintic ease | med | [~] |
 | N6 | Вигляд: свій колір панелі (`panel_rgb`) + підсвітка внутрішнього краю (`edge_accent_*`); прозорість лише тла бару 0–100% (значки 100%, per-pixel alpha замість HWND LWA); hotseat inset — центр значків на всіх краях | high | [~] код |
+| N7 | ПКМ тла стола: завжди робочий «Вставити» + Ctrl+V; flyouts закриваються при активації чужого вікна (shell hook); акцент як рамка вікон (`DWMWA_BORDER_COLOR`, `window_accent.rs`): LiteShell / Провідник / усі | high | [~] код |
 
 N smoke: (1) F2 — chrome rename; (2) Personalize → тема/прозорість, рестарт тримає; (3) ПКМ `.lnk` без Notepad/Copilot junk; (4) Win 10× open/close без спалаху; (5) ПКМ pin → клік по столу закриває меню.
 

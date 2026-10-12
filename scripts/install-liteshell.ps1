@@ -54,7 +54,7 @@ if ($running.Count -gt 0) {
     if (-not $Force) {
         throw "LiteShell is running from $dstExe (pid $pids). Quit it first (bar menu -> Exit), or re-run with -Force to stop and restart it."
     }
-    # Under the B1 host.cmd loop the host relaunches the new binary by itself.
+    # Under the B1 host loop the host relaunches the new binary by itself.
     $hostManaged = $false
     foreach ($p in $running) {
         $self = Get-CimInstance Win32_Process -Filter "ProcessId=$($p.Id)" -ErrorAction SilentlyContinue
@@ -99,7 +99,7 @@ if (Test-Path $srcDll) {
     Write-Warning "$dllName not found in $Source - tray hook (Cairo overlay mode) will be unavailable."
 }
 
-# Panic restore (exit 42 host path / watchdog) expects this next to host.cmd.
+# Panic restore (exit 42 host path / watchdog) expects this next to the host script.
 $restoreSrc = Join-Path $PSScriptRoot "restore-explorer-shell.ps1"
 if (Test-Path $restoreSrc) {
     Copy-Item -Path $restoreSrc -Destination (Join-Path $Root "restore-explorer-shell.ps1") -Force

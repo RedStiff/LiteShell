@@ -18,7 +18,7 @@ use windows::Win32::Graphics::Dwm::DwmGetColorizationColor;
 use windows::Win32::Graphics::Gdi::{
     AlphaBlend, BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection,
     CreateFontIndirectW, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect,
-    FrameRect, GetStockObject, GetTextMetricsW, InvalidateRect, SelectObject, SetBkMode,
+    FrameRect, GetStockObject, GetTextMetricsW, InvalidateRect, ScreenToClient, SelectObject, SetBkMode,
     SetBrushOrgEx, SetStretchBltMode, SetTextColor, StretchBlt, UpdateWindow, AC_SRC_ALPHA,
     AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLACK_BRUSH, BLENDFUNCTION,
     DIB_RGB_COLORS, DT_CENTER, DT_EDITCONTROL, DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE,
@@ -33,7 +33,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Ole::CF_HDROP;
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_F2,
+    GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_DELETE, VK_F2, VK_SHIFT, VK_V,
 };
 use windows::Win32::UI::Shell::{
     DragAcceptFiles, DragFinish, DragQueryFileW, DragQueryPoint, FOLDERID_Desktop, HDROP,
@@ -1976,7 +1976,7 @@ unsafe extern "system" fn desktop_wndproc(
         }
         WM_DROPFILES => {
             let hdrop = HDROP(wparam.0 as *mut core::ffi::c_void);
-            on_drop_files(hdrop);
+            on_drop_files(hwnd, hdrop);
             LRESULT(0)
         }
         WM_RBUTTONUP => {
@@ -2020,6 +2020,33 @@ unsafe extern "system" fn desktop_wndproc(
                 .and_then(|guard| rename_candidate(&guard.selected, guard.focused.as_ref()));
             if let Some(path) = target {
                 rename_item(hwnd, &path);
+            }
+            LRESULT(0)
+        }
+        WM_KEYDOWN if wparam.0 == VK_DELETE.0 as usize => {
+            // Del — selected filesystem icons to the Recycle Bin; Shift+Del deletes for good.
+            let paths: Vec<PathBuf> = state()
+                .lock()
+                .map(|guard| guard.selected.iter().cloned().collect())
+                .unwrap_or_default();
+            let paths: Vec<PathBuf> = paths
+                .into_iter()
+                .filter(|p| !is_shell_namespace_path(p))
+                .collect();
+            delete_items(hwnd, &paths, shift_held());
+            LRESULT(0)
+        }
+        WM_KEYDOWN if wparam.0 == VK_V.0 as usize && ctrl_held() => {
+            // Ctrl+V — paste clipboard files onto the desktop (Explorer parity).
+            if clipboard_has_files() {
+                let mut pt = POINT::default();
+                unsafe {
+                    let _ = GetCursorPos(&mut pt);
+                    let _ = ScreenToClient(hwnd, &mut pt);
+                }
+                set_pending_place(Some((pt.x, pt.y)));
+                paste_clipboard_files();
+                set_pending_place(None);
             }
             LRESULT(0)
         }
@@ -2068,6 +2095,10 @@ unsafe extern "system" fn desktop_wndproc(
 
 fn ctrl_held() -> bool {
     unsafe { GetKeyState(VK_CONTROL.0 as i32) < 0 }
+}
+
+fn shift_held() -> bool {
+    unsafe { GetKeyState(VK_SHIFT.0 as i32) < 0 }
 }
 
 fn on_lbutton_down(hwnd: HWND, x: i32, y: i32) {
@@ -2797,14 +2828,8 @@ fn show_context_menu(hwnd: HWND, hit: Option<&DesktopItem>, at: (i32, i32)) {
                     "Властивості",
                     "Properties",
                 );
-            } else {
-                let paste_flags = if clipboard_has_files() {
-                    MF_STRING
-                } else {
-                    MF_STRING | MF_GRAYED
-                };
-                append_menu_loc(menu, paste_flags, CMD_PASTE as usize, "Вставити", "Paste");
             }
+            // Background Paste is ensured below via `plan_background_paste` (shell or LiteShell).
         }
         let labels = if shell_ok {
             crate::shell_ops::menu_labels(menu)
@@ -2817,6 +2842,18 @@ fn show_context_menu(hwnd: HWND, hit: Option<&DesktopItem>, at: (i32, i32)) {
             // Refresh / Sort / Align / settings are background-only — never on an icon (F3.2).
             let (skip, dupes) = background_dedupe(&labels);
             reroute = dupes;
+            // Sole-shell: shell Paste is often missing or dead — always own it (like Rename).
+            match plan_background_paste(&labels) {
+                PasteMenuPlan::Reroute(id) => reroute.push((id, CMD_PASTE)),
+                PasteMenuPlan::Append => {
+                    let paste_flags = if clipboard_has_files() {
+                        MF_STRING
+                    } else {
+                        MF_STRING | MF_GRAYED
+                    };
+                    append_menu_loc(menu, paste_flags, CMD_PASTE as usize, "Вставити", "Paste");
+                }
+            }
             append_background_items(
                 menu,
                 auto_arrange,
@@ -2918,7 +2955,7 @@ fn show_context_menu(hwnd: HWND, hit: Option<&DesktopItem>, at: (i32, i32)) {
                     .into_iter()
                     .filter(|p| !is_shell_namespace_path(p))
                     .collect();
-                delete_items(hwnd, &paths);
+                delete_items(hwnd, &paths, false);
             }
             CMD_RENAME => {
                 if let Some(path) = hit_path.as_ref() {
@@ -2948,6 +2985,30 @@ fn show_context_menu(hwnd: HWND, hit: Option<&DesktopItem>, at: (i32, i32)) {
 /// Exact Rename — not «PowerRename» / «Rename with …».
 fn is_rename_label(text: &str) -> bool {
     text == "перейменувати" || text == "rename"
+}
+
+/// Exact Paste — not «Paste shortcut» / «Insert».
+fn is_paste_label(text: &str) -> bool {
+    text == "вставити" || text == "paste"
+}
+
+/// Whether the background menu already has Paste, and whether LiteShell should own it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PasteMenuPlan {
+    /// Shell listed Paste — reroute that id to `CMD_PASTE`.
+    Reroute(u32),
+    /// No Paste — append our own (caller sets grayed flags).
+    Append,
+}
+
+fn plan_background_paste(labels: &[crate::shell_ops::MenuLabel]) -> PasteMenuPlan {
+    match labels
+        .iter()
+        .find(|label| label.id != u32::MAX && is_paste_label(&label.text))
+    {
+        Some(label) => PasteMenuPlan::Reroute(label.id),
+        None => PasteMenuPlan::Append,
+    }
 }
 
 /// LiteShell Rename for an icon: right above the shell's Properties, else at the end.
@@ -3244,21 +3305,41 @@ fn resize_to_virtual_screen(hwnd: HWND) {
 }
 
 fn clipboard_has_files() -> bool {
-    unsafe { IsClipboardFormatAvailable(CF_HDROP.0 as u32).is_ok() }
+    unsafe {
+        IsClipboardFormatAvailable(CF_HDROP.0 as u32).is_ok()
+            || IsClipboardFormatAvailable(file_descriptor_format() as u32).is_ok()
+    }
+}
+
+/// `CFSTR_FILEDESCRIPTORW` — virtual files (an RDP session's clipboard has no `CF_HDROP`).
+fn file_descriptor_format() -> u16 {
+    use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
+    use windows::Win32::UI::Shell::CFSTR_FILEDESCRIPTORW;
+    unsafe { RegisterClipboardFormatW(CFSTR_FILEDESCRIPTORW) as u16 }
 }
 
 fn paste_clipboard_files() {
-    let paths = match read_clipboard_hdrop_paths() {
-        Some(p) if !p.is_empty() => p,
-        _ => {
-            logutil::info("desktop B3: Paste — clipboard has no CF_HDROP files");
-            return;
+    if let Some(paths) = read_clipboard_hdrop_paths().filter(|p| !p.is_empty()) {
+        copy_paths_onto_desktop(&paths, "paste");
+        return;
+    }
+    // No CF_HDROP (RDP): stage the virtual files in %TEMP%, then copy like real ones.
+    match stage_clipboard_virtual_files() {
+        Some((staging, paths)) => {
+            if paths.is_empty() {
+                logutil::info("desktop B3: Paste — virtual files gave no content");
+            } else {
+                copy_paths_onto_desktop(&paths, "paste (virtual)");
+            }
+            let _ = std::fs::remove_dir_all(&staging);
         }
-    };
-    copy_paths_onto_desktop(&paths, "paste");
+        None => logutil::info(
+            "desktop B3: Paste — clipboard has no CF_HDROP / FileGroupDescriptorW files",
+        ),
+    }
 }
 
-fn on_drop_files(hdrop: HDROP) {
+fn on_drop_files(hwnd: HWND, hdrop: HDROP) {
     let paths = read_hdrop_paths(hdrop);
     let mut pt = POINT::default();
     unsafe {
@@ -3269,48 +3350,287 @@ fn on_drop_files(hdrop: HDROP) {
     if paths.is_empty() {
         return;
     }
+    // Dropped on «Кошик» — recycle instead of copying (Explorer parity).
+    let on_recycle_bin = item_at(pt.x, pt.y).is_some_and(|item| {
+        item.path
+            .to_string_lossy()
+            .eq_ignore_ascii_case(SHELL_RECYCLE_BIN)
+    });
+    if on_recycle_bin {
+        let paths: Vec<PathBuf> = paths
+            .into_iter()
+            .filter(|p| !is_shell_namespace_path(p))
+            .collect();
+        logutil::info(&format!(
+            "desktop B3: drop on Recycle Bin — {} item(s)",
+            paths.len()
+        ));
+        delete_items(hwnd, &paths, false);
+        return;
+    }
     set_pending_place(Some((pt.x, pt.y)));
     copy_paths_onto_desktop(&paths, "drop");
     set_pending_place(None);
 }
 
+/// Double-null-terminated path list for `SHFileOperationW`.
+fn shell_path_list(paths: &[PathBuf]) -> Vec<u16> {
+    let mut list: Vec<u16> = Vec::new();
+    for path in paths {
+        list.extend(path.as_os_str().encode_wide());
+        list.push(0);
+    }
+    list.push(0);
+    list
+}
+
+/// Copy `paths` into the Desktop folder with the shell's own engine: a name collision —
+/// a copy within the Desktop folder included — gets the OS « - копія» name, and the copy
+/// can be undone.
 fn copy_paths_onto_desktop(paths: &[PathBuf], via: &str) {
+    use windows::core::BOOL;
+    use windows::Win32::UI::Shell::{
+        SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMMKDIR, FOF_RENAMEONCOLLISION, FO_COPY,
+        SHFILEOPSTRUCTW,
+    };
     let Some(root) = desktop_folder() else {
         return;
     };
-    let mut copied = 0u32;
-    for src in paths {
-        if !src.exists() {
-            continue;
-        }
-        // Skip if already on the desktop folder.
-        if src
-            .parent()
-            .is_some_and(|p| p == root.as_path())
-        {
-            continue;
-        }
-        let name = src
-            .file_name()
-            .map(|n| n.to_os_string())
-            .unwrap_or_else(|| OsStr::new("item").to_os_string());
-        let dest = unique_child_path(&root, &name.to_string_lossy(), src.extension());
-        let ok = if src.is_dir() {
-            copy_dir_recursive(src, &dest).is_ok()
-        } else {
-            std::fs::copy(src, &dest).is_ok()
-        };
-        if ok {
-            copied += 1;
-            logutil::info(&format!(
-                "desktop B3: {via} {} → {}",
-                src.display(),
-                dest.display()
-            ));
-        }
+    let sources: Vec<PathBuf> = paths.iter().filter(|p| p.exists()).cloned().collect();
+    if sources.is_empty() {
+        return;
     }
-    if copied > 0 {
-        refresh_content(true);
+    let mut from = shell_path_list(&sources);
+    let mut to = shell_path_list(std::slice::from_ref(&root));
+    let mut op = SHFILEOPSTRUCTW {
+        hwnd: hwnd().unwrap_or_default(),
+        wFunc: FO_COPY,
+        pFrom: PCWSTR(from.as_mut_ptr()),
+        pTo: PCWSTR(to.as_mut_ptr()),
+        fFlags: FOF_RENAMEONCOLLISION.0 as u16
+            | FOF_ALLOWUNDO.0 as u16
+            | FOF_NOCONFIRMMKDIR.0 as u16,
+        fAnyOperationsAborted: BOOL(0),
+        hNameMappings: std::ptr::null_mut(),
+        lpszProgressTitle: PCWSTR::null(),
+    };
+    let result = unsafe { SHFileOperationW(&mut op) };
+    logutil::info(&format!(
+        "desktop B3: {via} {} item(s) → {} code={result} aborted={}",
+        sources.len(),
+        root.display(),
+        op.fAnyOperationsAborted.as_bool()
+    ));
+    // A cancelled / failed batch may still have copied some of the items.
+    refresh_content(true);
+}
+
+/// One entry of a clipboard `FILEGROUPDESCRIPTORW`.
+#[derive(Debug, PartialEq, Eq)]
+struct VirtualFile {
+    name: String,
+    is_dir: bool,
+    /// Byte length when the source declared it (`FD_FILESIZE`).
+    size: Option<u64>,
+}
+
+const FD_ATTRIBUTES: u32 = 0x0004;
+const FD_FILESIZE: u32 = 0x0040;
+const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0010;
+
+/// Parse the bytes of a `FILEGROUPDESCRIPTORW`; entries past the end of the block are dropped.
+fn parse_file_group_descriptor(bytes: &[u8]) -> Vec<VirtualFile> {
+    use windows::Win32::UI::Shell::FILEDESCRIPTORW;
+    const HEADER: usize = std::mem::size_of::<u32>();
+    let entry = std::mem::size_of::<FILEDESCRIPTORW>();
+    let Some(count) = bytes.get(..HEADER) else {
+        return Vec::new();
+    };
+    let count = u32::from_le_bytes([count[0], count[1], count[2], count[3]]) as usize;
+    let mut files = Vec::new();
+    for index in 0..count.min((bytes.len() - HEADER) / entry) {
+        let chunk = &bytes[HEADER + index * entry..][..entry];
+        // SAFETY: `chunk` is exactly one FILEDESCRIPTORW of plain integers.
+        let desc: FILEDESCRIPTORW =
+            unsafe { std::ptr::read_unaligned(chunk.as_ptr() as *const FILEDESCRIPTORW) };
+        let (flags, attributes) = (desc.dwFlags, desc.dwFileAttributes);
+        let (high, low) = (desc.nFileSizeHigh, desc.nFileSizeLow);
+        let wide = desc.cFileName;
+        let end = wide.iter().position(|&c| c == 0).unwrap_or(wide.len());
+        files.push(VirtualFile {
+            name: String::from_utf16_lossy(&wide[..end]),
+            is_dir: flags & FD_ATTRIBUTES != 0 && attributes & FILE_ATTRIBUTE_DIRECTORY != 0,
+            size: (flags & FD_FILESIZE != 0).then(|| (high as u64) << 32 | low as u64),
+        });
+    }
+    files
+}
+
+/// Where a virtual file goes inside the staging folder. The name comes from the other
+/// side of the clipboard (an RDP peer), so anything that could leave the folder is `None`.
+fn virtual_file_rel_path(name: &str) -> Option<PathBuf> {
+    let mut rel = PathBuf::new();
+    for part in name.split(['\\', '/']) {
+        let bad_char = |c: char| c.is_control() || r#":*?"<>|"#.contains(c);
+        if part.is_empty() || part.ends_with(['.', ' ']) || part.chars().any(bad_char) {
+            return None;
+        }
+        rel.push(part);
+    }
+    (!rel.as_os_str().is_empty()).then_some(rel)
+}
+
+/// Write the clipboard's virtual files (`CFSTR_FILEDESCRIPTORW` + `CFSTR_FILECONTENTS`)
+/// into a fresh folder under %TEMP%. Returns that folder and its top-level entries;
+/// `None` when the clipboard holds no virtual files. The caller removes the folder.
+fn stage_clipboard_virtual_files() -> Option<(PathBuf, Vec<PathBuf>)> {
+    use windows::Win32::System::Ole::{OleGetClipboard, OleInitialize, OleUninitialize};
+    unsafe {
+        // The OLE clipboard needs OLE on this thread; S_FALSE (already on) balances too.
+        let ole = OleInitialize(None).is_ok();
+        let staged = (|| {
+            let data = OleGetClipboard().ok()?;
+            let files = read_virtual_file_list(&data)?;
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or_default();
+            let staging = std::env::temp_dir().join(format!(
+                "LiteShellPaste-{}-{stamp}",
+                GetCurrentProcessId()
+            ));
+            // `create_dir`, not `_all`: never write into a folder somebody else prepared.
+            std::fs::create_dir(&staging).ok()?;
+            let mut top: Vec<PathBuf> = Vec::new();
+            for (index, file) in files.iter().enumerate() {
+                let Some(rel) = virtual_file_rel_path(&file.name) else {
+                    logutil::info(&format!(
+                        "desktop B3: paste — skipped unsafe virtual name {:?}",
+                        file.name
+                    ));
+                    continue;
+                };
+                let dest = staging.join(&rel);
+                let written = if file.is_dir {
+                    std::fs::create_dir_all(&dest).is_ok()
+                } else {
+                    dest.parent()
+                        .is_some_and(|parent| std::fs::create_dir_all(parent).is_ok())
+                        && write_virtual_file(&data, index as i32, file.size, &dest)
+                };
+                if !written {
+                    logutil::info(&format!(
+                        "desktop B3: paste — no content for virtual file {:?}",
+                        file.name
+                    ));
+                    let _ = std::fs::remove_file(&dest);
+                    continue;
+                }
+                if let Some(first) = rel.components().next() {
+                    let entry = staging.join(first);
+                    if !top.contains(&entry) {
+                        top.push(entry);
+                    }
+                }
+            }
+            Some((staging, top))
+        })();
+        if ole {
+            OleUninitialize();
+        }
+        staged
+    }
+}
+
+fn read_virtual_file_list(
+    data: &windows::Win32::System::Com::IDataObject,
+) -> Option<Vec<VirtualFile>> {
+    use windows::Win32::System::Com::{DVASPECT_CONTENT, FORMATETC, TYMED_HGLOBAL};
+    use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+    use windows::Win32::System::Ole::ReleaseStgMedium;
+    unsafe {
+        let format = FORMATETC {
+            cfFormat: file_descriptor_format(),
+            ptd: std::ptr::null_mut(),
+            dwAspect: DVASPECT_CONTENT.0 as u32,
+            lindex: -1,
+            tymed: TYMED_HGLOBAL.0 as u32,
+        };
+        let mut medium = data.GetData(&format).ok()?;
+        let mut files = None;
+        if medium.tymed == TYMED_HGLOBAL.0 as u32 {
+            let global = medium.u.hGlobal;
+            let ptr = GlobalLock(global) as *const u8;
+            if !ptr.is_null() {
+                let bytes = std::slice::from_raw_parts(ptr, GlobalSize(global));
+                files = Some(parse_file_group_descriptor(bytes));
+                let _ = GlobalUnlock(global);
+            }
+        }
+        ReleaseStgMedium(&mut medium);
+        files.filter(|list: &Vec<VirtualFile>| !list.is_empty())
+    }
+}
+
+/// `CFSTR_FILECONTENTS` of entry `index` → `dest`.
+fn write_virtual_file(
+    data: &windows::Win32::System::Com::IDataObject,
+    index: i32,
+    size: Option<u64>,
+    dest: &Path,
+) -> bool {
+    use std::io::Write;
+    use windows::Win32::System::Com::{
+        IStream, DVASPECT_CONTENT, FORMATETC, TYMED_HGLOBAL, TYMED_ISTREAM,
+    };
+    use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
+    use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+    use windows::Win32::System::Ole::ReleaseStgMedium;
+    use windows::Win32::UI::Shell::CFSTR_FILECONTENTS;
+    unsafe {
+        let format = FORMATETC {
+            cfFormat: RegisterClipboardFormatW(CFSTR_FILECONTENTS) as u16,
+            ptd: std::ptr::null_mut(),
+            dwAspect: DVASPECT_CONTENT.0 as u32,
+            lindex: index,
+            tymed: (TYMED_ISTREAM.0 | TYMED_HGLOBAL.0) as u32,
+        };
+        let Ok(mut medium) = data.GetData(&format) else {
+            return false;
+        };
+        let mut ok = false;
+        if medium.tymed == TYMED_ISTREAM.0 as u32 {
+            let stream: &Option<IStream> = &medium.u.pstm;
+            if let (Some(stream), Ok(mut file)) = (stream, std::fs::File::create(dest)) {
+                let mut buf = vec![0u8; 64 * 1024];
+                ok = loop {
+                    let mut read = 0u32;
+                    let hr =
+                        stream.Read(buf.as_mut_ptr().cast(), buf.len() as u32, Some(&mut read));
+                    if hr.is_err() {
+                        break false;
+                    }
+                    if read == 0 {
+                        break true;
+                    }
+                    if file.write_all(&buf[..read as usize]).is_err() {
+                        break false;
+                    }
+                };
+            }
+        } else if medium.tymed == TYMED_HGLOBAL.0 as u32 {
+            let global = medium.u.hGlobal;
+            let ptr = GlobalLock(global) as *const u8;
+            if !ptr.is_null() {
+                // GlobalSize rounds up — trust the declared length when there is one.
+                let len = GlobalSize(global);
+                let len = size.map_or(len, |declared| len.min(declared as usize));
+                ok = std::fs::write(dest, std::slice::from_raw_parts(ptr, len)).is_ok();
+                let _ = GlobalUnlock(global);
+            }
+        }
+        ReleaseStgMedium(&mut medium);
+        ok
     }
 }
 
@@ -3351,21 +3671,6 @@ fn read_hdrop_paths(hdrop: HDROP) -> Vec<PathBuf> {
         }
         paths
     }
-}
-
-fn copy_dir_recursive(src: &Path, dest: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(dest)?;
-    for entry in std::fs::read_dir(src)? {
-        let entry = entry?;
-        let from = entry.path();
-        let to = dest.join(entry.file_name());
-        if entry.file_type()?.is_dir() {
-            copy_dir_recursive(&from, &to)?;
-        } else {
-            std::fs::copy(&from, &to)?;
-        }
-    }
-    Ok(())
 }
 
 /// Unique path under `root`: `"Name"`, then `"Name (2)"`, …; preserves extension when given.
@@ -3449,10 +3754,12 @@ fn open_item(item: &DesktopItem) {
     let _ = taskbar::shell_execute_open(&path);
 }
 
-fn delete_items(owner: HWND, paths: &[PathBuf]) {
+/// Delete after a Yes/No confirm: to the Recycle Bin, or for good when `permanent`.
+fn delete_items(owner: HWND, paths: &[PathBuf], permanent: bool) {
     use windows::core::{BOOL, PCWSTR};
     use windows::Win32::UI::Shell::{
-        SHFileOperationW, FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMMKDIR, SHFILEOPSTRUCTW,
+        SHFileOperationW, FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOCONFIRMMKDIR,
+        SHFILEOPSTRUCTW,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         MessageBoxW, IDYES, MB_ICONWARNING, MB_YESNO,
@@ -3465,16 +3772,30 @@ fn delete_items(owner: HWND, paths: &[PathBuf]) {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| paths[0].to_string_lossy().into_owned());
-        loc::owned(
-            format!("Перемістити «{name}» до Кошика?"),
-            format!("Move '{name}' to the Recycle Bin?"),
-        )
+        if permanent {
+            loc::owned(
+                format!("Остаточно видалити «{name}»?"),
+                format!("Permanently delete '{name}'?"),
+            )
+        } else {
+            loc::owned(
+                format!("Перемістити «{name}» до Кошика?"),
+                format!("Move '{name}' to the Recycle Bin?"),
+            )
+        }
     } else {
         let n = paths.len();
-        loc::owned(
-            format!("Перемістити {n} елементів до Кошика?"),
-            format!("Move {n} items to the Recycle Bin?"),
-        )
+        if permanent {
+            loc::owned(
+                format!("Остаточно видалити {n} елементів?"),
+                format!("Permanently delete {n} items?"),
+            )
+        } else {
+            loc::owned(
+                format!("Перемістити {n} елементів до Кошика?"),
+                format!("Move {n} items to the Recycle Bin?"),
+            )
+        }
     };
     let prompt_w: Vec<u16> = prompt.encode_utf16().chain(std::iter::once(0)).collect();
     let title = loc::wide("Робочий стіл LiteShell", "LiteShell Desktop");
@@ -3489,19 +3810,19 @@ fn delete_items(owner: HWND, paths: &[PathBuf]) {
     if answer != IDYES {
         return;
     }
-    // Double-null-terminated multi-path list for SHFileOperation.
-    let mut from: Vec<u16> = Vec::new();
-    for path in paths {
-        from.extend(path.as_os_str().encode_wide());
-        from.push(0);
-    }
-    from.push(0);
+    let mut from = shell_path_list(paths);
+    // Permanent: the prompt above was the confirmation — the shell must not ask again.
+    let mode = if permanent {
+        FOF_NOCONFIRMATION
+    } else {
+        FOF_ALLOWUNDO
+    };
     let mut op = SHFILEOPSTRUCTW {
         hwnd: owner,
         wFunc: FO_DELETE,
         pFrom: PCWSTR(from.as_mut_ptr()),
         pTo: PCWSTR::null(),
-        fFlags: FOF_ALLOWUNDO.0 as u16 | FOF_NOCONFIRMMKDIR.0 as u16,
+        fFlags: mode.0 as u16 | FOF_NOCONFIRMMKDIR.0 as u16,
         fAnyOperationsAborted: BOOL(0),
         hNameMappings: std::ptr::null_mut(),
         lpszProgressTitle: PCWSTR::null(),
@@ -3515,11 +3836,14 @@ fn delete_items(owner: HWND, paths: &[PathBuf]) {
             }
             persist_layout(&guard);
         }
-        logutil::info(&format!("desktop B3: deleted {} item(s)", paths.len()));
+        logutil::info(&format!(
+            "desktop B3: deleted {} item(s) permanent={permanent}",
+            paths.len()
+        ));
         refresh_content(true);
     } else {
         logutil::info(&format!(
-            "desktop B3: delete failed count={} code={result}",
+            "desktop B3: delete failed count={} code={result} permanent={permanent}",
             paths.len()
         ));
     }
@@ -3671,6 +3995,78 @@ unsafe extern "system" fn enum_restore_bars(hwnd: HWND, lparam: LPARAM) -> windo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shell_path_list_is_double_null_terminated() {
+        let list = shell_path_list(&[PathBuf::from("a"), PathBuf::from("bc")]);
+        assert_eq!(list, [b'a' as u16, 0, b'b' as u16, b'c' as u16, 0, 0]);
+        assert_eq!(shell_path_list(&[]), [0]);
+    }
+
+    #[test]
+    fn virtual_file_names_stay_inside_staging() {
+        assert_eq!(virtual_file_rel_path("a.txt"), Some(PathBuf::from("a.txt")));
+        assert_eq!(
+            virtual_file_rel_path(r"dir\sub\a.txt"),
+            Some(PathBuf::from("dir").join("sub").join("a.txt"))
+        );
+        for bad in [
+            "",
+            r"..\a.txt",
+            r"dir\..\..\a.txt",
+            r"C:\Windows\a.txt",
+            r"\\server\share\a.txt",
+            r"\a.txt",
+            "a.txt:stream",
+            "dir/",
+            "trailing. ",
+        ] {
+            assert_eq!(virtual_file_rel_path(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn file_group_descriptor_parses_entries() {
+        use windows::Win32::UI::Shell::FILEDESCRIPTORW;
+        let entry = |name: &str, flags: u32, attributes: u32, size: u64| {
+            let mut wide = [0u16; 260];
+            for (slot, unit) in wide.iter_mut().zip(name.encode_utf16()) {
+                *slot = unit;
+            }
+            let desc = FILEDESCRIPTORW {
+                dwFlags: flags,
+                dwFileAttributes: attributes,
+                nFileSizeHigh: (size >> 32) as u32,
+                nFileSizeLow: size as u32,
+                cFileName: wide,
+                ..Default::default()
+            };
+            let len = std::mem::size_of::<FILEDESCRIPTORW>();
+            // SAFETY: plain-integer struct viewed as its own bytes.
+            unsafe { std::slice::from_raw_parts(&desc as *const _ as *const u8, len) }.to_vec()
+        };
+        let mut bytes = 3u32.to_le_bytes().to_vec();
+        bytes.extend(entry("dir", FD_ATTRIBUTES, FILE_ATTRIBUTE_DIRECTORY, 0));
+        bytes.extend(entry(r"dir\a.txt", FD_FILESIZE, 0, 0x1_0000_0002));
+        // The third entry is announced but missing — dropped, not read out of bounds.
+        let files = parse_file_group_descriptor(&bytes);
+        assert_eq!(
+            files,
+            [
+                VirtualFile {
+                    name: "dir".into(),
+                    is_dir: true,
+                    size: None
+                },
+                VirtualFile {
+                    name: r"dir\a.txt".into(),
+                    is_dir: false,
+                    size: Some(0x1_0000_0002)
+                },
+            ]
+        );
+        assert!(parse_file_group_descriptor(&[1, 0]).is_empty());
+    }
 
     #[test]
     fn desktop_folder_resolves() {
@@ -3878,6 +4274,27 @@ mod tests {
         assert_eq!(cell_at_point((0, 0), &work), (0, 0));
         assert_eq!(cell_at_point((5000, 5000), &work), (3, 2));
         assert_eq!(cell_pos((1, 2), &work), (16 + CELL_W, 16 + CELL_H * 2));
+    }
+
+    #[test]
+    fn background_paste_plan_reroutes_or_appends() {
+        let label = |id: u32, text: &str| crate::shell_ops::MenuLabel {
+            id,
+            text: crate::shell_ops::normalize_menu_label(text),
+        };
+        assert_eq!(
+            plan_background_paste(&[label(200, "&Вставити")]),
+            PasteMenuPlan::Reroute(200)
+        );
+        assert_eq!(
+            plan_background_paste(&[label(201, "Paste")]),
+            PasteMenuPlan::Reroute(201)
+        );
+        assert_eq!(
+            plan_background_paste(&[label(202, "Paste shortcut")]),
+            PasteMenuPlan::Append
+        );
+        assert_eq!(plan_background_paste(&[]), PasteMenuPlan::Append);
     }
 
     #[test]

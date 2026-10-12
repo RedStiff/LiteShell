@@ -120,6 +120,12 @@ const DEFAULT_DPI: u32 = 96;
 /// B5.2: at most one delayed follow-up when Start is visible but HWND not found yet.
 const DISMISS_ASYNC_RETRIES: u8 = 1;
 const DISMISS_RETRY_MS: u64 = 200;
+/// Foreground re-check after a tools launch (TaskMgr already open: no shell hook fires).
+const LAUNCH_DISMISS_MS: u64 = 200;
+/// Off-screen paints a popout may take for its fitted size to settle before the reveal.
+const PARKED_FIT_PASSES: u8 = 3;
+/// Personalize opacity sliders: at most one `ReplaceSettings` per this many seconds of drag.
+const SLIDER_DEBOUNCE_SECS: f64 = 0.1;
 const CLOCK_TICK_MS: u64 = 1000;
 const WIFI_REFRESH_MS: u64 = 3000;
 const AUTO_HIDE_POLL_MS: u64 = 100;
@@ -147,6 +153,8 @@ pub enum UserEvent {
     TaskNavigate(TaskNav),
     /// ЛКМ on the desktop (empty area or icon) — close bar flyouts / context menus.
     DismissFlyouts,
+    /// Another app's HWND was activated (shell hook) — dismiss flyouts if it is not ours.
+    ForeignWindowActivated(isize),
     /// H4 — desktop «Персоналізація» / `ms-settings:personalization*`.
     OpenPersonalize,
     /// M3 — a thumbnail for the wallpaper picker (`None` = the picture could not be read);
@@ -510,6 +518,10 @@ pub fn run(groups: Vec<StartGroup>) {
     crate::desktop::set_flyout_dismisser(move || {
         let _ = dismiss_proxy.send_event(UserEvent::DismissFlyouts);
     });
+    let foreign_proxy = proxy.clone();
+    crate::attention::set_foreign_activate(Arc::new(move |hwnd| {
+        let _ = foreign_proxy.send_event(UserEvent::ForeignWindowActivated(hwnd));
+    }));
     let display_proxy = proxy.clone();
     display_settings::set_opener(move || {
         let _ = display_proxy.send_event(UserEvent::OpenDisplay);
@@ -552,6 +564,8 @@ struct GlowSurface {
     user_sized: bool,
     /// Bar strips: per-pixel alpha so the body can fade while icons stay opaque.
     transparent: bool,
+    /// Last `run_and_swap` presented a frame (a reveal may rely on the buffer).
+    painted: bool,
 }
 
 impl GlowSurface {
@@ -589,6 +603,7 @@ impl GlowSurface {
             hold_offscreen: false,
             user_sized: false,
             transparent,
+            painted: false,
         })
     }
 
@@ -668,6 +683,7 @@ impl GlowSurface {
     where
         F: FnMut(&egui::Context),
     {
+        self.painted = false;
         self.make_current()?;
         // egui TextEdit caret requires RawInput.focused. On Win32, SetForegroundWindow
         // can succeed while GetFocus is elsewhere and winit never emits Focused(true).
@@ -681,14 +697,25 @@ impl GlowSurface {
             if self.transparent {
                 self.gl.clear_color(0.0, 0.0, 0.0, 0.0);
             } else {
-                self.gl.clear_color(0.114, 0.114, 0.122, 1.0);
+                // Same colour as the panel fill: a frame that shows the clear (resize,
+                // first present) must not read as a gray / white flash.
+                let panel = chrome::panel();
+                self.gl.clear_color(
+                    f32::from(panel.r()) / 255.0,
+                    f32::from(panel.g()) / 255.0,
+                    f32::from(panel.b()) / 255.0,
+                    1.0,
+                );
             }
             self.gl.clear(glow::COLOR_BUFFER_BIT);
         }
         self.egui_glow.paint(self.gl_window.window());
-        self.gl_window
+        let swapped = self
+            .gl_window
             .swap_buffers()
-            .map_err(|err| format!("swap_buffers failed: {err}"))
+            .map_err(|err| format!("swap_buffers failed: {err}"));
+        self.painted = swapped.is_ok();
+        swapped
     }
 
     fn destroy(&mut self) {
@@ -757,7 +784,13 @@ struct ShellApp {
     query: String,
     selected: usize,
     focus_search: bool,
+    /// Win / Start pressed before the bar existed — the only thing that may open Start in `resumed`.
     pending_toggle: bool,
+    /// Win+E / Win+S pressed before the bar existed.
+    pending_files: bool,
+    pending_search: bool,
+    /// Cold boot: `ToggleMenu` inside `BOOT_TOGGLE_GRACE` is ignored (no Start on logon).
+    boot_at: Instant,
     /// Last Start toggle that took effect — debounces a double-fired Win / mark click.
     last_start_toggle: Option<Instant>,
     /// Start closed by focus loss; the click that caused it must not re-open it.
@@ -765,6 +798,8 @@ struct ShellApp {
     task_nav: Option<usize>,
     create_failed: bool,
     dismiss_retries: u8,
+    /// Tools launch pending its foreground re-check (`LAUNCH_DISMISS_MS`).
+    launch_dismiss_at: Option<Instant>,
     bar_textures: HashMap<String, TextureHandle>,
     overflow_textures: HashMap<String, TextureHandle>,
     icon_failed: HashSet<String>,
@@ -886,11 +921,15 @@ impl ShellApp {
             selected: 0,
             focus_search: true,
             pending_toggle: false,
+            pending_files: false,
+            pending_search: false,
+            boot_at: Instant::now(),
             last_start_toggle: None,
             start_focus_hidden_at: None,
             task_nav: None,
             create_failed: false,
             dismiss_retries: 0,
+            launch_dismiss_at: None,
             bar_textures: HashMap::new(),
             overflow_textures: HashMap::new(),
             icon_failed: HashSet::new(),
@@ -1350,6 +1389,9 @@ impl ShellApp {
                 hwnds.push(hwnd.0 as isize);
             }
         }
+        if let Some(desk) = crate::desktop::hwnd() {
+            hwnds.push(desk.0 as isize);
+        }
         for id in [
             PopoutId::Start,
             PopoutId::Wifi,
@@ -1393,6 +1435,11 @@ impl ShellApp {
     fn persist_settings(&mut self) {
         settings::save(&self.settings);
         self.apply_chrome_all();
+        self.relayout_after_settings();
+    }
+
+    /// Bar rect + every visible popout re-anchored to it.
+    fn relayout_after_settings(&mut self) {
         self.last_bar_geom = None;
         self.place_bar();
         for id in [
@@ -1424,20 +1471,27 @@ impl ShellApp {
     }
 
     fn apply_chrome_all(&mut self) {
+        self.apply_chrome_style(true);
+    }
+
+    /// Palette onto every egui context (fonts stay — each surface installed them when
+    /// it was created). `immersive`: also the DWM dark flag; only a dark / light flip
+    /// needs it, and DWM repaints the frame of every window it touches.
+    fn apply_chrome_style(&mut self, immersive: bool) {
         chrome::set_appearance(
             self.settings.theme,
             self.settings.panel_rgb,
             chrome::COLOR_SELECTED,
         );
         if let Some(bar) = self.bar.as_ref() {
-            chrome::apply(&bar.egui_glow.egui_ctx);
-            if let Some(hwnd) = bar.hwnd() {
+            chrome::apply_style(&bar.egui_glow.egui_ctx);
+            if let Some(hwnd) = bar.hwnd().filter(|_| immersive) {
                 apply_immersive_dark(hwnd, chrome::is_dark());
             }
         }
         for bar in &self.extra_bars {
-            chrome::apply(&bar.egui_glow.egui_ctx);
-            if let Some(hwnd) = bar.hwnd() {
+            chrome::apply_style(&bar.egui_glow.egui_ctx);
+            if let Some(hwnd) = bar.hwnd().filter(|_| immersive) {
                 apply_immersive_dark(hwnd, chrome::is_dark());
             }
         }
@@ -1459,8 +1513,8 @@ impl ShellApp {
             PopoutId::Display,
         ] {
             if let Some(pop) = self.popout(id) {
-                chrome::apply(&pop.surface.egui_glow.egui_ctx);
-                if let Some(hwnd) = pop.surface.hwnd() {
+                chrome::apply_style(&pop.surface.egui_glow.egui_ctx);
+                if let Some(hwnd) = pop.surface.hwnd().filter(|_| immersive) {
                     apply_immersive_dark(hwnd, chrome::is_dark());
                 }
             }
@@ -1688,6 +1742,10 @@ impl ShellApp {
     }
 
     fn toggle(&mut self, event_loop: &ActiveEventLoop) {
+        if self.boot_at.elapsed() < BOOT_TOGGLE_GRACE {
+            logutil::info("Win toggle ignored (boot grace)");
+            return;
+        }
         if self.bar.is_none() {
             if self.create_failed {
                 logutil::error("Win toggle ignored: windows were never created");
@@ -2248,7 +2306,7 @@ impl ShellApp {
                 logutil::error("Win+E ignored: windows were never created");
                 return;
             }
-            self.pending_toggle = true;
+            self.pending_files = true;
             logutil::info("Win+E queued until winit resumed");
             return;
         }
@@ -2357,7 +2415,7 @@ impl ShellApp {
                 logutil::error("Win+S ignored: windows were never created");
                 return;
             }
-            self.pending_toggle = true;
+            self.pending_search = true;
             logutil::info("Win+S queued until winit resumed");
             return;
         }
@@ -2664,7 +2722,51 @@ impl ShellApp {
         self.present_popout(id, true, event_loop);
     }
 
+    /// Paint a parked popout until its fitted size stops changing. `false` when it was
+    /// hidden meanwhile or the buffer holds no settled frame.
+    fn paint_parked_popout(&mut self, id: PopoutId, event_loop: &ActiveEventLoop) -> bool {
+        for _ in 0..PARKED_FIT_PASSES {
+            let before = self
+                .popout(id)
+                .map(|pop| (pop.width_dip, pop.height_dip));
+            self.redraw_popout(id, event_loop);
+            let Some(pop) = self.popout(id).filter(|pop| pop.visible) else {
+                return false;
+            };
+            if before == Some((pop.width_dip, pop.height_dip)) {
+                return pop.surface.painted;
+            }
+            // A floating window centres for its fitted size, not the one it started with.
+            if let Some(pop) = self.popout_mut(id).filter(|pop| pop.anchor == PopoutAnchor::Free) {
+                pop.placed = false;
+            }
+            let _ = self.lock_popout_geom(id);
+            place_popout_offscreen(self.popout(id));
+            self.sync_popout_surface(id);
+        }
+        false
+    }
+
+    /// Back from the off-screen park to the locked rect. The buffer already holds the
+    /// frame for this size, so a settled popout needs no on-screen repaint.
+    fn reveal_popout(&mut self, id: PopoutId, settled: bool) {
+        if let Some(pop) = self.popout_mut(id) {
+            pop.surface.hold_offscreen = false;
+        }
+        place_popout_hidden(self.popout(id));
+        if !settled {
+            if let Some(pop) = self.popout(id) {
+                pop.surface.window().request_redraw();
+            }
+        }
+    }
+
     fn present_popout(&mut self, id: PopoutId, take_focus: bool, event_loop: &ActiveEventLoop) {
+        if id == PopoutId::TaskMenu && self.task_menu_target.is_none() {
+            // Nothing to list — an empty panel would only flash.
+            logutil::info("ui show TaskMenu skipped: no target");
+            return;
+        }
         self.hide_other_popouts(id, event_loop);
         if id == PopoutId::Start {
             self.focus_search = true;
@@ -2685,7 +2787,7 @@ impl ShellApp {
             // Dismiss before reveal / FG grab — closing SearchHost steals foreground.
             self.schedule_start_dismiss();
         }
-        let mut locked = self.lock_popout_geom(id);
+        let locked = self.lock_popout_geom(id);
         // Become visible off-screen, paint there, then reveal once at the real rect —
         // avoids the white DWM/GDI erase frame of set_visible on an empty buffer.
         place_popout_offscreen(self.popout(id));
@@ -2695,38 +2797,25 @@ impl ShellApp {
             window.set_window_level(WindowLevel::AlwaysOnTop);
             window.set_visible(true);
         }
-        let before = self
-            .popout(id)
-            .map(|pop| (pop.width_dip, pop.height_dip));
-        self.redraw_popout(id, event_loop);
-        let after = self
-            .popout(id)
-            .map(|pop| (pop.width_dip, pop.height_dip));
-        if before != after {
-            // A floating window centres for its fitted size, not the one it started with.
-            if let Some(pop) = self.popout_mut(id).filter(|pop| pop.anchor == PopoutAnchor::Free) {
-                pop.placed = false;
+        let settled = self.paint_parked_popout(id, event_loop);
+        if !self.popout_visible(id) {
+            // The first frame closed it (Esc, a command) — nothing to reveal.
+            if let Some(pop) = self.popout_mut(id) {
+                pop.surface.hold_offscreen = false;
             }
-            locked = self.lock_popout_geom(id);
-            place_popout_offscreen(self.popout(id));
-            self.sync_popout_surface(id);
-            self.redraw_popout(id, event_loop);
+            return;
         }
-        if let Some(pop) = self.popout_mut(id) {
-            pop.surface.hold_offscreen = false;
-        }
-        place_popout_hidden(self.popout(id));
-        if let Some(pop) = self.popout(id) {
-            pop.surface.window().request_redraw();
-        }
+        self.reveal_popout(id, settled);
         if take_focus {
             self.activate_popout_foreground(id);
         }
-        if let Some((x, y, width, height, scale)) = locked {
-            logutil::info(&format!(
-                "ui show {:?} pos=({x},{y}) size={width}x{height} scale={scale:.2}",
-                id
-            ));
+        if let (Some((.., scale)), Some(pop)) = (locked, self.popout(id)) {
+            if let (Some(pos), Some(size)) = (pop.surface.locked_pos, pop.surface.locked_size) {
+                logutil::info(&format!(
+                    "ui show {:?} pos=({},{}) size={}x{} scale={scale:.2} settled={settled}",
+                    id, pos.x, pos.y, size.width, size.height
+                ));
+            }
         }
         if !self.popout(id).is_some_and(|pop| pop.anchor == PopoutAnchor::Free) {
             self.ensure_auto_hide_revealed();
@@ -2748,6 +2837,7 @@ impl ShellApp {
             pop.visible = false;
             pop.saw_focus = false;
             pop.placed = false;
+            pop.surface.hold_offscreen = false;
             pop.surface.window().set_visible(false);
         }
         if id == PopoutId::Wifi {
@@ -2864,7 +2954,8 @@ impl ShellApp {
         pop.surface.enforce_locked_geom();
         if placed.is_none() {
             pop.placed = true;
-            if pop.visible {
+            // Parked for a paint: `reveal_popout` moves it, not this relock.
+            if pop.visible && !pop.surface.hold_offscreen {
                 place_popout_hidden(Some(pop));
             }
             logutil::info(&format!(
@@ -2963,7 +3054,22 @@ impl ShellApp {
         }
         pop.width_dip = width;
         pop.height_dip = height;
+        if pop.surface.hold_offscreen {
+            // `paint_parked_popout` relocks and repaints for the new size.
+            return;
+        }
+        // On screen: resizing under a stale buffer shows the clear colour. Park, then
+        // the redraw below paints the new size off-screen and reveals it once.
+        let park = pop.visible && pop.anchor != PopoutAnchor::Free;
+        if park {
+            pop.surface.hold_offscreen = true;
+            place_popout_offscreen(Some(&*pop));
+        }
         let _ = self.lock_popout_geom(id);
+        if park {
+            place_popout_offscreen(self.popout(id));
+            self.sync_popout_surface(id);
+        }
         if let Some(pop) = self.popout(id) {
             pop.surface.window().request_redraw();
         }
@@ -3295,6 +3401,10 @@ impl ShellApp {
             let left = until.saturating_duration_since(Instant::now()).as_millis() as u64;
             ms = ms.min(left.max(32));
         }
+        if let Some(at) = self.launch_dismiss_at {
+            let left = at.saturating_duration_since(Instant::now()).as_millis() as u64;
+            ms = ms.min(left.max(16));
+        }
         if self.display_state.deadline.is_some() {
             // Confirm countdown repaints about twice a second.
             ms = ms.min(500);
@@ -3312,6 +3422,32 @@ impl ShellApp {
         if outcome.dismissed > 0 && self.popout_visible(PopoutId::Start) {
             // Only re-grab FG when we actually closed a native host this tick.
             self.activate_popout_foreground(PopoutId::Start);
+        }
+    }
+
+    /// Flyouts go before a tools launch (Task Manager, LiteShell folder, ms-settings);
+    /// the floating windows (Files, Personalize, Display) stay.
+    fn dismiss_for_launch(&mut self, event_loop: &ActiveEventLoop) {
+        self.clear_thumb_preview();
+        self.hide_dismissible_popouts(event_loop);
+        self.launch_dismiss_at = Some(Instant::now() + Duration::from_millis(LAUNCH_DISMISS_MS));
+        event_loop.set_control_flow(self.wait_flow());
+    }
+
+    /// The launched app was already open: it takes the foreground without a shell hook
+    /// event, so a flyout opened in between would stay. Check the foreground once more.
+    fn tick_launch_dismiss(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(at) = self.launch_dismiss_at else {
+            return;
+        };
+        if Instant::now() < at {
+            return;
+        }
+        self.launch_dismiss_at = None;
+        let fg = unsafe { GetForegroundWindow() }.0 as isize;
+        if fg != 0 && !self.our_hwnds().contains(&fg) && !hwnd_in_this_process(fg) {
+            self.clear_thumb_preview();
+            self.hide_dismissible_popouts(event_loop);
         }
     }
 
@@ -4848,21 +4984,34 @@ impl ShellApp {
                 let _ = notifications::clear_all();
                 self.refresh_toasts();
             }
-            BarCmd::OpenTaskMgr => taskbar::open_uri("taskmgr"),
+            BarCmd::OpenTaskMgr => {
+                self.dismiss_for_launch(event_loop);
+                taskbar::open_uri("taskmgr");
+            }
             BarCmd::OpenLiteShellDir => {
+                self.dismiss_for_launch(event_loop);
                 let dir = crate::logutil::app_dir();
                 taskbar::open_uri(&dir.to_string_lossy());
             }
-            BarCmd::OpenSound => taskbar::open_uri("ms-settings:sound"),
-            BarCmd::OpenWifiSettings => taskbar::open_uri("ms-settings:network-wifi"),
-            BarCmd::OpenBtSettings => taskbar::open_uri("ms-settings:bluetooth"),
+            BarCmd::OpenSound => {
+                self.dismiss_for_launch(event_loop);
+                taskbar::open_uri("ms-settings:sound");
+            }
+            BarCmd::OpenWifiSettings => {
+                self.dismiss_for_launch(event_loop);
+                taskbar::open_uri("ms-settings:network-wifi");
+            }
+            BarCmd::OpenBtSettings => {
+                self.dismiss_for_launch(event_loop);
+                taskbar::open_uri("ms-settings:bluetooth");
+            }
             BarCmd::OpenLanguageSettings => {
+                self.dismiss_for_launch(event_loop);
                 taskbar::open_uri("ms-settings:regionlanguage");
-                self.hide_popout(PopoutId::Language, event_loop);
             }
             BarCmd::OpenPowerSettings => {
+                self.dismiss_for_launch(event_loop);
                 taskbar::open_uri("ms-settings:powersleep");
-                self.hide_popout(PopoutId::Battery, event_loop);
             }
             BarCmd::ToggleDesktop => {
                 // Keep the bar; only dismiss flyouts. Win+D must not bury LiteShell.
@@ -4885,9 +5034,32 @@ impl ShellApp {
                     > f32::EPSILON
                     || self.settings.edge_accent_enabled != next.edge_accent_enabled
                     || self.settings.edge_accent_rgb != next.edge_accent_rgb;
-                let opacity_changed = (self.settings.bar_opacity - next.bar_opacity).abs()
-                    > f32::EPSILON
-                    || (self.settings.popout_opacity - next.popout_opacity).abs() > f32::EPSILON;
+                // The strip colour reaches DWM only while the window border uses it.
+                let window_accent_changed = self.settings.window_accent_enabled
+                    != next.window_accent_enabled
+                    || (next.window_accent_enabled
+                        && self.settings.edge_accent_rgb != next.edge_accent_rgb)
+                    || self.settings.window_accent_liteshell != next.window_accent_liteshell
+                    || self.settings.window_accent_explorer != next.window_accent_explorer
+                    || self.settings.window_accent_all != next.window_accent_all;
+                let popout_opacity_changed =
+                    (self.settings.popout_opacity - next.popout_opacity).abs() > f32::EPSILON;
+                // Only the look differs (opacity, colours, accent): nothing moves, so no
+                // bar re-place and no popout relock — those are what flicker on a drag.
+                let look_only = {
+                    let mut probe = next.clone();
+                    probe.theme = self.settings.theme;
+                    probe.panel_rgb = self.settings.panel_rgb;
+                    probe.edge_accent_rgb = self.settings.edge_accent_rgb;
+                    probe.edge_accent_enabled = self.settings.edge_accent_enabled;
+                    probe.window_accent_enabled = self.settings.window_accent_enabled;
+                    probe.window_accent_liteshell = self.settings.window_accent_liteshell;
+                    probe.window_accent_explorer = self.settings.window_accent_explorer;
+                    probe.window_accent_all = self.settings.window_accent_all;
+                    probe.bar_opacity = self.settings.bar_opacity;
+                    probe.popout_opacity = self.settings.popout_opacity;
+                    probe == self.settings
+                };
                 let declutter_on = next.declutter_shell_hosts
                     && !self.settings.declutter_shell_hosts;
                 let declutter_off = !next.declutter_shell_hosts
@@ -4920,17 +5092,27 @@ impl ShellApp {
                     crate::slim_hosts::restore_indexer();
                 }
                 if theme_changed {
-                    self.apply_chrome_all();
+                    let was_dark = chrome::is_dark();
+                    self.apply_chrome_style(false);
+                    if chrome::is_dark() != was_dark {
+                        self.apply_chrome_style(true);
+                    }
                     self.request_bar_redraw();
                     self.request_visible_popouts();
                 }
-                if opacity_changed || theme_changed {
+                if popout_opacity_changed {
                     self.apply_opacity_all();
                 }
                 if bar_look_changed {
                     self.request_bar_redraw();
                 }
-                self.persist_settings();
+                if window_accent_changed {
+                    crate::window_accent::configure(&self.settings);
+                }
+                settings::save(&self.settings);
+                if !look_only {
+                    self.relayout_after_settings();
+                }
                 if hide_native_changed {
                     self.place_bar();
                 }
@@ -5001,13 +5183,23 @@ impl ShellApp {
     }
 }
 
+/// Logon noise (stray Win wake while the session settles) must not open Start.
+const BOOT_TOGGLE_GRACE: Duration = Duration::from_millis(500);
+
 impl ApplicationHandler<UserEvent> for ShellApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         event_loop.set_control_flow(self.wait_flow());
         self.attach_displays(event_loop);
-        if self.pending_toggle {
-            self.pending_toggle = false;
+        // N7 — startup sweep: accent border on our windows and the already open ones.
+        crate::window_accent::configure(&self.settings);
+        if std::mem::take(&mut self.pending_toggle) {
             self.toggle(event_loop);
+        }
+        if std::mem::take(&mut self.pending_files) {
+            self.open_files_browser(event_loop);
+        }
+        if std::mem::take(&mut self.pending_search) {
+            self.open_search(event_loop);
         }
     }
 
@@ -5154,7 +5346,25 @@ impl ApplicationHandler<UserEvent> for ShellApp {
                 }
             }
             WindowEvent::RedrawRequested => {
-                self.redraw_popout(id, event_loop);
+                if id == PopoutId::TaskMenu
+                    && self.task_menu_target.is_none()
+                    && self.popout_visible(id)
+                {
+                    self.hide_popout(id, event_loop);
+                    return;
+                }
+                let parked = self
+                    .popout(id)
+                    .is_some_and(|pop| pop.visible && pop.surface.hold_offscreen);
+                if parked {
+                    // A fit changed the size on screen: paint the new size, then reveal.
+                    let settled = self.paint_parked_popout(id, event_loop);
+                    if self.popout_visible(id) {
+                        self.reveal_popout(id, settled);
+                    }
+                } else {
+                    self.redraw_popout(id, event_loop);
+                }
                 return;
             }
             WindowEvent::Resized(physical_size) => {
@@ -5182,6 +5392,14 @@ impl ApplicationHandler<UserEvent> for ShellApp {
             UserEvent::DismissFlyouts => {
                 self.clear_thumb_preview();
                 self.hide_dismissible_popouts(event_loop);
+            }
+            UserEvent::ForeignWindowActivated(hwnd) => {
+                // Rename prompt / thumbnail preview are LiteShell's too, though not listed.
+                if hwnd != 0 && !self.our_hwnds().contains(&hwnd) && !hwnd_in_this_process(hwnd)
+                {
+                    self.clear_thumb_preview();
+                    self.hide_dismissible_popouts(event_loop);
+                }
             }
             UserEvent::OpenExplorer => {
                 self.task_nav = None;
@@ -5232,7 +5450,7 @@ impl ApplicationHandler<UserEvent> for ShellApp {
                     (ColorTarget::EdgeAccent, Some(color)) => {
                         let mut next = self.settings.clone();
                         next.edge_accent_rgb = color;
-                        next.edge_accent_enabled = true;
+                        next.edge_accent_enabled |= !next.window_accent_enabled;
                         self.apply_bar_cmd(event_loop, BarCmd::ReplaceSettings(next));
                     }
                     (_, None) => {}
@@ -5277,6 +5495,7 @@ impl ApplicationHandler<UserEvent> for ShellApp {
         if matches!(cause, StartCause::ResumeTimeReached { .. }) {
             self.note_last_app_hwnd();
             self.tick_dismiss();
+            self.tick_launch_dismiss(event_loop);
             self.tick_wifi_refresh();
             self.tick_bt_refresh();
             self.tick_volume_osd(event_loop);
@@ -5327,6 +5546,7 @@ impl ApplicationHandler<UserEvent> for ShellApp {
             bar.destroy();
         }
         self.extra_bars.clear();
+        crate::window_accent::reset_all();
         work_area::restore();
         crate::explorer_bar::show_native_taskbars();
         logutil::error("winit event loop exiting");
@@ -10403,6 +10623,15 @@ fn paint_personalize_panel(
             // N2 — shelf theme, custom colours, bar body / window opacity (ReplaceSettings).
             let mut draft = settings.clone();
             let mut appearance_changed = false;
+            // Opacity in flight (bar, windows, time of the last `ReplaceSettings`): the
+            // sliders keep the dragged value while the settings lag behind the debounce.
+            let opacity_drag_id = egui::Id::new("personalize_opacity_drag");
+            let mut opacity_drag: Option<(f32, f32, f64)> =
+                ui.data(|data| data.get_temp(opacity_drag_id));
+            if let Some((bar, popout, _)) = opacity_drag {
+                draft.bar_opacity = bar;
+                draft.popout_opacity = popout;
+            }
             personalize_caption(ui, loc::t("Вигляд оболонки", "Shell appearance"));
             personalize_card(ui, |ui| {
                 ui.label(
@@ -10472,16 +10701,52 @@ fn paint_personalize_panel(
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::splat(4.0);
                     for rgb in EDGE_ACCENT_SWATCHES {
-                        let current = draft.edge_accent_enabled && draft.edge_accent_rgb == rgb;
+                        let accent_on = draft.edge_accent_enabled || draft.window_accent_enabled;
+                        let current = accent_on && draft.edge_accent_rgb == rgb;
                         if personalize_swatch(ui, rgb, current).clicked() && !current {
                             draft.edge_accent_rgb = rgb;
-                            draft.edge_accent_enabled = true;
+                            // A colour pick turns the strip on only when nothing uses the accent.
+                            draft.edge_accent_enabled |= !draft.window_accent_enabled;
                             appearance_changed = true;
                         }
                     }
                 });
+                // N7 — the same accent as the DWM border of real windows; own switch,
+                // independent of the bar strip.
+                appearance_changed |= ui
+                    .checkbox(
+                        &mut draft.window_accent_enabled,
+                        loc::t("Кольорова рамка вікон", "Accent window borders"),
+                    )
+                    .changed();
+                ui.add_enabled_ui(draft.window_accent_enabled, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        appearance_changed |= ui
+                            .checkbox(
+                                &mut draft.window_accent_liteshell,
+                                loc::t("Вікна LiteShell", "LiteShell windows"),
+                            )
+                            .changed();
+                        appearance_changed |= ui
+                            .checkbox(
+                                &mut draft.window_accent_explorer,
+                                loc::t("Провідник", "File Explorer"),
+                            )
+                            .changed();
+                        appearance_changed |= ui
+                            .checkbox(
+                                &mut draft.window_accent_all,
+                                loc::t("Усі вікна", "All windows"),
+                            )
+                            .changed();
+                    });
+                });
                 ui.horizontal(|ui| {
-                    personalize_swatch(ui, draft.edge_accent_rgb, draft.edge_accent_enabled);
+                    personalize_swatch(
+                        ui,
+                        draft.edge_accent_rgb,
+                        draft.edge_accent_enabled || draft.window_accent_enabled,
+                    );
                     if ui
                         .add_enabled(
                             !state.picker_open,
@@ -10505,13 +10770,11 @@ fn paint_personalize_panel(
                     });
                 });
                 ui.spacing_mut().slider_width = ui.available_width();
-                appearance_changed |= ui
-                    .add(
-                        Slider::new(&mut draft.bar_opacity, 0.0..=1.0)
-                            .show_value(false)
-                            .trailing_fill(true),
-                    )
-                    .changed();
+                let bar_slider = ui.add(
+                    Slider::new(&mut draft.bar_opacity, 0.0..=1.0)
+                        .show_value(false)
+                        .trailing_fill(true),
+                );
                 ui.horizontal(|ui| {
                     ui.colored_label(
                         chrome::text(),
@@ -10524,13 +10787,33 @@ fn paint_personalize_panel(
                         );
                     });
                 });
-                appearance_changed |= ui
-                    .add(
-                        Slider::new(&mut draft.popout_opacity, 0.70..=1.0)
-                            .show_value(false)
-                            .trailing_fill(true),
-                    )
-                    .changed();
+                let popout_slider = ui.add(
+                    Slider::new(&mut draft.popout_opacity, 0.70..=1.0)
+                        .show_value(false)
+                        .trailing_fill(true),
+                );
+                let slid = bar_slider.changed() || popout_slider.changed();
+                if slid || opacity_drag.is_some() {
+                    let dragging = bar_slider.dragged() || popout_slider.dragged();
+                    let now = ui.input(|i| i.time);
+                    let last_sent = opacity_drag.map_or(f64::NEG_INFINITY, |drag| drag.2);
+                    // A click / release goes out at once; a drag at most every interval.
+                    let due = !dragging || now - last_sent >= SLIDER_DEBOUNCE_SECS;
+                    let differs = (draft.bar_opacity - settings.bar_opacity).abs() > f32::EPSILON
+                        || (draft.popout_opacity - settings.popout_opacity).abs() > f32::EPSILON;
+                    if due && differs {
+                        appearance_changed = true;
+                    }
+                    opacity_drag = dragging.then_some((
+                        draft.bar_opacity,
+                        draft.popout_opacity,
+                        if due { now } else { last_sent },
+                    ));
+                    ui.data_mut(|data| match opacity_drag {
+                        Some(drag) => data.insert_temp(opacity_drag_id, drag),
+                        None => data.remove::<(f32, f32, f64)>(opacity_drag_id),
+                    });
+                }
                 ui.label(
                     RichText::new(loc::t(
                         "Прозорим стає лише тло панелі — значки лишаються чіткими. Вікна: Personalize / Files / Display. Колір тексту задає тема.",
@@ -12475,6 +12758,14 @@ fn place_popout_offscreen(pop: Option<&PopoutWin>) {
     }
 }
 
+fn hwnd_in_this_process(hwnd: isize) -> bool {
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(HWND(hwnd as *mut c_void), Some(&mut pid));
+    }
+    pid == std::process::id()
+}
+
 fn suppress_window_flash(hwnd: HWND) {
     unsafe {
         let disabled: i32 = 1;
@@ -12486,6 +12777,8 @@ fn suppress_window_flash(hwnd: HWND) {
         );
     }
     apply_immersive_dark(hwnd, chrome::is_dark());
+    // N7 — a new LiteShell surface takes the accent border right away.
+    crate::window_accent::on_window(hwnd.0 as isize);
 }
 
 fn apply_immersive_dark(hwnd: HWND, dark: bool) {

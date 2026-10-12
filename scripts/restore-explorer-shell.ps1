@@ -1,5 +1,5 @@
 # B0 panic: HKCU Winlogon Shell -> explorer.exe, then start Explorer as desktop shell.
-# Prefer running AFTER LiteShell has exited (host.cmd exit 42 / restore watchdog).
+# Prefer running AFTER LiteShell has exited (host exit 42 / restore watchdog).
 #   powershell -NoProfile -ExecutionPolicy Bypass -File "...\restore-explorer-shell.ps1"
 
 $ErrorActionPreference = "Stop"

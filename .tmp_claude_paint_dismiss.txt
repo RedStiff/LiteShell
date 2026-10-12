@@ -1,0 +1,26 @@
+You are in d:\Projects\LiteShell (sole-shell, UA). No commit. Ship code. End with PDB_EXIT=0|1.
+
+## Task: Paint flash + dismiss on tools launch
+File focus: `src/ui.rs` (and `src/chrome.rs` only if needed). Do NOT edit desktop.rs, shell_swap.rs, window_accent.rs, or add window_accent_enabled (other agent). Do NOT change pending_toggle/files/search (other agent) unless you collide — then leave pending alone.
+
+### A — White/gray flash on Start / context menus
+`present_popout`, `run_and_swap` (~clear_color hardcoded gray ~0.114):
+1. Clear opaque popouts with `chrome::panel()` RGB (not hardcoded gray). Transparent bar clear stays (0,0,0,0).
+2. After successful offscreen paint, avoid request_redraw on-screen if size stable.
+3. If fit changes size: park → paint → reveal again (no intermediate reveal of empty frame).
+4. TaskMenu: do not show without `task_menu_target`.
+
+### B — Gray panel / slider flicker
+`BarCmd::ReplaceSettings`:
+1. Only `bar_opacity` → bar redraw, no full `apply_chrome_all`.
+2. Only panel/theme → set_appearance + redraw; immersive dark only if dark/light flipped.
+3. Strip accent → bar redraw only; do not couple to window DWM here.
+4. Debounce Personalize sliders (~100ms or drag_stopped) before ReplaceSettings.
+
+### C — Dismiss flyouts on launch
+`apply_bar_cmd`:
+1. Before OpenTaskMgr / open LiteShell folder / ms-settings from tools: `hide_dismissible_popouts` (same as OpenLanguageSettings).
+2. After launch, schedule ~200ms FG re-check to dismiss again if TaskMgr already open (shell hook miss).
+3. Do not hide Free windows (Files / Personalize / Display).
+
+`cargo check`. Smoke notes UA.

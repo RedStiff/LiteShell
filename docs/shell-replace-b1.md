@@ -11,7 +11,7 @@
 | Елемент | Де |
 |---|---|
 | Opt-in реєстрація Shell | Settings → «Зробити LiteShell Shell (B1)» → `shell_swap::set_liteshell_shell` |
-| Host relaunch | `%LOCALAPPDATA%\LiteShell\liteshell-shell-host.cmd` (exit **42** → restore Explorer) |
+| Host relaunch | `%LOCALAPPDATA%\LiteShell\liteshell-shell-host.vbs`, `Shell` = `wscript.exe //B //nologo "…\liteshell-shell-host.vbs"` — без консолі (старий `host.cmd` показував порожнє вікно); exit **42** → restore Explorer |
 | Panic / rollback | Settings + `scripts/restore-explorer-shell.ps1` |
 | Offline register | `scripts/set-liteshell-shell.ps1` |
 | Work area | якщо Explorer taskbar **є** — лише overlay (без dual AppBar), SPI throttled; якщо зник — LiteShell AppBar + SPI |
@@ -32,7 +32,7 @@
 
 ## Exit B1
 
-- [x] Логін з Shell = host.cmd, лише LiteShell як shell UI (сесія 2026-10-10)
+- [x] Логін з Shell = host (тоді `.cmd`, тепер `.vbs`), лише LiteShell як shell UI (сесія 2026-10-10)
 - [x] Panic restore повертає Explorer **без logoff** (panic.flag / Settings + watchdog + host exit 42) — **C1.1** 2026-10-10
 - [x] RSS без shell-explorer зафіксовано — **~354 MB** shell-ish (таблиця в [shell-replace-b0.md](./shell-replace-b0.md))
 - [x] Handoff: exit 42 → host/watchdog стартує Explorer після смерті LiteShell; dismiss залишкового Progman при `Shell=LiteShell`
@@ -40,7 +40,7 @@
 
 ## C1.4 — Reboot checklist (sole-shell)
 
-Після Sign out / reboot з `Shell` = host.cmd перевір:
+Після Sign out / reboot з `Shell` = host.vbs перевір (порожньої консолі при логіні бути не повинно):
 
 1. Немає `Progman` / другого Explorer taskbar; є `LiteShellDesktop` + `LiteShellBar`.
 2. Іконки столу клікабельні; ПКМ: чекбокси сітки / автоупорядкування українською (якщо UI lang = uk).

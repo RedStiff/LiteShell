@@ -16,7 +16,7 @@
 | Паритет нативного таскбару Win11 (матриця gap) | [native-taskbar-parity.md](./native-taskbar-parity.md) |
 | Заміна Explorer: фази B0–B5, інвентар хостів, #34 → B2 | [liteshell-plan.md](./liteshell-plan.md) (секція B) |
 | B0 baseline RSS + panic rollback | [shell-replace-b0.md](./shell-replace-b0.md) |
-| B1 Winlogon Shell = LiteShell (host.cmd) | [shell-replace-b1.md](./shell-replace-b1.md) |
+| B1 Winlogon Shell = LiteShell (host.vbs) | [shell-replace-b1.md](./shell-replace-b1.md) |
 | Cairo overlay vs повний swap | [deploy-modes.md](./deploy-modes.md) |
 | Бар, положення, Wi-Fi/BT, хаб Control Panel | [control-surface.md](./control-surface.md) |
 | Відкат на `net10.0-windows` + WinForms (Acer Predator Tool) | [fallback-net10-winforms.md](./fallback-net10-winforms.md) |

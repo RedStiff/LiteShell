@@ -18,7 +18,8 @@ $ErrorActionPreference = "Stop"
 $Root = $Root.TrimEnd('\')
 $bin = Join-Path $Root "bin"
 $dstExe = Join-Path $bin "liteshell.exe"
-$hostCmd = Join-Path $Root "liteshell-shell-host.cmd"
+$hostVbs = Join-Path $Root "liteshell-shell-host.vbs"
+$hostCmd = Join-Path $Root "liteshell-shell-host.cmd" # legacy console host
 $restore = Join-Path $Root "restore-explorer-shell.ps1"
 $winlogon = "HKCU:\Software\Microsoft\Windows NT\CurrentVersion\Winlogon"
 
@@ -30,13 +31,14 @@ function Get-ShellValue {
     (Get-ItemProperty -Path $winlogon -Name Shell -ErrorAction SilentlyContinue).Shell
 }
 
-# Shell -> our host.cmd / exe, or a host elsewhere that launches the exe we are about to delete.
+# Shell -> our host script / exe, or a host elsewhere that launches the exe we are about to delete.
 function Test-ShellIsThisInstall([string]$Shell) {
     if (-not $Shell -or $Shell -notmatch "liteshell") { return $false }
     $value = [Environment]::ExpandEnvironmentVariables($Shell).Trim('"')
     if ($value.IndexOf("$Root\", [StringComparison]::OrdinalIgnoreCase) -ge 0) { return $true }
-    if ($value -match "\.cmd$" -and (Test-Path $value)) {
-        $body = Get-Content -Raw $value
+    # `wscript.exe //B //nologo "X:\...\host.vbs"` or a bare legacy host.cmd path.
+    if ($value -match '([A-Za-z]:\[^"]*\.(?:vbs|cmd))"?\s*$' -and (Test-Path $Matches[1])) {
+        $body = Get-Content -Raw $Matches[1]
         return ($body.IndexOf($dstExe, [StringComparison]::OrdinalIgnoreCase) -ge 0)
     }
     return $false
@@ -46,8 +48,8 @@ $shell = Get-ShellValue
 if (Test-ShellIsThisInstall $shell) {
     Write-Host "HKCU Shell points at this install ($shell) - restoring Explorer first"
     if ($PSCmdlet.ShouldProcess("HKCU Winlogon Shell", "Restore explorer.exe, stop LiteShell host")) {
-        # Stop the relaunch loop before LiteShell itself, or host.cmd brings it back.
-        Get-CimInstance Win32_Process -Filter "Name='cmd.exe'" -ErrorAction SilentlyContinue |
+        # Stop the relaunch loop before LiteShell itself, or the host brings it back.
+        Get-CimInstance Win32_Process -Filter "Name='wscript.exe' OR Name='cmd.exe'" -ErrorAction SilentlyContinue |
             Where-Object { $_.CommandLine -match "liteshell-shell-host" } |
             ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 
@@ -153,6 +155,7 @@ if ($PurgeData) {
         Get-ChildItem -Path $bin -File -Force | ForEach-Object { Remove-InstalledFile $_.FullName }
         if (-not (Get-ChildItem -Path $bin -Force)) { Remove-Item -Path $bin -Force }
     }
+    Remove-InstalledFile $hostVbs
     Remove-InstalledFile $hostCmd
     Remove-InstalledFile $restore
     if (Test-Path $Root) {

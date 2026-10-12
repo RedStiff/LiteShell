@@ -18,7 +18,8 @@ use crate::taskbar;
 const WINLOGON_SUBKEY: &str = r"Software\Microsoft\Windows NT\CurrentVersion\Winlogon";
 const SHELL_VALUE: &str = "Shell";
 const EXPLORER_SHELL: &str = "explorer.exe";
-const HOST_FILE_NAME: &str = "liteshell-shell-host.cmd";
+/// Windowless relaunch host (wscript). The old `.cmd` host made Winlogon show an empty console.
+const HOST_FILE_NAME: &str = "liteshell-shell-host.vbs";
 
 /// Host loop stops and restores Explorer when LiteShell exits with this code.
 pub const EXIT_RESTORE_EXPLORER: i32 = 42;
@@ -153,7 +154,7 @@ pub fn is_custom_shell() -> bool {
     }
 }
 
-/// HKCU Shell is our host.cmd or liteshell.exe (may still coexist until logoff).
+/// HKCU Shell is our host script or liteshell.exe (may still coexist until logoff).
 pub fn is_liteshell_shell_registered() -> bool {
     read_shell().is_some_and(|v| looks_like_liteshell_shell(&v))
 }
@@ -192,64 +193,80 @@ pub fn dismiss_explorer_shell_if_needed() {
         .status();
 }
 
+/// VBScript string literal body: `"` doubles.
+fn vbs_quote(value: &str) -> String {
+    value.replace('"', "\"\"")
+}
+
+fn host_script_body(exe: &Path) -> String {
+    // LiteShell is a GUI-subsystem exe, so there is no console to hide: it runs with
+    // SW_SHOWNORMAL (a hidden STARTUPINFO could swallow its first ShowWindow). Only the
+    // console child (powershell) gets style 0.
+    format!(
+        r#"' LiteShell B1 host: relaunch on crash; exit code {exit_code} restores Explorer.
+Option Explicit
+Dim sh, fso, exe, restore, ec
+Set sh = CreateObject("WScript.Shell")
+Set fso = CreateObject("Scripting.FileSystemObject")
+exe = "{exe}"
+restore = sh.ExpandEnvironmentStrings("%LOCALAPPDATA%") & "\LiteShell\restore-explorer-shell.ps1"
+Do
+  If Not fso.FileExists(exe) Then Exit Do
+  ec = sh.Run("""" & exe & """", 1, True)
+  If ec = {exit_code} Then Exit Do
+  WScript.Sleep 2000
+Loop
+If fso.FileExists(restore) Then
+  sh.Run "powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File """ & restore & """", 0, True
+Else
+  sh.RegWrite "HKCU\Software\Microsoft\Windows NT\CurrentVersion\Winlogon\Shell", "explorer.exe", "REG_SZ"
+  WScript.Sleep 1000
+  sh.Run """" & sh.ExpandEnvironmentStrings("%WINDIR%") & "\explorer.exe""", 1, False
+End If
+"#,
+        exe = vbs_quote(&exe.to_string_lossy()),
+        exit_code = EXIT_RESTORE_EXPLORER
+    )
+}
+
+/// Winlogon runs Shell through CreateProcess, which cannot start a `.vbs` by itself.
+fn host_shell_command(host: &Path) -> String {
+    format!("wscript.exe //B //nologo \"{}\"", host.display())
+}
+
 fn write_host_script(exe: &Path) -> Result<PathBuf, String> {
     let path = host_path();
-    let exe_str = exe.to_string_lossy();
-    // Copy restore script next to host.cmd so exit-42 path works offline.
+    // Copy restore script next to the host so exit-42 path works offline.
     let restore_src = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/restore-explorer-shell.ps1");
     let restore_dst = logutil::app_dir().join("restore-explorer-shell.ps1");
     if restore_src.is_file() {
         let _ = std::fs::copy(&restore_src, &restore_dst);
     }
-    let body = format!(
-        r#"@echo off
-setlocal
-rem LiteShell B1 host: relaunch on crash; exit code {exit_code} restores Explorer.
-set "LITESHELL={exe}"
-set "RESTORE=%LOCALAPPDATA%\LiteShell\restore-explorer-shell.ps1"
-:loop
-if not exist "%LITESHELL%" (
-  echo LiteShell binary missing: %LITESHELL%
-  goto restore
-)
-"%LITESHELL%"
-set "EC=%ERRORLEVEL%"
-if "%EC%"=="{exit_code}" goto restore
-timeout /t 2 /nobreak >nul
-goto loop
-:restore
-if exist "%RESTORE%" (
-  powershell -NoProfile -ExecutionPolicy Bypass -File "%RESTORE%"
-) else (
-  reg add "HKCU\Software\Microsoft\Windows NT\CurrentVersion\Winlogon" /v Shell /t REG_SZ /d explorer.exe /f >nul
-  timeout /t 1 /nobreak >nul
-  start "" "%WINDIR%\explorer.exe"
-)
-exit /b 0
-"#,
-        exe = exe_str,
-        exit_code = EXIT_RESTORE_EXPLORER
-    );
-    std::fs::write(&path, body).map_err(|err| format!("write host script: {err}"))?;
+    // UTF-16LE + BOM: wscript reads anything else as ANSI (non-ASCII profile paths).
+    let bytes: Vec<u8> = std::iter::once(0xFEFFu16)
+        .chain(host_script_body(exe).replace('\n', "\r\n").encode_utf16())
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    std::fs::write(&path, bytes).map_err(|err| format!("write host script: {err}"))?;
     Ok(path)
 }
 
-/// B1 opt-in: write host.cmd under LocalAppData and set HKCU Shell to it.
+/// B1 opt-in: write the silent host under LocalAppData and set HKCU Shell to it.
 /// Takes effect after sign-out / sign-in. Does not log off automatically.
 pub fn set_liteshell_shell() -> Result<PathBuf, String> {
     let exe = liteshell_exe_path().ok_or_else(|| "current_exe failed".to_string())?;
     let host = write_host_script(&exe)?;
-    write_shell(&host.to_string_lossy())?;
+    let shell = host_shell_command(&host);
+    write_shell(&shell)?;
     logutil::info(&format!(
-        "shell_swap: HKCU Winlogon Shell -> {} (exe={})",
-        host.display(),
+        "shell_swap: HKCU Winlogon Shell -> {shell} (exe={})",
         exe.display()
     ));
     Ok(host)
 }
 
 /// B0/B1 panic: tear down LiteShell surfaces, Shell → explorer.exe, exit 42.
-/// Explorer is started **after** this process exits (host.cmd and/or restore watchdog).
+/// Explorer is started **after** this process exits (host script and/or restore watchdog).
 /// Starting Explorer while LiteShell still holds SetShellWindow often needs logoff.
 pub fn restore_explorer_shell() {
     let was_custom = is_custom_shell();
@@ -259,6 +276,7 @@ pub fn restore_explorer_shell() {
     crate::explorer_bar::show_native_taskbars();
     // B5 revert: declutter policies (+ opt-in indexer) go back when Explorer does.
     crate::slim_hosts::restore_all_for_explorer();
+    crate::window_accent::reset_all();
 
     match write_shell(EXPLORER_SHELL) {
         Ok(()) => logutil::info("shell_swap: HKCU Winlogon Shell -> explorer.exe"),
@@ -269,7 +287,7 @@ pub fn restore_explorer_shell() {
     }
 
     if was_custom {
-        // Watchdog covers Start-Process / non-host launches; host.cmd also runs restore on 42.
+        // Watchdog covers Start-Process / non-host launches; the host also runs restore on 42.
         spawn_restore_watchdog();
         PENDING_EXIT.store(EXIT_RESTORE_EXPLORER, Ordering::SeqCst);
         logutil::info(&format!(
@@ -282,7 +300,7 @@ pub fn restore_explorer_shell() {
 }
 
 /// After LiteShell exits, run restore-explorer-shell.ps1 (Progman without logoff).
-/// Idempotent with host.cmd exit-42 path.
+/// Idempotent with the host exit-42 path.
 fn spawn_restore_watchdog() {
     let pid = std::process::id();
     let script = logutil::app_dir().join("restore-explorer-shell.ps1");
@@ -343,9 +361,33 @@ mod tests {
         assert!(looks_like_liteshell_shell(
             r"C:\Users\x\AppData\Local\LiteShell\liteshell-shell-host.cmd"
         ));
+        assert!(looks_like_liteshell_shell(&host_shell_command(Path::new(
+            r"C:\Users\x\AppData\Local\LiteShell\liteshell-shell-host.vbs"
+        ))));
         assert!(looks_like_liteshell_shell(
             r"D:\Projects\LiteShell\target\release\liteshell.exe"
         ));
+    }
+
+    #[test]
+    fn host_is_silent_vbs() {
+        let host = Path::new(r"C:\Users\x\AppData\Local\LiteShell").join(HOST_FILE_NAME);
+        let shell = host_shell_command(&host);
+        assert_eq!(
+            shell,
+            r#"wscript.exe //B //nologo "C:\Users\x\AppData\Local\LiteShell\liteshell-shell-host.vbs""#
+        );
+        assert!(!shell_leaf(&shell).eq_ignore_ascii_case(EXPLORER_SHELL));
+    }
+
+    #[test]
+    fn host_script_keeps_exit_42_restore() {
+        let body = host_script_body(Path::new(r"C:\LiteShell\bin\liteshell.exe"));
+        assert!(body.contains(r#"exe = "C:\LiteShell\bin\liteshell.exe""#));
+        assert!(body.contains("If ec = 42 Then Exit Do"));
+        assert!(body.contains("restore-explorer-shell.ps1"));
+        assert!(body.contains(r#""explorer.exe", "REG_SZ""#));
+        assert!(!body.contains("@echo"));
     }
 
     #[test]

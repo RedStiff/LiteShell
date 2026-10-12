@@ -1,0 +1,41 @@
+You are in d:\Projects\LiteShell (sole-shell, UA). No commit. Ship code. `cargo check` + targeted tests. End PDB_EXIT=0|1.
+
+Three bugs / features:
+
+## A — Desktop Paste missing + Ctrl+V dead (high)
+Background ПКМ uses `fill_shell_context_menu`; Paste is only appended in the `!shell_ok` fallback. When shell menu succeeds, Paste is often absent/broken in sole-shell. Ctrl+V has no handler (only F2).
+
+Fix in `desktop.rs`:
+1. On background menu (`hit.is_none()`), **always ensure** a working Paste: if shell labels lack paste («вставити»/«paste»), append `CMD_PASTE` (grayed when `!clipboard_has_files()`); if shell has paste, **reroute** that shell id → `CMD_PASTE` so LiteShell runs `paste_clipboard_files()` (same pattern as Rename / Refresh).
+2. `WM_KEYDOWN`: Ctrl+V → `paste_clipboard_files()` when clipboard has files (and optionally set pending place from cursor). Also Ctrl+Shift+N new folder if easy — optional.
+3. Unit-test helper that decides whether to append/reroute paste from sample labels.
+
+## B — Dismiss taskbar popouts on click in other apps (high)
+Bar click + desktop ЛКМ already dismiss. Clicking another app's window does not.
+`should_hide_popout` on Focused(false) is unreliable (AlwaysOnTop / focus races).
+
+Use existing shell hook: `attention::on_shell_hook` already gets `HSHELL_WINDOWACTIVATED` / rude. Extend:
+- Register a dismiss callback (like `set_flyout_dismisser` / `set_redraw`) from `ui` that sends `UserEvent::DismissFlyouts` when activated hwnd is **not** in LiteShell `our_hwnds` (bar, popouts, desktop).
+- Or poll FG in `AboutToWait` when any dismissible popout is open — but shell-hook is preferred.
+- Do **not** dismiss Free windows (Files / Personalize / Display) — only flyouts in `hide_dismissible_popouts`.
+- Ignore activation of our own HWNDs and of 0.
+
+## C — Window border accent like PowerToys (high)
+Settings already have `edge_accent_enabled` + `edge_accent_rgb` (bar strip line). Extend to real window borders via `DwmSetWindowAttribute(..., DWMWA_BORDER_COLOR, COLORREF, ...)`.
+
+Scopes (settings toggles or one mode enum — keep shippable):
+1. **LiteShell windows** (bar + Free popouts + flyouts) — always when accent enabled.
+2. **Explorer / file-manager windows** (class `CabinetWClass` / `ExploreWClass`) when accent enabled — optional checkbox default on.
+3. **All top-level visible app windows** (skip tool windows, our desktop, Progman/WorkerW, Shell_TrayWnd) — optional checkbox default off or on if safe; PowerToys FancyZones-style.
+
+Apply on: settings change, shell hook window create/activate (re-apply), startup sweep `EnumWindows`.
+Reset to `DWMWA_COLOR_DEFAULT` (0xFFFFFFFF) when accent disabled / Explorer restore.
+COLORREF is 0x00BBGGRR.
+
+UI: under «Підсвітка краю панелі» add «Вікна LiteShell» (on with accent), «Провідник», «Усі вікна» checkboxes. Persist in settings.json.
+
+## Constraints
+UA `loc::t`. Prefer small new module `window_accent.rs` if EnumWindows logic is large. Do not delete SystemApps. Docs one-liner in liteshell-plan N table.
+
+## Smoke notes in reply
+Paste ПКМ + Ctrl+V; open Start → click Notepad → Start closes; enable accent → colored borders on LiteShell / Explorer / all.
