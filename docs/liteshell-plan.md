@@ -23,7 +23,7 @@ src/
   desktop.rs        # B3 wallpaper + icons; SetShellWindow; show_desktop
   files.rs          # B4 Known Folders browser popout
   popout_geom.rs    # M: Free-window title-bar / resize hit test + popouts.json sizes
-  shell_swap.rs     # B0/B1 Winlogon Shell + host.cmd + exit 42
+  shell_swap.rs     # B0/B1 Winlogon Shell + host.vbs (silent) + exit 42; activate: docs/dev-shell-activate.md
   explorer_bar.rs   # Cairo hide native taskbar
   work_area.rs /   slim_hosts.rs / cpl.rs / jumplist.rs / thumb_preview.rs
   startup_run.rs    # sole-shell: HK* Run + Startup folder (Explorer would do this)

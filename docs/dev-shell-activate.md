@@ -10,6 +10,17 @@
      $_.Name -eq 'liteshell.exe' -or $_.CommandLine -match 'liteshell-shell-host'
    } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
    ```
+   Якщо Winlogon (`AutoRestartShell`) за ~1 с піднімає host знову і білд падає з
+   `failed to remove file ...liteshell.exe (os error 5)` — не вбивати по колу, а звільнити
+   шлях: запущений exe можна перейменувати, копія лишається для host-а на час білду:
+   ```powershell
+   $rel = "$PWD\target\release"
+   Rename-Item "$rel\liteshell.exe" 'liteshell.running-old.exe'
+   Copy-Item "$rel\liteshell.running-old.exe" "$rel\liteshell.exe"
+   cargo build --release
+   # далі п.1 (stop) → п.3–5; Winlogon сам стартує host через wscript — другий раз не запускати
+   Remove-Item "$rel\liteshell.running-old.exe" -Force
+   ```
 2. **`cargo build --release`** у корені репо. Перевірити mtime exe:
    ```powershell
    (Get-Item target\release\liteshell.exe).LastWriteTime

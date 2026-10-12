@@ -3799,17 +3799,16 @@ fn delete_items(owner: HWND, paths: &[PathBuf], permanent: bool, confirm: bool) 
         SHFileOperationW, FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOCONFIRMMKDIR,
         FOF_WANTNUKEWARNING, SHFILEOPSTRUCTW,
     };
-    use windows::Win32::UI::WindowsAndMessaging::{
-        MessageBoxW, IDYES, MB_ICONWARNING, MB_YESNO,
-    };
     if paths.is_empty() {
         return;
     }
     let prompt = if paths.len() == 1 {
-        let name = paths[0]
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| paths[0].to_string_lossy().into_owned());
+        let name = crate::shell_ops::elide_name(
+            &paths[0]
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| paths[0].to_string_lossy().into_owned()),
+        );
         if permanent {
             loc::owned(
                 format!("Остаточно видалити «{name}»?"),
@@ -3835,18 +3834,14 @@ fn delete_items(owner: HWND, paths: &[PathBuf], permanent: bool, confirm: bool) 
             )
         }
     };
-    let prompt_w: Vec<u16> = prompt.encode_utf16().chain(std::iter::once(0)).collect();
-    let title = loc::wide("Робочий стіл LiteShell", "LiteShell Desktop");
+    // LiteShell's own Так / Ні prompt (rename chrome) — not a Win32 message box.
     if confirm || permanent {
-        let answer = unsafe {
-            MessageBoxW(
-                Some(owner),
-                PCWSTR(prompt_w.as_ptr()),
-                PCWSTR(title.as_ptr()),
-                MB_YESNO | MB_ICONWARNING,
-            )
+        let title = if permanent {
+            loc::t("Остаточне видалення", "Permanent delete")
+        } else {
+            loc::t("Видалення", "Delete")
         };
-        if answer != IDYES {
+        if !crate::shell_ops::confirm_owned(Some(owner), &prompt, title) {
             return;
         }
     }

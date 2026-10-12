@@ -2,15 +2,37 @@
 //! Also wakes flyout dismiss when a foreign window is activated.
 
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
-    RegisterShellHookWindow, RegisterWindowMessageW, HSHELL_HIGHBIT, HSHELL_REDRAW,
-    HSHELL_WINDOWACTIVATED, HSHELL_WINDOWCREATED, HSHELL_WINDOWDESTROYED,
+    GetAncestor, IsWindowVisible, RegisterShellHookWindow, GA_ROOT, RegisterWindowMessageW, HSHELL_HIGHBIT,
+    HSHELL_REDRAW, HSHELL_WINDOWACTIVATED, HSHELL_WINDOWCREATED, HSHELL_WINDOWDESTROYED,
 };
+
+const EVENT_SYSTEM_FOREGROUND: u32 = 0x0003;
+const EVENT_OBJECT_SHOW: u32 = 0x8002;
+const OBJID_WINDOW: i32 = 0;
+const WINEVENT_OUTOFCONTEXT: u32 = 0;
+const WINEVENT_SKIPOWNPROCESS: u32 = 2;
+
+type WinEventProc = unsafe extern "system" fn(isize, u32, HWND, i32, i32, u32, u32);
+
+// SetWinEventHook lives behind the `Win32_UI_Accessibility` feature — declared here instead.
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn SetWinEventHook(
+        event_min: u32,
+        event_max: u32,
+        module: *mut core::ffi::c_void,
+        callback: Option<WinEventProc>,
+        process: u32,
+        thread: u32,
+        flags: u32,
+    ) -> isize;
+}
 
 /// `HSHELL_FLASH` = `HSHELL_REDRAW | HSHELL_HIGHBIT` (not always named in windows-rs).
 const HSHELL_FLASH: u32 = HSHELL_REDRAW | HSHELL_HIGHBIT;
@@ -19,6 +41,11 @@ const HSHELL_RUDEAPPACTIVATED: u32 = HSHELL_WINDOWACTIVATED | HSHELL_HIGHBIT;
 
 static FLASHED: OnceLock<Mutex<HashSet<isize>>> = OnceLock::new();
 static SHELLHOOK_MSG: AtomicU32 = AtomicU32::new(0);
+static FOREGROUND_HOOK: AtomicIsize = AtomicIsize::new(0);
+static SHOW_HOOK: AtomicIsize = AtomicIsize::new(0);
+/// First delivery of each source is logged — proof the hook is live.
+static SHELLHOOK_SEEN: AtomicBool = AtomicBool::new(false);
+static FOREGROUND_SEEN: AtomicBool = AtomicBool::new(false);
 static REDRAW: OnceLock<Arc<dyn Fn() + Send + Sync>> = OnceLock::new();
 /// When a non-LiteShell HWND is activated — dismiss Start / TaskMenu / … flyouts.
 static FOREIGN_ACTIVATE: OnceLock<Arc<dyn Fn(isize) + Send + Sync>> = OnceLock::new();
@@ -50,6 +77,95 @@ pub fn register_shell_hook(hwnd: HWND) {
             crate::logutil::error("RegisterShellHookWindow failed");
         }
     }
+    install_foreground_hook();
+}
+
+/// Shell hook messages only cover «taskbar» windows and can be missed altogether; the
+/// foreground WinEvent reports every activation. Out-of-context: the callback runs on
+/// this (UI) thread from its message loop.
+fn install_foreground_hook() {
+    if FOREGROUND_HOOK.load(Ordering::SeqCst) != 0 {
+        return;
+    }
+    let hook = unsafe {
+        SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_FOREGROUND,
+            std::ptr::null_mut(),
+            Some(foreground_event),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        )
+    };
+    FOREGROUND_HOOK.store(hook, Ordering::SeqCst);
+    // N7: `HSHELL_WINDOWCREATED` can come before the window is visible (then it is no
+    // «app window» yet) and a window opened in the background is never activated.
+    let show = unsafe {
+        SetWinEventHook(
+            EVENT_OBJECT_SHOW,
+            EVENT_OBJECT_SHOW,
+            std::ptr::null_mut(),
+            Some(show_event),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        )
+    };
+    SHOW_HOOK.store(show, Ordering::SeqCst);
+    crate::logutil::info(&format!(
+        "attention foreground hook installed={} show hook installed={}",
+        hook != 0,
+        show != 0
+    ));
+}
+
+unsafe extern "system" fn show_event(
+    _hook: isize,
+    _event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    id_child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    // Fires for every control, caret and cursor — only whole top-level windows matter.
+    if id_object != OBJID_WINDOW || id_child != 0 || hwnd.0.is_null() {
+        return;
+    }
+    if unsafe { GetAncestor(hwnd, GA_ROOT) } != hwnd {
+        return;
+    }
+    crate::window_accent::on_window(hwnd.0 as isize);
+}
+
+unsafe extern "system" fn foreground_event(
+    _hook: isize,
+    _event: u32,
+    hwnd: HWND,
+    _id_object: i32,
+    _id_child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    // A hidden helper window taking the foreground is not the user leaving a flyout.
+    if hwnd.0.is_null() || !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+        return;
+    }
+    let raw = hwnd.0 as isize;
+    if !FOREGROUND_SEEN.swap(true, Ordering::Relaxed) {
+        crate::logutil::info(&format!("attention: first foreground event hwnd={raw:#x}"));
+    }
+    on_foreign_activated(raw);
+}
+
+/// A window of another process became active: flyouts go, its border takes the accent.
+fn on_foreign_activated(hwnd: isize) {
+    if let Some(wake) = FOREIGN_ACTIVATE.get() {
+        wake(hwnd);
+    }
+    // Apps may reset their border on activation — re-apply (N7).
+    crate::window_accent::on_window(hwnd);
 }
 
 pub fn shellhook_msg() -> u32 {
@@ -62,6 +178,11 @@ pub fn on_shell_hook(wparam: WPARAM, lparam: LPARAM) {
     if hwnd == 0 {
         return;
     }
+    if !SHELLHOOK_SEEN.swap(true, Ordering::Relaxed) {
+        crate::logutil::info(&format!(
+            "attention: first shell hook message kind={kind} hwnd={hwnd:#x}"
+        ));
+    }
     let mut dirty = false;
     if kind == HSHELL_FLASH {
         if let Ok(mut set) = flashed().lock() {
@@ -71,11 +192,7 @@ pub fn on_shell_hook(wparam: WPARAM, lparam: LPARAM) {
         if let Ok(mut set) = flashed().lock() {
             dirty = set.remove(&hwnd);
         }
-        if let Some(wake) = FOREIGN_ACTIVATE.get() {
-            wake(hwnd);
-        }
-        // Apps may reset their border on activation — re-apply (N7).
-        crate::window_accent::on_window(hwnd);
+        on_foreign_activated(hwnd);
     } else if kind == HSHELL_WINDOWCREATED {
         crate::window_accent::on_window(hwnd);
     } else if kind == HSHELL_WINDOWDESTROYED {

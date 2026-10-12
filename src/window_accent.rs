@@ -2,9 +2,10 @@
 //! windows, Explorer folder windows and, opt-in, every top-level app window.
 //! Colour and scopes come from `Settings` (`edge_accent_*`, `window_accent_*`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use windows::core::BOOL;
 use windows::Win32::Foundation::{HWND, LPARAM};
@@ -20,6 +21,9 @@ use crate::settings::Settings;
 
 /// `DWMWA_COLOR_DEFAULT` — back to the system border colour.
 const COLOR_DEFAULT: u32 = 0xFFFF_FFFF;
+/// A new window (Explorer most of all) finishes its own frame setup after it is shown and
+/// can drop a border set that early — until it is this old every event re-applies.
+const SETTLE: Duration = Duration::from_secs(3);
 const DESKTOP_CLASS: &str = "LiteShellDesktop";
 const EXPLORER_CLASSES: [&str; 2] = ["CabinetWClass", "ExploreWClass"];
 /// Shell surfaces that are never an «app window».
@@ -55,9 +59,21 @@ static CONFIG: Mutex<Config> = Mutex::new(Config {
     explorer: false,
     all: false,
 });
-/// HWNDs whose border LiteShell coloured, with the `COLORREF` set — only these are ever
-/// reset, and a window that already has the wanted colour is not touched again.
-static TINTED: Mutex<Option<HashMap<isize, u32>>> = Mutex::new(None);
+struct Tint {
+    color: u32,
+    since: Instant,
+}
+
+#[derive(Default)]
+struct State {
+    /// HWNDs whose border LiteShell coloured, with the `COLORREF` set — only these are
+    /// ever reset, and a settled window that has the wanted colour is not touched again.
+    tinted: HashMap<isize, Tint>,
+    /// DWM refused these (elevated windows) — logged once each.
+    refused: HashSet<isize>,
+}
+
+static STATE: Mutex<Option<State>> = Mutex::new(None);
 
 fn colorref(rgb: [u8; 3]) -> u32 {
     (rgb[2] as u32) << 16 | (rgb[1] as u32) << 8 | rgb[0] as u32
@@ -105,7 +121,8 @@ fn config() -> Config {
     CONFIG.lock().map(|guard| *guard).unwrap_or_default()
 }
 
-fn scope_of(hwnd: HWND) -> Scope {
+/// Window class and the scope it falls into.
+fn scope_of(hwnd: HWND) -> (String, Scope) {
     unsafe {
         let mut buf = [0u16; 64];
         let len = GetClassNameW(hwnd, &mut buf).max(0) as usize;
@@ -113,16 +130,18 @@ fn scope_of(hwnd: HWND) -> Scope {
         let mut pid = 0u32;
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
         let tool = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0 != 0;
-        classify(
+        let scope = classify(
             &class,
             pid == GetCurrentProcessId(),
             IsWindowVisible(hwnd).as_bool(),
             tool,
-        )
+        );
+        (class, scope)
     }
 }
 
-fn set_border(hwnd: HWND, color: u32) -> bool {
+/// `DwmSetWindowAttribute(DWMWA_BORDER_COLOR)`; the HRESULT, 0 = set.
+fn set_border(hwnd: HWND, color: u32) -> u32 {
     unsafe {
         DwmSetWindowAttribute(
             hwnd,
@@ -130,15 +149,16 @@ fn set_border(hwnd: HWND, color: u32) -> bool {
             &color as *const u32 as *const c_void,
             std::mem::size_of::<u32>() as u32,
         )
-        .is_ok()
+        .map_or_else(|err| err.code().0 as u32, |()| 0)
     }
 }
 
-/// DWM call `wanted` needs for a window whose border LiteShell last set to `current`;
-/// `None` = already there (every activation re-applies — «Усі вікна» would flicker).
-fn border_update(current: Option<u32>, wanted: Option<u32>) -> Option<u32> {
+/// DWM call `wanted` needs for a window whose border LiteShell last set to `current`
+/// (colour, settled); `None` = already there (re-applying on every activation for good
+/// would be pointless DWM traffic under «Усі вікна»).
+fn border_update(current: Option<(u32, bool)>, wanted: Option<u32>) -> Option<u32> {
     match (current, wanted) {
-        (Some(have), Some(want)) if have == want => None,
+        (Some((have, true)), Some(want)) if have == want => None,
         (_, Some(want)) => Some(want),
         (Some(_), None) => Some(COLOR_DEFAULT),
         (None, None) => None,
@@ -148,24 +168,47 @@ fn border_update(current: Option<u32>, wanted: Option<u32>) -> Option<u32> {
 /// Colour or reset one window according to `config`.
 fn apply_to(hwnd: HWND, config: Config) {
     let key = hwnd.0 as isize;
-    let Ok(mut guard) = TINTED.lock() else {
+    let Ok(mut guard) = STATE.lock() else {
         return;
     };
-    let tinted = guard.get_or_insert_with(HashMap::new);
-    let wanted = wanted_color(config, scope_of(hwnd));
-    let Some(color) = border_update(tinted.get(&key).copied(), wanted) else {
+    let state = guard.get_or_insert_with(State::default);
+    let (class, scope) = scope_of(hwnd);
+    let wanted = wanted_color(config, scope);
+    let current = state
+        .tinted
+        .get(&key)
+        .map(|tint| (tint.color, tint.since.elapsed() >= SETTLE));
+    let Some(color) = border_update(current, wanted) else {
         return;
     };
-    match wanted {
-        Some(_) => {
-            // Elevated windows refuse (E_ACCESSDENIED) — nothing to undo there.
-            if set_border(hwnd, color) {
-                tinted.insert(key, color);
-            }
+    let hr = set_border(hwnd, color);
+    if wanted.is_none() {
+        state.tinted.remove(&key);
+        return;
+    }
+    if hr != 0 {
+        // Elevated windows refuse (E_ACCESSDENIED) — nothing to undo there.
+        if state.refused.insert(key) {
+            logutil::info(&format!(
+                "window_accent: refused hwnd={key:#x} class={class} scope={scope:?} hr={hr:#010x}"
+            ));
         }
+        return;
+    }
+    state.refused.remove(&key);
+    match state.tinted.get_mut(&key) {
+        Some(tint) => tint.color = color,
         None => {
-            tinted.remove(&key);
-            set_border(hwnd, color);
+            logutil::info(&format!(
+                "window_accent: tint hwnd={key:#x} class={class} scope={scope:?} color={color:#08x}"
+            ));
+            state.tinted.insert(
+                key,
+                Tint {
+                    color,
+                    since: Instant::now(),
+                },
+            );
         }
     }
 }
@@ -197,10 +240,14 @@ pub fn configure(settings: &Settings) {
         logutil::info(&format!("window_accent: {next:?}"));
     }
     // Windows that left the scope go back to the default colour.
-    let stale: Vec<isize> = TINTED
+    let stale: Vec<isize> = STATE
         .lock()
         .ok()
-        .and_then(|guard| guard.as_ref().map(|map| map.keys().copied().collect()))
+        .and_then(|guard| {
+            guard
+                .as_ref()
+                .map(|state| state.tinted.keys().copied().collect())
+        })
         .unwrap_or_default();
     for raw in stale {
         let hwnd = HWND(raw as *mut c_void);
@@ -213,9 +260,18 @@ pub fn configure(settings: &Settings) {
     if next.color.is_some() {
         sweep(next);
     }
+    if changed {
+        let tinted = STATE
+            .lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(|state| state.tinted.len()))
+            .unwrap_or(0);
+        logutil::info(&format!("window_accent: sweep done, tinted={tinted}"));
+    }
 }
 
-/// A window was created / activated (shell hook) or is a new LiteShell surface.
+/// A window was created / activated (shell hook, foreground event, foreground poll) or is
+/// a new LiteShell surface.
 pub fn on_window(hwnd: isize) {
     if hwnd == 0 {
         return;
@@ -226,11 +282,21 @@ pub fn on_window(hwnd: isize) {
     }
 }
 
+/// Periodic safety net: colour whatever no event reported (cheap — windows that already
+/// have the colour are not touched).
+pub fn refresh() {
+    let config = config();
+    if config.color.is_some() {
+        sweep(config);
+    }
+}
+
 /// Shell hook: the window is gone.
 pub fn forget(hwnd: isize) {
-    if let Ok(mut guard) = TINTED.lock() {
-        if let Some(map) = guard.as_mut() {
-            map.remove(&hwnd);
+    if let Ok(mut guard) = STATE.lock() {
+        if let Some(state) = guard.as_mut() {
+            state.tinted.remove(&hwnd);
+            state.refused.remove(&hwnd);
         }
     }
 }
@@ -240,10 +306,11 @@ pub fn reset_all() {
     if let Ok(mut guard) = CONFIG.lock() {
         *guard = Config::default();
     }
-    let tinted = TINTED
+    let tinted = STATE
         .lock()
         .ok()
         .and_then(|mut guard| guard.take())
+        .map(|state| state.tinted)
         .unwrap_or_default();
     for raw in tinted.into_keys() {
         let hwnd = HWND(raw as *mut c_void);
@@ -319,10 +386,12 @@ mod tests {
 
     #[test]
     fn border_update_skips_same_color() {
-        assert_eq!(border_update(Some(7), Some(7)), None);
+        assert_eq!(border_update(Some((7, true)), Some(7)), None);
+        // A window still settling takes the colour again — it may have dropped it.
+        assert_eq!(border_update(Some((7, false)), Some(7)), Some(7));
         assert_eq!(border_update(None, Some(7)), Some(7));
-        assert_eq!(border_update(Some(7), Some(9)), Some(9));
-        assert_eq!(border_update(Some(7), None), Some(COLOR_DEFAULT));
+        assert_eq!(border_update(Some((7, true)), Some(9)), Some(9));
+        assert_eq!(border_update(Some((7, true)), None), Some(COLOR_DEFAULT));
         assert_eq!(border_update(None, None), None);
     }
 }

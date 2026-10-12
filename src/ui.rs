@@ -30,12 +30,14 @@ use windows::Win32::Graphics::Gdi::{
     MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, RGN_OR,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, GetCapture, GetFocus, SetFocus, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, BringWindowToTop, CallWindowProcW, DefWindowProcW, GetClientRect,
-    GetCursorPos, GetForegroundWindow, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId,
-    SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowLongW,
-    SetWindowPos, ASFW_ANY, GWL_EXSTYLE, GWLP_WNDPROC, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT,
+    AllowSetForegroundWindow, BringWindowToTop, CallWindowProcW, DefWindowProcW, GetAncestor,
+    GetClientRect, GetCursorPos, GetForegroundWindow, GetWindowLongW, GetWindowRect,
+    GetWindowThreadProcessId, SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongPtrW,
+    SetWindowLongW, SetWindowPos, WindowFromPoint, ASFW_ANY, GA_ROOT, GWL_EXSTYLE, GWLP_WNDPROC, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT,
     HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HTTRANSPARENT,
     HWND_TOPMOST, LWA_ALPHA, SWP_NOACTIVATE, SWP_NOREDRAW, SWP_SHOWWINDOW, WM_ENTERSIZEMOVE,
     WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_NCACTIVATE, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCPAINT,
@@ -123,6 +125,26 @@ const DISMISS_ASYNC_RETRIES: u8 = 1;
 const DISMISS_RETRY_MS: u64 = 200;
 /// Foreground re-check after a tools launch (TaskMgr already open: no shell hook fires).
 const LAUNCH_DISMISS_MS: u64 = 200;
+/// Foreground / outside-click poll: while a flyout is open, and the pace of the accent
+/// border re-check of the foreground window.
+const FLYOUT_POLL_MS: u64 = 150;
+/// N7 safety net: full re-sweep of window borders this often.
+const ACCENT_SWEEP: Duration = Duration::from_secs(3);
+/// Flyouts a click elsewhere closes; the floating windows (Files, Personalize, Display)
+/// and the CPL hub stay until an explicit close.
+const DISMISSIBLE_POPOUTS: [PopoutId; 11] = [
+    PopoutId::Start,
+    PopoutId::Wifi,
+    PopoutId::Volume,
+    PopoutId::Bluetooth,
+    PopoutId::Overflow,
+    PopoutId::TaskMenu,
+    PopoutId::Settings,
+    PopoutId::WinX,
+    PopoutId::Calendar,
+    PopoutId::Language,
+    PopoutId::Battery,
+];
 /// Off-screen paints a popout may take for its fitted size to settle before the reveal.
 const PARKED_FIT_PASSES: u8 = 3;
 /// Personalize opacity sliders: at most one `ReplaceSettings` per this many seconds of drag.
@@ -801,6 +823,13 @@ struct ShellApp {
     dismiss_retries: u8,
     /// Tools launch pending its foreground re-check (`LAUNCH_DISMISS_MS`).
     launch_dismiss_at: Option<Instant>,
+    /// Last run of `tick_foreground`.
+    fg_poll_at: Instant,
+    accent_sweep_at: Instant,
+    /// Foreground window at the previous flyout poll; `None` = no flyout was open.
+    flyout_poll_fg: Option<isize>,
+    /// A mouse button was down at the previous flyout poll (a drag, not a new click).
+    flyout_mouse_down: bool,
     bar_textures: HashMap<String, TextureHandle>,
     overflow_textures: HashMap<String, TextureHandle>,
     icon_failed: HashSet<String>,
@@ -931,6 +960,10 @@ impl ShellApp {
             create_failed: false,
             dismiss_retries: 0,
             launch_dismiss_at: None,
+            fg_poll_at: Instant::now(),
+            accent_sweep_at: Instant::now(),
+            flyout_poll_fg: None,
+            flyout_mouse_down: false,
             bar_textures: HashMap::new(),
             overflow_textures: HashMap::new(),
             icon_failed: HashSet::new(),
@@ -1716,22 +1749,71 @@ impl ShellApp {
     }
 
     fn hide_dismissible_popouts(&mut self, event_loop: &ActiveEventLoop) {
-        for id in [
-            PopoutId::Start,
-            PopoutId::Wifi,
-            PopoutId::Volume,
-            PopoutId::Bluetooth,
-            PopoutId::Overflow,
-            PopoutId::TaskMenu,
-            PopoutId::Settings,
-            PopoutId::WinX,
-            PopoutId::Calendar,
-            PopoutId::Language,
-            PopoutId::Battery,
-        ] {
+        for id in DISMISSIBLE_POPOUTS {
             if self.popout_visible(id) {
                 self.hide_popout(id, event_loop);
             }
+        }
+    }
+
+    /// A flyout the foreground poll watches. The volume OSD is not one: it shows over
+    /// whatever the user is working in and times out by itself.
+    fn flyout_poll_wanted(&self) -> bool {
+        DISMISSIBLE_POPOUTS.into_iter().any(|id| {
+            self.popout_visible(id)
+                && !(id == PopoutId::Volume && self.volume_osd_until.is_some())
+        })
+    }
+
+    /// Throttled (`FLYOUT_POLL_MS`) look at the foreground window and the mouse:
+    /// - N7: the foreground window gets its accent border even when no hook reported it;
+    /// - flyouts close when the user clicks another app or the foreground moves to one.
+    ///   Focus loss and the shell hook miss the app that kept the foreground all along
+    ///   (the flyout never got it), so a click there is read off the mouse itself.
+    fn tick_foreground(&mut self, event_loop: &ActiveEventLoop) {
+        if self.fg_poll_at.elapsed() < Duration::from_millis(FLYOUT_POLL_MS) {
+            return;
+        }
+        self.fg_poll_at = Instant::now();
+        let fg = unsafe { GetForegroundWindow() }.0 as isize;
+        crate::window_accent::on_window(fg);
+        if self.accent_sweep_at.elapsed() >= ACCENT_SWEEP {
+            self.accent_sweep_at = Instant::now();
+            crate::window_accent::refresh();
+        }
+        if !self.flyout_poll_wanted() {
+            self.flyout_poll_fg = None;
+            self.flyout_mouse_down = false;
+            return;
+        }
+        // Always read: it also drains the «pressed since the last call» bits.
+        let (down, pressed) = mouse_buttons();
+        let was_down = std::mem::replace(&mut self.flyout_mouse_down, down);
+        let Some(last_fg) = self.flyout_poll_fg.replace(fg) else {
+            // First poll of this flyout: `pressed` may be a click from long before it.
+            return;
+        };
+        let ours = self.our_hwnds();
+        let foreign =
+            |hwnd: isize| hwnd != 0 && !ours.contains(&hwnd) && !hwnd_in_this_process(hwnd);
+        // A new press only: a slider dragged out of its flyout (button held since an
+        // earlier poll, or the mouse captured by a LiteShell window) is not a click away.
+        let new_press = pressed && !was_down && unsafe { GetCapture() }.0.is_null();
+        let clicked_away = new_press && foreign(window_under_cursor());
+        // Opening a flyout shuffles the foreground (native Start dismiss, focus grab).
+        let now = Instant::now();
+        let settled = self.dismiss_retries == 0
+            && !DISMISSIBLE_POPOUTS.into_iter().any(|id| {
+                self.popout(id)
+                    .is_some_and(|pop| pop.visible && now < pop.ignore_focus_loss_until)
+            });
+        let fg_moved = settled && fg != last_fg && foreign(fg);
+        if clicked_away || fg_moved {
+            logutil::info(&format!(
+                "ui flyout dismiss (poll) click={clicked_away} fg_moved={fg_moved} fg={fg:#x}"
+            ));
+            self.clear_thumb_preview();
+            self.hide_dismissible_popouts(event_loop);
         }
     }
 
@@ -3415,6 +3497,9 @@ impl ShellApp {
         if let Some(at) = self.launch_dismiss_at {
             let left = at.saturating_duration_since(Instant::now()).as_millis() as u64;
             ms = ms.min(left.max(16));
+        }
+        if self.flyout_poll_wanted() {
+            ms = ms.min(FLYOUT_POLL_MS);
         }
         if self.display_state.deadline.is_some() {
             // Confirm countdown repaints about twice a second.
@@ -5520,6 +5605,7 @@ impl ApplicationHandler<UserEvent> for ShellApp {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         self.note_last_app_hwnd();
+        self.tick_foreground(event_loop);
         event_loop.set_control_flow(self.wait_flow());
     }
 
@@ -12789,6 +12875,31 @@ fn set_popout_cloak(hwnd: HWND, cloak: bool) -> bool {
             std::mem::size_of::<i32>() as u32,
         )
         .is_ok()
+    }
+}
+
+/// Mouse buttons: `(one is down now, one is down or went down since the last call)`.
+fn mouse_buttons() -> (bool, bool) {
+    [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON]
+        .into_iter()
+        .fold((false, false), |(down, pressed), key| {
+            let state = unsafe { GetAsyncKeyState(i32::from(key.0)) } as u16;
+            (down | (state & 0x8000 != 0), pressed | (state & 0x8001 != 0))
+        })
+}
+
+/// Top-level window under the mouse cursor; 0 when there is none.
+fn window_under_cursor() -> isize {
+    unsafe {
+        let mut cursor = POINT::default();
+        if GetCursorPos(&mut cursor).is_err() {
+            return 0;
+        }
+        let hit = WindowFromPoint(cursor);
+        if hit.0.is_null() {
+            return 0;
+        }
+        GetAncestor(hit, GA_ROOT).0 as isize
     }
 }
 

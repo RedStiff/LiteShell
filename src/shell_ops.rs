@@ -41,8 +41,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetMessageW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, IsDialogMessageW, IsWindow,
     LoadCursorW, MessageBoxW, PostQuitMessage, RegisterClassW, SendMessageW, SetForegroundWindow,
     SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, BS_DEFPUSHBUTTON, BS_PUSHBUTTON,
-    CS_DBLCLKS, ES_AUTOHSCROLL, HMENU, IDC_ARROW, IDYES, MB_ICONINFORMATION, MB_ICONWARNING,
-    MB_OK, MB_SETFOREGROUND, MB_YESNO, MF_BYPOSITION, MSG, SWP_NOACTIVATE, SWP_NOSIZE,
+    CS_DBLCLKS, ES_AUTOHSCROLL, HMENU, IDC_ARROW, MB_ICONINFORMATION,
+    MB_OK, MB_SETFOREGROUND, MF_BYPOSITION, MSG, SWP_NOACTIVATE, SWP_NOSIZE,
     SWP_NOZORDER, SW_SHOW, SW_SHOWNORMAL, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
     WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLOREDIT,
     WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM, WM_INITMENUPOPUP, WM_MEASUREITEM, WM_MENUCHAR,
@@ -66,10 +66,12 @@ pub fn delete_to_recycle(owner: Option<HWND>, paths: &[PathBuf]) -> bool {
         return false;
     }
     let prompt = if paths.len() == 1 {
-        let name = paths[0]
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| paths[0].to_string_lossy().into_owned());
+        let name = elide_name(
+            &paths[0]
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| paths[0].to_string_lossy().into_owned()),
+        );
         loc::owned(
             format!("Перемістити «{name}» до Кошика?"),
             format!("Move '{name}' to the Recycle Bin?"),
@@ -81,18 +83,8 @@ pub fn delete_to_recycle(owner: Option<HWND>, paths: &[PathBuf]) -> bool {
             format!("Move {n} items to the Recycle Bin?"),
         )
     };
-    let prompt_w: Vec<u16> = prompt.encode_utf16().chain(std::iter::once(0)).collect();
-    let title = loc::wide("LiteShell", "LiteShell");
     let hwnd = owner.unwrap_or_default();
-    let answer = unsafe {
-        MessageBoxW(
-            Some(hwnd),
-            PCWSTR(prompt_w.as_ptr()),
-            PCWSTR(title.as_ptr()),
-            MB_YESNO | MB_ICONWARNING,
-        )
-    };
-    if answer != IDYES {
+    if !confirm_owned(owner, &prompt, loc::t("Видалення", "Delete")) {
         return false;
     }
     let mut from: Vec<u16> = Vec::new();
@@ -122,6 +114,20 @@ pub fn delete_to_recycle(owner: Option<HWND>, paths: &[PathBuf]) -> bool {
         ));
     }
     ok
+}
+
+/// File name short enough for a one-glance confirm: the middle of a long one becomes «…»
+/// (the extension stays readable).
+pub fn elide_name(name: &str) -> String {
+    const MAX: usize = 48;
+    const TAIL: usize = 12;
+    let chars: Vec<char> = name.chars().collect();
+    if chars.len() <= MAX {
+        return name.to_string();
+    }
+    let head: String = chars[..MAX - TAIL - 1].iter().collect();
+    let tail: String = chars[chars.len() - TAIL..].iter().collect();
+    format!("{head}…{tail}")
 }
 
 /// Prompt for a new name and rename `path` in place. Returns the new path on success.
@@ -1181,6 +1187,9 @@ const PROMPT_ID_CANCEL: i32 = 2;
 const PROMPT_ID_EDIT: i32 = 100;
 const PROMPT_ID_TITLE: i32 = 101;
 const EM_SETSEL: u32 = 0x00B1;
+// STATIC styles: wrap like an edit control (mid-word too), `&` is literal.
+const SS_EDITCONTROL: u32 = 0x2000;
+const SS_NOPREFIX: u32 = 0x0080;
 /// Chrome panel RGB(0x20,0x21,0x24) as COLORREF 0x00BBGGRR.
 const PROMPT_BG: COLORREF = COLORREF(0x00_24_21_20);
 const PROMPT_TEXT: COLORREF = COLORREF(0x00_ED_EA_E8);
@@ -1222,6 +1231,23 @@ pub fn prompt_text_owned(
     prompt: &str,
     title: &str,
     default: &str,
+) -> Option<String> {
+    run_prompt(owner, prompt, title, Some(default)).filter(|text| !text.is_empty())
+}
+
+/// Modal «Так / Ні» question in the same chrome as the rename prompt — instead of a
+/// Win32 `MessageBoxW`. Enter = Так (the default button), Esc = Ні.
+pub fn confirm_owned(owner: Option<HWND>, question: &str, title: &str) -> bool {
+    run_prompt(owner, question, title, None).is_some()
+}
+
+/// The prompt window: with `default` a text field + OK / Скасувати, without it a
+/// question + Так / Ні. `Some` = accepted (the field text, empty for a question).
+fn run_prompt(
+    owner: Option<HWND>,
+    prompt: &str,
+    title: &str,
+    default: Option<&str>,
 ) -> Option<String> {
     let owner = owner.filter(|h| !h.0.is_null());
     let busy = PROMPT.with(|state| {
@@ -1341,27 +1367,46 @@ pub fn prompt_text_owned(
             Some(LPARAM(1)),
         );
         let body_top = PROMPT_CAPTION_H;
+        // A question has the room of the missing text field and wraps (a name has no spaces).
+        let (label_style, label_h) = match default {
+            Some(_) => (0, 18),
+            None => (SS_EDITCONTROL | SS_NOPREFIX, 54),
+        };
         child(
             w!("STATIC"),
             &wide_null(prompt),
-            0,
+            label_style,
             none,
             -1,
-            (PROMPT_MARGIN, body_top + 8, width, 18),
+            (PROMPT_MARGIN, body_top + 8, width, label_h),
         );
-        let edit = child(
-            w!("EDIT"),
-            &wide_null(default),
-            tab | ES_AUTOHSCROLL as u32,
-            WS_EX_CLIENTEDGE,
-            PROMPT_ID_EDIT,
-            (PROMPT_MARGIN, body_top + 30, width, 24),
-        );
+        let edit = default.map(|default| {
+            let edit = child(
+                w!("EDIT"),
+                &wide_null(default),
+                tab | ES_AUTOHSCROLL as u32,
+                WS_EX_CLIENTEDGE,
+                PROMPT_ID_EDIT,
+                (PROMPT_MARGIN, body_top + 30, width, 24),
+            );
+            // Preselect the stem so typing replaces the name but keeps the extension.
+            let units = default.encode_utf16().count();
+            let stem = match default.rfind('.') {
+                Some(dot) if dot > 0 => default[..dot].encode_utf16().count(),
+                _ => units,
+            };
+            SendMessageW(edit, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(stem as isize)));
+            edit
+        });
+        let (accept, reject) = match default {
+            Some(_) => (loc::wide("OK", "OK"), loc::wide("Скасувати", "Cancel")),
+            None => (loc::wide("Так", "Yes"), loc::wide("Ні", "No")),
+        };
         let button_y = client_h - PROMPT_MARGIN - 28;
         let button_x = |slot: i32| PROMPT_W - PROMPT_MARGIN - 100 - (1 - slot) * 108;
-        child(
+        let accept_button = child(
             w!("BUTTON"),
-            &loc::wide("OK", "OK"),
+            &accept,
             tab | BS_DEFPUSHBUTTON as u32,
             none,
             PROMPT_ID_OK,
@@ -1369,19 +1414,12 @@ pub fn prompt_text_owned(
         );
         child(
             w!("BUTTON"),
-            &loc::wide("Скасувати", "Cancel"),
+            &reject,
             tab | BS_PUSHBUTTON as u32,
             none,
             PROMPT_ID_CANCEL,
             (button_x(1), button_y, 100, 28),
         );
-        // Preselect the stem so typing replaces the name but keeps the extension.
-        let units = default.encode_utf16().count();
-        let stem = match default.rfind('.') {
-            Some(dot) if dot > 0 => default[..dot].encode_utf16().count(),
-            _ => units,
-        };
-        SendMessageW(edit, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(stem as isize)));
 
         center_on_cursor_monitor(hwnd);
         if let Some(owner) = owner {
@@ -1389,7 +1427,7 @@ pub fn prompt_text_owned(
         }
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
-        let _ = SetFocus(Some(edit));
+        let _ = SetFocus(Some(edit.unwrap_or(accept_button)));
 
         let mut msg = MSG::default();
         while !PROMPT.with(|state| state.borrow().done) {
@@ -1411,13 +1449,12 @@ pub fn prompt_text_owned(
         let _ = DeleteObject(HGDIOBJ(font.0));
         let _ = DeleteObject(HGDIOBJ(title_hf.0));
     }
-    let result = PROMPT.with(|state| {
+    PROMPT.with(|state| {
         let mut state = state.borrow_mut();
         state.active = false;
         state.owner = None;
         state.result.take()
-    });
-    result.filter(|text| !text.is_empty())
+    })
 }
 
 /// Re-enable the owner first (so activation returns to it), then destroy the prompt.
@@ -1530,6 +1567,15 @@ fn center_on_cursor_monitor(hwnd: HWND) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn elide_name_keeps_short_and_tail() {
+        assert_eq!(elide_name("звіт.docx"), "звіт.docx");
+        let long = format!("{}.docx", "я".repeat(80));
+        let short = elide_name(&long);
+        assert_eq!(short.chars().count(), 48);
+        assert!(short.contains('…') && short.ends_with(".docx"));
+    }
 
     #[test]
     fn menu_label_normalized() {
