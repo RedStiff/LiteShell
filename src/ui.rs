@@ -21,7 +21,8 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::core::GUID;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
-    DwmSetWindowAttribute, DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_USE_IMMERSIVE_DARK_MODE,
+    DwmFlush, DwmSetWindowAttribute, DWMWA_CLOAK, DWMWA_TRANSITIONS_FORCEDISABLED,
+    DWMWA_USE_IMMERSIVE_DARK_MODE,
 };
 use windows::Win32::Graphics::Gdi::{
     ClientToScreen, CombineRgn, CreateRectRgn, CreateRoundRectRgn, CreateSolidBrush, DeleteObject,
@@ -2753,6 +2754,12 @@ impl ShellApp {
         if let Some(pop) = self.popout_mut(id) {
             pop.surface.hold_offscreen = false;
         }
+        if settled {
+            // Let DWM pick up the swapped frame before the uncloak shows the surface.
+            unsafe {
+                let _ = DwmFlush();
+            }
+        }
         place_popout_hidden(self.popout(id));
         if !settled {
             if let Some(pop) = self.popout(id) {
@@ -2812,7 +2819,7 @@ impl ShellApp {
         if let (Some((.., scale)), Some(pop)) = (locked, self.popout(id)) {
             if let (Some(pos), Some(size)) = (pop.surface.locked_pos, pop.surface.locked_size) {
                 logutil::info(&format!(
-                    "ui show {:?} pos=({},{}) size={}x{} scale={scale:.2} settled={settled}",
+                    "ui show {:?} pos=({},{}) size={}x{} scale={scale:.2} settled={settled} reveal=uncloak",
                     id, pos.x, pos.y, size.width, size.height
                 ));
             }
@@ -2839,6 +2846,10 @@ impl ShellApp {
             pop.placed = false;
             pop.surface.hold_offscreen = false;
             pop.surface.window().set_visible(false);
+            // Hidden mid-park: no stale cloak for a show that skips `present_popout`.
+            if let Some(hwnd) = pop.surface.hwnd() {
+                set_popout_cloak(hwnd, false);
+            }
         }
         if id == PopoutId::Wifi {
             self.wifi_opened_at = None;
@@ -12736,8 +12747,13 @@ fn place_popout_hidden(pop: Option<&PopoutWin>) {
             SWP_NOACTIVATE | SWP_NOREDRAW,
         );
     }
+    set_popout_cloak(hwnd, false);
 }
 
+/// Park a popout for its first paint: DWM-cloaked at the real rect, so the frame lands
+/// in the surface DWM shows on reveal. A window painted at -32000 is clipped away and
+/// comes back with an empty (white) surface for one frame. Off-screen only when the
+/// cloak is refused or the rect is not locked yet.
 fn place_popout_offscreen(pop: Option<&PopoutWin>) {
     let Some(pop) = pop else {
         return;
@@ -12745,16 +12761,34 @@ fn place_popout_offscreen(pop: Option<&PopoutWin>) {
     let (Some(hwnd), Some(size)) = (pop.surface.hwnd(), pop.surface.locked_size) else {
         return;
     };
+    let (x, y) = match pop.surface.locked_pos {
+        Some(pos) if set_popout_cloak(hwnd, true) => (pos.x, pos.y),
+        _ => (-32_000, -32_000),
+    };
     unsafe {
         let _ = SetWindowPos(
             hwnd,
             Some(HWND_TOPMOST),
-            -32_000,
-            -32_000,
+            x,
+            y,
             size.width as i32,
             size.height as i32,
             SWP_NOACTIVATE | SWP_NOREDRAW,
         );
+    }
+}
+
+/// `DWMWA_CLOAK`: the window keeps composing into its surface but is not shown.
+fn set_popout_cloak(hwnd: HWND, cloak: bool) -> bool {
+    let value: i32 = i32::from(cloak);
+    unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAK,
+            &value as *const i32 as *const c_void,
+            std::mem::size_of::<i32>() as u32,
+        )
+        .is_ok()
     }
 }
 
@@ -13008,8 +13042,11 @@ unsafe extern "system" fn frameless_wnd_proc(
             let hdc = HDC(wparam.0 as *mut c_void);
             let mut rc = RECT::default();
             let _ = GetClientRect(hwnd, &mut rc);
-            // COLORREF is 0x00BBGGRR for chrome panel RGB(0x20,0x21,0x24).
-            let brush = CreateSolidBrush(COLORREF(0x00_24_21_20));
+            // COLORREF is 0x00BBGGRR — the live theme panel, same as the GL clear.
+            let panel = chrome::panel();
+            let brush = CreateSolidBrush(COLORREF(
+                u32::from(panel.r()) | u32::from(panel.g()) << 8 | u32::from(panel.b()) << 16,
+            ));
             let _ = FillRect(hdc, &rc, brush);
             let _ = DeleteObject(brush.into());
         }

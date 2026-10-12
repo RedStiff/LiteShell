@@ -60,7 +60,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\uninstall-liteshell.
 | Звідки | `target\release`, або тека самого скрипта (portable zip: exe + dll + `scripts\`), або `-Source` |
 | Ярлик | Start Menu поточного користувача → LiteShell (`-NoShortcut` — без нього) |
 | Повторний запуск | оновлення на місці; якщо встановлена копія запущена — відмова з підказкою, `-Force` зупиняє й запускає знову |
-| Режим B | лише `-RegisterShell` (викликає `set-liteshell-shell.ps1 -Exe <bin>`) або Settings у встановленій копії; діє після sign-out / sign-in |
+| Режим B | лише `-RegisterShell` (викликає `set-liteshell-shell.ps1 -Exe <bin>`) або Settings у встановленій копії; діє після sign-out / sign-in. Після **будь-якої** зміни коду sole-shell — див. [dev-shell-activate.md](./dev-shell-activate.md) (rebuild + silent host.vbs, не лишати host.cmd) |
 | Видалення | якщо HKCU Shell вказує на цю інсталяцію — спершу зупиняє host і запускає `restore-explorer-shell.ps1`, потім прибирає `bin`, host.vbs, ярлик |
 | Дані | лишаються; `-PurgeData` стирає всю `%LOCALAPPDATA%\LiteShell` |
 

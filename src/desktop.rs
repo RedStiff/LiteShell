@@ -2033,7 +2033,7 @@ unsafe extern "system" fn desktop_wndproc(
                 .into_iter()
                 .filter(|p| !is_shell_namespace_path(p))
                 .collect();
-            delete_items(hwnd, &paths, shift_held());
+            delete_items(hwnd, &paths, shift_held(), true);
             LRESULT(0)
         }
         WM_KEYDOWN if wparam.0 == VK_V.0 as usize && ctrl_held() => {
@@ -2220,7 +2220,7 @@ fn on_mouse_move(hwnd: HWND, x: i32, y: i32) {
     }
 }
 
-fn on_lbutton_up(hwnd: HWND, _x: i32, _y: i32) {
+fn on_lbutton_up(hwnd: HWND, x: i32, y: i32) {
     unsafe {
         let _ = ReleaseCapture();
     }
@@ -2228,11 +2228,40 @@ fn on_lbutton_up(hwnd: HWND, _x: i32, _y: i32) {
     let over_bar = cursor_over_liteshell_bar();
     let mut save = false;
     let mut dropped_on_bar: Vec<String> = Vec::new();
+    let mut dropped_on_bin: Vec<PathBuf> = Vec::new();
     if let Ok(mut guard) = state().lock() {
         guard.band = None;
         let mut moved = HashSet::new();
         if let Some(drag) = guard.drag.take() {
-            if drag.moved && over_bar {
+            // «Кошик» under the cursor — unless it is one of the dragged icons itself.
+            let over_bin = drag.moved
+                && !over_bar
+                && !drag
+                    .origins
+                    .keys()
+                    .any(|key| key.eq_ignore_ascii_case(SHELL_RECYCLE_BIN))
+                && guard.show_desktop_icons
+                && guard.items.iter().any(|item| {
+                    let (ix, iy) = item_position(&guard, item);
+                    item.path
+                        .to_string_lossy()
+                        .eq_ignore_ascii_case(SHELL_RECYCLE_BIN)
+                        && x >= ix
+                        && x < ix + guard.metrics.cell_w
+                        && y >= iy
+                        && y < iy + guard.metrics.cell_h
+                });
+            if over_bin {
+                // Recycle instead of moving (Explorer parity) — the icons go back where
+                // they were, so a refused / failed delete leaves the layout untouched.
+                for (key, origin) in drag.origins {
+                    let path = PathBuf::from(&key);
+                    guard.positions.insert(key, origin);
+                    if !is_shell_namespace_path(&path) {
+                        dropped_on_bin.push(path);
+                    }
+                }
+            } else if drag.moved && over_bar {
                 // I3: a drop on the bar pins — the icons go back where they were.
                 for (key, origin) in drag.origins {
                     guard.positions.insert(key.clone(), origin);
@@ -2261,6 +2290,14 @@ fn on_lbutton_up(hwnd: HWND, _x: i32, _y: i32) {
         } else {
             logutil::info(&format!("desktop I3: drop on bar ignored (not pinnable) {path}"));
         }
+    }
+    if !dropped_on_bin.is_empty() {
+        logutil::info(&format!(
+            "desktop B3: icon drag onto Recycle Bin — {} item(s)",
+            dropped_on_bin.len()
+        ));
+        // Silent like Explorer's drag-to-bin; the state lock is released by now.
+        delete_items(hwnd, &dropped_on_bin, false, false);
     }
     unsafe {
         let _ = InvalidateRect(Some(hwnd), None, false);
@@ -2955,7 +2992,7 @@ fn show_context_menu(hwnd: HWND, hit: Option<&DesktopItem>, at: (i32, i32)) {
                     .into_iter()
                     .filter(|p| !is_shell_namespace_path(p))
                     .collect();
-                delete_items(hwnd, &paths, false);
+                delete_items(hwnd, &paths, false, true);
             }
             CMD_RENAME => {
                 if let Some(path) = hit_path.as_ref() {
@@ -3365,7 +3402,7 @@ fn on_drop_files(hwnd: HWND, hdrop: HDROP) {
             "desktop B3: drop on Recycle Bin — {} item(s)",
             paths.len()
         ));
-        delete_items(hwnd, &paths, false);
+        delete_items(hwnd, &paths, false, true);
         return;
     }
     set_pending_place(Some((pt.x, pt.y)));
@@ -3754,12 +3791,13 @@ fn open_item(item: &DesktopItem) {
     let _ = taskbar::shell_execute_open(&path);
 }
 
-/// Delete after a Yes/No confirm: to the Recycle Bin, or for good when `permanent`.
-fn delete_items(owner: HWND, paths: &[PathBuf], permanent: bool) {
+/// Delete to the Recycle Bin, or for good when `permanent`. `confirm` asks Yes/No first;
+/// without it a recycle is silent (drag onto «Кошик») — a permanent delete always asks.
+fn delete_items(owner: HWND, paths: &[PathBuf], permanent: bool, confirm: bool) {
     use windows::core::{BOOL, PCWSTR};
     use windows::Win32::UI::Shell::{
         SHFileOperationW, FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOCONFIRMMKDIR,
-        SHFILEOPSTRUCTW,
+        FOF_WANTNUKEWARNING, SHFILEOPSTRUCTW,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         MessageBoxW, IDYES, MB_ICONWARNING, MB_YESNO,
@@ -3799,30 +3837,36 @@ fn delete_items(owner: HWND, paths: &[PathBuf], permanent: bool) {
     };
     let prompt_w: Vec<u16> = prompt.encode_utf16().chain(std::iter::once(0)).collect();
     let title = loc::wide("Робочий стіл LiteShell", "LiteShell Desktop");
-    let answer = unsafe {
-        MessageBoxW(
-            Some(owner),
-            PCWSTR(prompt_w.as_ptr()),
-            PCWSTR(title.as_ptr()),
-            MB_YESNO | MB_ICONWARNING,
-        )
-    };
-    if answer != IDYES {
-        return;
+    if confirm || permanent {
+        let answer = unsafe {
+            MessageBoxW(
+                Some(owner),
+                PCWSTR(prompt_w.as_ptr()),
+                PCWSTR(title.as_ptr()),
+                MB_YESNO | MB_ICONWARNING,
+            )
+        };
+        if answer != IDYES {
+            return;
+        }
     }
     let mut from = shell_path_list(paths);
     // Permanent: the prompt above was the confirmation — the shell must not ask again.
     let mode = if permanent {
-        FOF_NOCONFIRMATION
+        FOF_NOCONFIRMATION.0
+    } else if confirm {
+        FOF_ALLOWUNDO.0
     } else {
-        FOF_ALLOWUNDO
+        // Silent recycle — but the shell still warns when an item cannot go to the bin
+        // and would be destroyed instead.
+        FOF_ALLOWUNDO.0 | FOF_NOCONFIRMATION.0 | FOF_WANTNUKEWARNING.0
     };
     let mut op = SHFILEOPSTRUCTW {
         hwnd: owner,
         wFunc: FO_DELETE,
         pFrom: PCWSTR(from.as_mut_ptr()),
         pTo: PCWSTR::null(),
-        fFlags: mode.0 as u16 | FOF_NOCONFIRMMKDIR.0 as u16,
+        fFlags: mode as u16 | FOF_NOCONFIRMMKDIR.0 as u16,
         fAnyOperationsAborted: BOOL(0),
         hNameMappings: std::ptr::null_mut(),
         lpszProgressTitle: PCWSTR::null(),

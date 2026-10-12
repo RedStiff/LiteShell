@@ -1,0 +1,2 @@
+CLAUDE_SESSION=fe53fdeb-9965-4361-bea5-b73c7d83563b
+CLAUDE_NAME=LiteShell polish leftovers

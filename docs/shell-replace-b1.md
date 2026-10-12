@@ -19,11 +19,13 @@
 
 ## Як увімкнути (тестовий профіль)
 
-1. `cargo build --release`, запустити LiteShell.
-2. Settings → **Зробити LiteShell Shell (B1)**.
-3. **Sign out** → sign in.
-4. Очікувати: бар LiteShell без другого Explorer taskbar; Пуск Win11 може ще з’являтись рідко — `start_dismiss` лишається.
-5. Tray ПКМ чужих NotifyIcon — **зламані до B2** (очікувано).
+Повний чеклист (mtime exe, реєстр ≠ `host.cmd`, старт через wscript): **[dev-shell-activate.md](./dev-shell-activate.md)**. Коротко:
+
+1. Зупинити host/`liteshell.exe` → `cargo build --release`.
+2. `scripts\set-liteshell-shell.ps1 -Exe <release>` **або** Settings → **Зробити LiteShell Shell (B1)** з нового бінаря.
+3. Переконатись: `Shell` = `wscript.exe //B //nologo "…\liteshell-shell-host.vbs"` (не `.cmd`).
+4. **Sign out** → sign in (або `Start-Process wscript … host.vbs` для hot-reload без logoff).
+5. Tray ПКМ чужих NotifyIcon — sole-shell після B2.
 
 ## Rollback
 

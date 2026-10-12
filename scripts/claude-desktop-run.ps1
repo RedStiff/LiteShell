@@ -60,4 +60,13 @@ if (-not $NoDesktop) {
 & claude @pArgs
 $code = $LASTEXITCODE
 Write-Host "CLAUDE_EXIT=$code"
+# Ensure Desktop sidebar metadata exists for this session (VS Code/CLI → Desktop bridge).
+$sync = Join-Path $PSScriptRoot "sync-claude-desktop-sessions.ps1"
+if (Test-Path $sync) {
+    try {
+        & powershell -NoProfile -ExecutionPolicy Bypass -File $sync -ProjectDir (Get-Location).Path | Out-Host
+    } catch {
+        Write-Host "CLAUDE_DESKTOP_SYNC_WARN=$_"
+    }
+}
 exit $code

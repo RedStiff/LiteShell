@@ -1,0 +1,21 @@
+You are in d:\Projects\LiteShell (branch `1`, sole-shell, UA). No commit. Ship code. End PDB_EXIT=0|1.
+
+Context: Previous fixes ARE in the tree and recently committed, but the RUNNING shell was an OLD release binary + HKCU still on host.cmd. Parent will rebuild+re-register. You fix remaining REAL gaps in source.
+
+## A — Drag desktop icons onto Recycle Bin (high)
+`on_drop_files` only handles WM_DROPFILES (external drops). Dragging a LiteShell desktop icon onto «Кошик» still just moves the icon.
+
+Find the internal drag/drop path in `desktop.rs` (LBUTTONUP after drag, or whatever moves icons). When the drop hit is RecycleBinFolder (`shell:RecycleBinFolder` / SHELL_RECYCLE_BIN), call `delete_items` on the dragged FS paths (recycle, not permanent) instead of repositioning. Skip shell-namespace icons. Prefer no extra Yes/No if Explorer-like drag-to-bin is silent — but if delete_items always confirms, keep confirm for now unless easy to add a `confirm: bool` param.
+
+## B — Start menu white 1-frame flash (high)
+`present_popout` already parks off-screen and paints. User still sees one white frame on every Start open.
+
+Harden:
+1. Ensure first GL clear for opaque Start uses `chrome::panel()` BEFORE any swap/reveal (not white/gray default).
+2. Do not `set_visible(true)` until at least one successful swap into the parked buffer, OR keep HWND layered/alpha 0 until first paint then reveal.
+3. `activate_popout_foreground` must not force an empty on-screen redraw before reveal.
+4. Log briefly what you changed.
+
+Do NOT rewrite shell_swap / window_accent / settings schema. Touch desktop.rs + ui.rs (present/reveal/run_and_swap) only as needed.
+
+`cargo check`. Smoke notes UA.
