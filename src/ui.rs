@@ -32,12 +32,13 @@ use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, BringWindowToTop, CallWindowProcW, DefWindowProcW, GetClientRect,
-    GetCursorPos, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, SetForegroundWindow,
-    SetWindowLongPtrW, SetWindowPos, ASFW_ANY, GWLP_WNDPROC, HTBOTTOM, HTBOTTOMLEFT,
-    HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT,
-    HTTRANSPARENT, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOREDRAW, SWP_SHOWWINDOW, WM_ENTERSIZEMOVE,
+    GetCursorPos, GetForegroundWindow, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId,
+    SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowLongW,
+    SetWindowPos, ASFW_ANY, GWL_EXSTYLE, GWLP_WNDPROC, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT,
+    HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HTTRANSPARENT,
+    HWND_TOPMOST, LWA_ALPHA, SWP_NOACTIVATE, SWP_NOREDRAW, SWP_SHOWWINDOW, WM_ENTERSIZEMOVE,
     WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_NCACTIVATE, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCPAINT,
-    WM_NCRBUTTONDOWN, WM_NCRBUTTONUP, WNDPROC,
+    WM_NCRBUTTONDOWN, WM_NCRBUTTONUP, WS_EX_LAYERED, WNDPROC,
 };
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use winit::application::ApplicationHandler;
@@ -65,7 +66,7 @@ use crate::logutil;
 use crate::personalization::{self, WallpaperFit};
 use crate::pins::{self, Pin};
 use crate::popout_geom::{self, FrameHit};
-use crate::settings::{self, BarEdge, CombineButtons, Settings, TaskbarAppsOn};
+use crate::settings::{self, BarEdge, CombineButtons, Settings, TaskbarAppsOn, UiTheme};
 use crate::start_dismiss;
 use crate::status::{self, BtDevice, StatusChips, WifiNetwork};
 use crate::taskbar::{self, TaskEntry};
@@ -144,6 +145,8 @@ pub enum UserEvent {
         mods: TaskMods,
     },
     TaskNavigate(TaskNav),
+    /// ЛКМ on the desktop (empty area or icon) — close bar flyouts / context menus.
+    DismissFlyouts,
     /// H4 — desktop «Персоналізація» / `ms-settings:personalization*`.
     OpenPersonalize,
     /// M3 — a thumbnail for the wallpaper picker (`None` = the picture could not be read);
@@ -156,7 +159,7 @@ pub enum UserEvent {
     /// M2 — the system move / size loop of a floating window ended.
     FloatingSettled,
     /// The colour dialog closed (`None` = cancelled).
-    BackgroundColorPicked(Option<[u8; 3]>),
+    ColorPicked(ColorTarget, Option<[u8; 3]>),
     /// `personalization::apply_settings` finished on its worker thread.
     PersonalizeApplied(Result<(), String>),
     /// I2 — desktop «Параметри екрана» / `ms-settings:display`.
@@ -303,6 +306,17 @@ enum PersonalizeTab {
     Taskbar,
 }
 
+/// What the system colour dialog of Personalize is choosing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ColorTarget {
+    /// Desktop solid background.
+    Background,
+    /// Bar / panel body (`Settings::panel_rgb`).
+    Panel,
+    /// Inner-edge highlight of the bar (`Settings::edge_accent_rgb`).
+    EdgeAccent,
+}
+
 enum PersonalizeCmd {
     Close,
     Drag,
@@ -311,7 +325,7 @@ enum PersonalizeCmd {
     Browse,
     Fit(WallpaperFit),
     Color([u8; 3]),
-    ChooseColor,
+    ChooseColor(ColorTarget),
     View(crate::desktop::ViewSettings),
     /// M3 — wallpaper picker: open a folder / mark a picture / apply it / back to the pages.
     PickerGoto(PathBuf),
@@ -492,6 +506,10 @@ pub fn run(groups: Vec<StartGroup>) {
     personalization::set_opener(move || {
         let _ = personalize_proxy.send_event(UserEvent::OpenPersonalize);
     });
+    let dismiss_proxy = proxy.clone();
+    crate::desktop::set_flyout_dismisser(move || {
+        let _ = dismiss_proxy.send_event(UserEvent::DismissFlyouts);
+    });
     let display_proxy = proxy.clone();
     display_settings::set_opener(move || {
         let _ = display_proxy.send_event(UserEvent::OpenDisplay);
@@ -527,9 +545,13 @@ struct GlowSurface {
     locked_size: Option<PhysicalSize<u32>>,
     /// Floating window: the user moves it, so only the size is enforced.
     free_pos: bool,
+    /// Parked off-screen for the first paint of a showing — do not snap back to `locked_pos`.
+    hold_offscreen: bool,
     /// Floating window the user also sizes (M2): its edges are sizing grips, the bounds
     /// come from the window attributes.
     user_sized: bool,
+    /// Bar strips: per-pixel alpha so the body can fade while icons stay opaque.
+    transparent: bool,
 }
 
 impl GlowSurface {
@@ -538,6 +560,7 @@ impl GlowSurface {
         attrs: WindowAttributes,
         proxy: EventLoopProxy<UserEvent>,
     ) -> Result<Self, String> {
+        let transparent = attrs.transparent;
         let gl_window = unsafe { GlutinWindowContext::new(event_loop, attrs)? };
         let gl = Arc::new(unsafe {
             glow::Context::from_loader_function(|symbol| {
@@ -563,7 +586,9 @@ impl GlowSurface {
             locked_pos: None,
             locked_size: None,
             free_pos: false,
+            hold_offscreen: false,
             user_sized: false,
+            transparent,
         })
     }
 
@@ -624,7 +649,7 @@ impl GlowSurface {
         if window.inner_size() != size {
             let _ = window.request_inner_size(size);
         }
-        if self.free_pos {
+        if self.free_pos || self.hold_offscreen {
             return;
         }
         let Some(pos) = self.locked_pos else {
@@ -653,7 +678,11 @@ impl GlowSurface {
         // egui_glow applies viewport resize/move; snap back before present.
         self.enforce_locked_geom();
         unsafe {
-            self.gl.clear_color(0.114, 0.114, 0.122, 1.0);
+            if self.transparent {
+                self.gl.clear_color(0.0, 0.0, 0.0, 0.0);
+            } else {
+                self.gl.clear_color(0.114, 0.114, 0.122, 1.0);
+            }
             self.gl.clear(glow::COLOR_BUFFER_BIT);
         }
         self.egui_glow.paint(self.gl_window.window());
@@ -729,6 +758,10 @@ struct ShellApp {
     selected: usize,
     focus_search: bool,
     pending_toggle: bool,
+    /// Last Start toggle that took effect — debounces a double-fired Win / mark click.
+    last_start_toggle: Option<Instant>,
+    /// Start closed by focus loss; the click that caused it must not re-open it.
+    start_focus_hidden_at: Option<Instant>,
     task_nav: Option<usize>,
     create_failed: bool,
     dismiss_retries: u8,
@@ -853,6 +886,8 @@ impl ShellApp {
             selected: 0,
             focus_search: true,
             pending_toggle: false,
+            last_start_toggle: None,
+            start_focus_hidden_at: None,
             task_nav: None,
             create_failed: false,
             dismiss_retries: 0,
@@ -930,6 +965,7 @@ impl ShellApp {
             .with_visible(false)
             .with_window_level(WindowLevel::AlwaysOnTop)
             .with_skip_taskbar(true)
+            .with_transparent(true)
             .with_corner_preference(CornerPreference::DoNotRound);
 
         match GlowSurface::new(event_loop, bar_attrs, self.proxy.clone()) {
@@ -1060,6 +1096,7 @@ impl ShellApp {
         );
 
         self.apply_chrome_all();
+        self.apply_opacity_all();
         self.preload_icons();
         crate::explorer_bar::sync_with_setting(self.settings.hide_native_taskbar);
         if self.settings.declutter_shell_hosts {
@@ -1387,11 +1424,22 @@ impl ShellApp {
     }
 
     fn apply_chrome_all(&mut self) {
+        chrome::set_appearance(
+            self.settings.theme,
+            self.settings.panel_rgb,
+            chrome::COLOR_SELECTED,
+        );
         if let Some(bar) = self.bar.as_ref() {
             chrome::apply(&bar.egui_glow.egui_ctx);
+            if let Some(hwnd) = bar.hwnd() {
+                apply_immersive_dark(hwnd, chrome::is_dark());
+            }
         }
         for bar in &self.extra_bars {
             chrome::apply(&bar.egui_glow.egui_ctx);
+            if let Some(hwnd) = bar.hwnd() {
+                apply_immersive_dark(hwnd, chrome::is_dark());
+            }
         }
         for id in [
             PopoutId::Start,
@@ -1412,6 +1460,26 @@ impl ShellApp {
         ] {
             if let Some(pop) = self.popout(id) {
                 chrome::apply(&pop.surface.egui_glow.egui_ctx);
+                if let Some(hwnd) = pop.surface.hwnd() {
+                    apply_immersive_dark(hwnd, chrome::is_dark());
+                }
+            }
+        }
+    }
+
+    /// N2 — layered alpha on Free floating windows. The bar is not layered: its body
+    /// alpha is painted (`chrome::bar_body`) so icons stay opaque.
+    fn apply_opacity_all(&mut self) {
+        let free_a = self.settings.popout_opacity;
+        for id in [
+            PopoutId::Files,
+            PopoutId::Personalize,
+            PopoutId::Display,
+        ] {
+            if let Some(pop) = self.popout(id) {
+                if let Some(hwnd) = pop.surface.hwnd() {
+                    apply_hwnd_opacity(hwnd, free_a);
+                }
             }
         }
     }
@@ -1629,15 +1697,33 @@ impl ShellApp {
             logutil::info("Win toggle queued until winit resumed");
             return;
         }
-        self.schedule_start_dismiss();
-        if self.popout_visible(PopoutId::Start) {
-            logutil::info("ui toggle take -> hide");
-            self.hide_popout(PopoutId::Start, event_loop);
-        } else {
-            logutil::info("ui toggle take -> show");
-            self.preload_icons();
-            self.show_popout(PopoutId::Start, event_loop);
+        let now = Instant::now();
+        let action = start_toggle_action(
+            self.popout_visible(PopoutId::Start),
+            self.last_start_toggle.map(|at| now.duration_since(at)),
+            self.start_focus_hidden_at.map(|at| now.duration_since(at)),
+        );
+        match action {
+            StartToggle::Ignore => {
+                logutil::info("ui toggle ignored (debounce)");
+                return;
+            }
+            StartToggle::Hide => {
+                logutil::info("ui toggle take -> hide");
+                self.hide_popout(PopoutId::Start, event_loop);
+                // Close a native Start that slipped in, without the retry tick.
+                self.schedule_start_dismiss();
+                self.dismiss_retries = 0;
+            }
+            StartToggle::Show => {
+                logutil::info("ui toggle take -> show");
+                self.preload_icons();
+                // `present_popout` dismisses native Start once, before the reveal.
+                self.show_popout(PopoutId::Start, event_loop);
+            }
         }
+        self.last_start_toggle = Some(now);
+        self.start_focus_hidden_at = None;
     }
 
     /// H4: show the Personalize popout with the background the system currently holds.
@@ -1698,7 +1784,7 @@ impl ShellApp {
                 self.apply_personalize_background();
             }
             PersonalizeCmd::Browse => self.open_wallpaper_picker(),
-            PersonalizeCmd::ChooseColor => self.open_color_picker(),
+            PersonalizeCmd::ChooseColor(target) => self.open_color_picker(target),
             PersonalizeCmd::View(view) => crate::desktop::apply_view_settings(view),
             PersonalizeCmd::PickerGoto(dir) => self.wallpaper_picker_goto(dir),
             PersonalizeCmd::PickerSelect(path) => {
@@ -1750,7 +1836,7 @@ impl ShellApp {
 
     /// System colour dialog owned by the popout, on its own thread so the bar keeps running;
     /// the result comes back as a `UserEvent`.
-    fn open_color_picker(&mut self) {
+    fn open_color_picker(&mut self, target: ColorTarget) {
         if self.personalize_state.picker_open {
             return;
         }
@@ -1759,12 +1845,19 @@ impl ShellApp {
             .popout(PopoutId::Personalize)
             .and_then(PopoutWin::hwnd)
             .map(|hwnd| hwnd.0 as isize);
-        let current = personalization::colorref_of(self.personalize_state.color);
+        let current = personalization::colorref_of(match target {
+            ColorTarget::Background => self.personalize_state.color,
+            ColorTarget::Panel => self.settings.panel_rgb.unwrap_or_else(|| {
+                let panel = chrome::panel();
+                [panel.r(), panel.g(), panel.b()]
+            }),
+            ColorTarget::EdgeAccent => self.settings.edge_accent_rgb,
+        });
         let proxy = self.proxy.clone();
         std::thread::spawn(move || {
             let owner = owner.map(|raw| HWND(raw as *mut c_void));
             let picked = personalization::pick_color(owner, current).map(personalization::rgb_of);
-            let _ = proxy.send_event(UserEvent::BackgroundColorPicked(picked));
+            let _ = proxy.send_event(UserEvent::ColorPicked(target, picked));
         });
     }
 
@@ -2585,10 +2678,23 @@ impl ShellApp {
             };
             pop.visible = true;
             pop.arm_focus_grace();
+            // `run_and_swap` must not snap the window back on-screen before it has a frame.
+            pop.surface.hold_offscreen = true;
         }
-        let locked = self.lock_popout_geom(id);
-        place_popout_hidden(self.popout(id));
+        if id == PopoutId::Start {
+            // Dismiss before reveal / FG grab — closing SearchHost steals foreground.
+            self.schedule_start_dismiss();
+        }
+        let mut locked = self.lock_popout_geom(id);
+        // Become visible off-screen, paint there, then reveal once at the real rect —
+        // avoids the white DWM/GDI erase frame of set_visible on an empty buffer.
+        place_popout_offscreen(self.popout(id));
         self.sync_popout_surface(id);
+        if let Some(pop) = self.popout(id) {
+            let window = pop.surface.window();
+            window.set_window_level(WindowLevel::AlwaysOnTop);
+            window.set_visible(true);
+        }
         let before = self
             .popout(id)
             .map(|pop| (pop.width_dip, pop.height_dip));
@@ -2601,26 +2707,17 @@ impl ShellApp {
             if let Some(pop) = self.popout_mut(id).filter(|pop| pop.anchor == PopoutAnchor::Free) {
                 pop.placed = false;
             }
-            self.lock_popout_geom(id);
-            place_popout_hidden(self.popout(id));
+            locked = self.lock_popout_geom(id);
+            place_popout_offscreen(self.popout(id));
             self.sync_popout_surface(id);
             self.redraw_popout(id, event_loop);
         }
-        // Paint off-screen first, then reveal at the real rect — avoids the white
-        // DWM/GDI erase frame that appears when set_visible runs on an empty buffer.
-        place_popout_offscreen(self.popout(id));
-        self.redraw_popout(id, event_loop);
-        if let Some(pop) = self.popout(id) {
-            let window = pop.surface.window();
-            window.set_window_level(WindowLevel::AlwaysOnTop);
-            window.set_visible(true);
+        if let Some(pop) = self.popout_mut(id) {
+            pop.surface.hold_offscreen = false;
         }
-        self.redraw_popout(id, event_loop);
         place_popout_hidden(self.popout(id));
-        self.redraw_popout(id, event_loop);
-        if id == PopoutId::Start {
-            // Dismiss before FG grab — closing SearchHost steals foreground.
-            self.schedule_start_dismiss();
+        if let Some(pop) = self.popout(id) {
+            pop.surface.window().request_redraw();
         }
         if take_focus {
             self.activate_popout_foreground(id);
@@ -3039,6 +3136,7 @@ impl ShellApp {
                 .with_visible(false)
                 .with_window_level(WindowLevel::AlwaysOnTop)
                 .with_skip_taskbar(true)
+                .with_transparent(true)
                 .with_corner_preference(CornerPreference::DoNotRound);
             match GlowSurface::new(event_loop, attrs, self.proxy.clone()) {
                 Ok(bar) => {
@@ -4781,13 +4879,25 @@ impl ShellApp {
                     self.settings.show_on_all_displays != next.show_on_all_displays;
                 let hide_native_changed =
                     self.settings.hide_native_taskbar != next.hide_native_taskbar;
+                let theme_changed = self.settings.theme != next.theme
+                    || self.settings.panel_rgb != next.panel_rgb;
+                let bar_look_changed = (self.settings.bar_opacity - next.bar_opacity).abs()
+                    > f32::EPSILON
+                    || self.settings.edge_accent_enabled != next.edge_accent_enabled
+                    || self.settings.edge_accent_rgb != next.edge_accent_rgb;
+                let opacity_changed = (self.settings.bar_opacity - next.bar_opacity).abs()
+                    > f32::EPSILON
+                    || (self.settings.popout_opacity - next.popout_opacity).abs() > f32::EPSILON;
                 let declutter_on = next.declutter_shell_hosts
                     && !self.settings.declutter_shell_hosts;
+                let declutter_off = !next.declutter_shell_hosts
+                    && self.settings.declutter_shell_hosts;
                 let indexer_on =
                     next.slim_search_indexer && !self.settings.slim_search_indexer;
                 let indexer_off =
                     !next.slim_search_indexer && self.settings.slim_search_indexer;
                 self.settings = next;
+                self.settings.normalize_opacity();
                 if auto_hide_changed {
                     self.auto_hide_revealed = false;
                     self.auto_hide_hide_after = None;
@@ -4801,11 +4911,24 @@ impl ShellApp {
                 }
                 if declutter_on {
                     crate::slim_hosts::apply_taskbar_declutter();
+                } else if declutter_off {
+                    crate::slim_hosts::restore_declutter();
                 }
                 if indexer_on {
                     crate::slim_hosts::apply_indexer_slim();
                 } else if indexer_off {
                     crate::slim_hosts::restore_indexer();
+                }
+                if theme_changed {
+                    self.apply_chrome_all();
+                    self.request_bar_redraw();
+                    self.request_visible_popouts();
+                }
+                if opacity_changed || theme_changed {
+                    self.apply_opacity_all();
+                }
+                if bar_look_changed {
+                    self.request_bar_redraw();
                 }
                 self.persist_settings();
                 if hide_native_changed {
@@ -5022,6 +5145,9 @@ impl ApplicationHandler<UserEvent> for ShellApp {
                 } else {
                     let saw = self.popout(id).is_some_and(|pop| pop.saw_focus);
                     if saw && self.should_hide_popout(id) {
+                        if id == PopoutId::Start {
+                            self.start_focus_hidden_at = Some(Instant::now());
+                        }
                         self.hide_popout(id, event_loop);
                         return;
                     }
@@ -5053,6 +5179,10 @@ impl ApplicationHandler<UserEvent> for ShellApp {
         match event {
             UserEvent::ToggleMenu => self.toggle(event_loop),
             UserEvent::OpenSearch => self.open_search(event_loop),
+            UserEvent::DismissFlyouts => {
+                self.clear_thumb_preview();
+                self.hide_dismissible_popouts(event_loop);
+            }
             UserEvent::OpenExplorer => {
                 self.task_nav = None;
                 self.open_files_browser(event_loop);
@@ -5087,11 +5217,25 @@ impl ApplicationHandler<UserEvent> for ShellApp {
                 self.save_popout_sizes();
                 self.request_visible_popouts();
             }
-            UserEvent::BackgroundColorPicked(picked) => {
+            UserEvent::ColorPicked(target, picked) => {
                 self.personalize_state.picker_open = false;
-                if let Some(color) = picked {
-                    self.personalize_state.color = color;
-                    self.apply_personalize_background();
+                match (target, picked) {
+                    (ColorTarget::Background, Some(color)) => {
+                        self.personalize_state.color = color;
+                        self.apply_personalize_background();
+                    }
+                    (ColorTarget::Panel, Some(color)) => {
+                        let mut next = self.settings.clone();
+                        next.panel_rgb = Some(color);
+                        self.apply_bar_cmd(event_loop, BarCmd::ReplaceSettings(next));
+                    }
+                    (ColorTarget::EdgeAccent, Some(color)) => {
+                        let mut next = self.settings.clone();
+                        next.edge_accent_rgb = color;
+                        next.edge_accent_enabled = true;
+                        self.apply_bar_cmd(event_loop, BarCmd::ReplaceSettings(next));
+                    }
+                    (_, None) => {}
                 }
                 self.request_personalize_redraw();
             }
@@ -6208,7 +6352,7 @@ fn paint_bar(
     egui::CentralPanel::default()
         .frame(
             Frame::new()
-                .fill(chrome::panel())
+                .fill(chrome::bar_body(settings.bar_opacity))
                 .inner_margin(if edge.is_vertical() {
                     Margin {
                         left: 0,
@@ -6419,9 +6563,18 @@ fn paint_bar_horizontal(
         Vec2::new(bands.status_len.max(1.0), thick),
     );
     let (cluster_rect, desktop_strip) = split_status_band(status_rect, settings.show_desktop, false);
-    let hotseat_rect = Rect::from_min_size(
-        Pos2::new(full.left() + bands.seat, full.top()),
-        Vec2::new(bands.seat_len.max(0.0), full.height()),
+    let hotseat_rect = hotseat_inset_rect(
+        Rect::from_min_size(
+            Pos2::new(full.left() + bands.seat, full.top()),
+            Vec2::new(bands.seat_len.max(0.0), full.height()),
+        ),
+        thick,
+        settings.edge,
+    );
+    paint_edge_accent(
+        ui,
+        Rect::from_min_size(Pos2::new(full.left(), strip_top), Vec2::new(full.width(), thick)),
+        settings,
     );
     ui.ctx().memory_mut(|m| {
         m.data.insert_temp(
@@ -6496,6 +6649,50 @@ fn paint_bar_horizontal(
     }
 }
 
+fn dock_edge(edge: BarEdge) -> bar_logic::DockEdge {
+    match edge {
+        BarEdge::Bottom => bar_logic::DockEdge::Bottom,
+        BarEdge::Top => bar_logic::DockEdge::Top,
+        BarEdge::Left => bar_logic::DockEdge::Left,
+        BarEdge::Right => bar_logic::DockEdge::Right,
+    }
+}
+
+/// Pull the hotseat off the docked edge so resting tiles (Align::Max/Min) share the
+/// status-strip midline on every edge; the wave still grows inward from there.
+fn hotseat_inset_rect(rect: Rect, thick: f32, edge: BarEdge) -> Rect {
+    let inset = bar_logic::hotseat_cross_inset(thick, chrome::TILE_SIZE_DIP);
+    let (left, top, right, bottom) = bar_logic::hotseat_layout_rect(
+        rect.left(),
+        rect.top(),
+        rect.right(),
+        rect.bottom(),
+        inset,
+        dock_edge(edge),
+    );
+    Rect::from_min_max(Pos2::new(left, top), Pos2::new(right, bottom))
+}
+
+/// Thin accent line on the inward edge of the visible strip (always opaque).
+fn paint_edge_accent(ui: &egui::Ui, strip: Rect, settings: &Settings) {
+    if !settings.edge_accent_enabled {
+        return;
+    }
+    let (x, y, w, h) = bar_logic::edge_accent_rect(
+        strip.left(),
+        strip.top(),
+        strip.width(),
+        strip.height(),
+        chrome::EDGE_ACCENT_THICK_DIP,
+        dock_edge(settings.edge),
+    );
+    ui.painter().rect_filled(
+        Rect::from_min_size(Pos2::new(x, y), Vec2::new(w, h)),
+        0.0,
+        chrome::color_from_rgb(settings.edge_accent_rgb),
+    );
+}
+
 #[derive(Clone, Copy)]
 struct WaveAnimation {
     from: f32,
@@ -6551,6 +6748,8 @@ fn paint_slot_strip(
     let mut pin_hits: Vec<(Rect, usize)> = Vec::new();
     let _ = peers;
     ui.spacing_mut().item_spacing = Vec2::splat(2.0);
+    // Wave grows *inward* from the docked edge (2× tiles use the overflow band). Align::Center
+    // spilled magnified icons outside the HWND into click-through — unclickable + broken anim.
     let outer_align = match settings.edge {
         BarEdge::Bottom | BarEdge::Right => Align::Max,
         BarEdge::Top | BarEdge::Left => Align::Min,
@@ -6711,9 +6910,18 @@ fn paint_bar_vertical(
         Pos2::new(strip_left, full.top() + bands.start),
         Vec2::new(thick, bands.start_len),
     );
-    let hotseat_rect = Rect::from_min_size(
-        Pos2::new(full.left(), full.top() + bands.seat),
-        Vec2::new(full.width(), bands.seat_len.max(0.0)),
+    let hotseat_rect = hotseat_inset_rect(
+        Rect::from_min_size(
+            Pos2::new(full.left(), full.top() + bands.seat),
+            Vec2::new(full.width(), bands.seat_len.max(0.0)),
+        ),
+        thick,
+        settings.edge,
+    );
+    paint_edge_accent(
+        ui,
+        Rect::from_min_size(Pos2::new(strip_left, full.top()), Vec2::new(thick, full.height())),
+        settings,
     );
     let status_rect = Rect::from_min_size(
         Pos2::new(strip_left, full.top() + bands.status),
@@ -7359,6 +7567,7 @@ fn paint_task_button(
         slot.pinned,
         scale,
         vertical,
+        edge,
     );
     if response.hovered() {
         ui.memory_mut(|m| m.data.insert_temp(Id::new("task-wave-hover-now"), index));
@@ -7572,6 +7781,7 @@ fn paint_task_tile(
     allow_drag: bool,
     scale: f32,
     vertical: bool,
+    edge: BarEdge,
 ) -> egui::Response {
     let key = icons::texture_key(&slot.exe, slot.hwnd);
     let hover_id = ui.id().with(("hov", slot.hwnd, slot.exe.as_str()));
@@ -7589,12 +7799,28 @@ fn paint_task_tile(
         vertical,
     );
     let tile = Vec2::new(tile_w, tile_h);
-    let image = textures.get(&key).map(|tex| {
-        Image::new((tex.id(), Vec2::splat(icon_sz))).fit_to_exact_size(Vec2::splat(icon_sz))
-    });
+    let (nudge_x, nudge_y) =
+        bar_logic::icon_optical_nudge(dock_edge(edge), chrome::BAR_ICON_OPTICAL_NUDGE);
+    let optical = Vec2::new(nudge_x, nudge_y);
     let button = if icon_only {
-        let inner = if let Some(image) = image {
-            Button::image(image)
+        // Hit tile stays edge-aligned for the wave; paint the glyph a few DIP toward the
+        // bar interior so app bitmap centers match Wi-Fi / tray / Start on every edge.
+        let sense = if allow_drag {
+            Sense::click_and_drag()
+        } else {
+            Sense::click()
+        };
+        let response = ui.allocate_response(tile, sense);
+        if fill != Color32::TRANSPARENT {
+            ui.painter()
+                .rect_filled(response.rect, chrome::row_rounding(), fill);
+        }
+        let icon_center = response.rect.center() + optical;
+        if let Some(tex) = textures.get(&key) {
+            Image::new((tex.id(), Vec2::splat(icon_sz))).paint_at(
+                ui,
+                Rect::from_center_size(icon_center, Vec2::splat(icon_sz)),
+            );
         } else {
             let letter = slot
                 .title
@@ -7602,20 +7828,20 @@ fn paint_task_tile(
                 .next()
                 .map(|c| c.to_uppercase().to_string())
                 .unwrap_or_else(|| "•".into());
-            Button::new(RichText::new(letter).color(chrome::text()))
-        };
-        ui.add_sized(
-            tile,
-            inner
-                .fill(fill)
-                .sense(if allow_drag {
-                    Sense::click_and_drag()
-                } else {
-                    Sense::click()
-                })
-                .corner_radius(chrome::row_rounding()),
-        )
+            let galley = ui.fonts(|fonts| {
+                fonts.layout_no_wrap(letter, FontId::proportional(16.0), chrome::text())
+            });
+            let text_pos = Pos2::new(
+                icon_center.x - galley.size().x * 0.5,
+                icon_center.y - galley.size().y * 0.5,
+            );
+            ui.painter().galley(text_pos, galley, chrome::text());
+        }
+        response
     } else {
+        let image = textures.get(&key).map(|tex| {
+            Image::new((tex.id(), Vec2::splat(icon_sz))).fit_to_exact_size(Vec2::splat(icon_sz))
+        });
         let text = RichText::new(&slot.title).color(if slot.running {
             chrome::text()
         } else {
@@ -9580,6 +9806,17 @@ const PERSONALIZE_SWATCHES: [[u8; 3]; 12] = [
     [0x8e, 0x24, 0xaa],
     [0xe8, 0xea, 0xed],
 ];
+/// Bar edge highlight presets: Google Blue (chrome accent) first.
+const EDGE_ACCENT_SWATCHES: [[u8; 3]; 8] = [
+    [0x8a, 0xb4, 0xf8],
+    [0x1a, 0x73, 0xe8],
+    [0x12, 0x9e, 0xaf],
+    [0x34, 0xa8, 0x53],
+    [0xfb, 0xbc, 0x04],
+    [0xe3, 0x74, 0x00],
+    [0xea, 0x43, 0x35],
+    [0xc5, 0x8a, 0xf9],
+];
 const PERSONALIZE_SWATCH_DIP: f32 = 28.0;
 /// Close (X) in Segoe MDL2 / Fluent.
 const GLYPH_CLOSE: &str = "\u{E711}";
@@ -10070,7 +10307,7 @@ fn paint_personalize_panel(
                         )
                         .clicked()
                     {
-                        cmd = Some(PersonalizeCmd::ChooseColor);
+                        cmd = Some(PersonalizeCmd::ChooseColor(ColorTarget::Background));
                     }
                 });
                 ui.label(
@@ -10162,6 +10399,151 @@ fn paint_personalize_panel(
                     }
                 });
             });
+
+            // N2 — shelf theme, custom colours, bar body / window opacity (ReplaceSettings).
+            let mut draft = settings.clone();
+            let mut appearance_changed = false;
+            personalize_caption(ui, loc::t("Вигляд оболонки", "Shell appearance"));
+            personalize_card(ui, |ui| {
+                ui.label(
+                    RichText::new(loc::t("Тема", "Theme"))
+                        .color(chrome::muted())
+                        .size(12.0),
+                );
+                ui.horizontal(|ui| {
+                    for (uk, en, theme) in [
+                        ("Темна", "Dark", UiTheme::Dark),
+                        ("Світла", "Light", UiTheme::Light),
+                    ] {
+                        let selected = draft.theme == theme;
+                        if chrome_pill(ui, loc::t(uk, en), selected).clicked() && !selected {
+                            draft.theme = theme;
+                            appearance_changed = true;
+                        }
+                    }
+                });
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(loc::t("Колір панелі", "Panel color"))
+                        .color(chrome::muted())
+                        .size(12.0),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::splat(4.0);
+                    for rgb in PERSONALIZE_SWATCHES {
+                        let current = draft.panel_rgb == Some(rgb);
+                        if personalize_swatch(ui, rgb, current).clicked() && !current {
+                            draft.panel_rgb = Some(rgb);
+                            appearance_changed = true;
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    let preset = draft.panel_rgb.is_none();
+                    if chrome_pill(ui, loc::t("Як у темі", "Theme preset"), preset).clicked()
+                        && !preset
+                    {
+                        draft.panel_rgb = None;
+                        appearance_changed = true;
+                    }
+                    if let Some(rgb) = draft.panel_rgb {
+                        // The current colour, also when it is none of the presets.
+                        personalize_swatch(ui, rgb, true);
+                    }
+                    if ui
+                        .add_enabled(
+                            !state.picker_open,
+                            Button::new(loc::t("Інший…", "Other…"))
+                                .fill(chrome::panel())
+                                .corner_radius(chrome::pill_rounding()),
+                        )
+                        .clicked()
+                    {
+                        cmd = Some(PersonalizeCmd::ChooseColor(ColorTarget::Panel));
+                    }
+                });
+                ui.add_space(6.0);
+                appearance_changed |= ui
+                    .checkbox(
+                        &mut draft.edge_accent_enabled,
+                        loc::t("Підсвітка краю панелі", "Bar edge highlight"),
+                    )
+                    .changed();
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::splat(4.0);
+                    for rgb in EDGE_ACCENT_SWATCHES {
+                        let current = draft.edge_accent_enabled && draft.edge_accent_rgb == rgb;
+                        if personalize_swatch(ui, rgb, current).clicked() && !current {
+                            draft.edge_accent_rgb = rgb;
+                            draft.edge_accent_enabled = true;
+                            appearance_changed = true;
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    personalize_swatch(ui, draft.edge_accent_rgb, draft.edge_accent_enabled);
+                    if ui
+                        .add_enabled(
+                            !state.picker_open,
+                            Button::new(loc::t("Інший…", "Other…"))
+                                .fill(chrome::panel())
+                                .corner_radius(chrome::pill_rounding()),
+                        )
+                        .clicked()
+                    {
+                        cmd = Some(PersonalizeCmd::ChooseColor(ColorTarget::EdgeAccent));
+                    }
+                });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.colored_label(chrome::text(), loc::t("Прозорість панелі", "Bar opacity"));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.colored_label(
+                            chrome::muted(),
+                            format!("{}%", (draft.bar_opacity * 100.0).round() as i32),
+                        );
+                    });
+                });
+                ui.spacing_mut().slider_width = ui.available_width();
+                appearance_changed |= ui
+                    .add(
+                        Slider::new(&mut draft.bar_opacity, 0.0..=1.0)
+                            .show_value(false)
+                            .trailing_fill(true),
+                    )
+                    .changed();
+                ui.horizontal(|ui| {
+                    ui.colored_label(
+                        chrome::text(),
+                        loc::t("Прозорість вікон", "Window opacity"),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.colored_label(
+                            chrome::muted(),
+                            format!("{}%", (draft.popout_opacity * 100.0).round() as i32),
+                        );
+                    });
+                });
+                appearance_changed |= ui
+                    .add(
+                        Slider::new(&mut draft.popout_opacity, 0.70..=1.0)
+                            .show_value(false)
+                            .trailing_fill(true),
+                    )
+                    .changed();
+                ui.label(
+                    RichText::new(loc::t(
+                        "Прозорим стає лише тло панелі — значки лишаються чіткими. Вікна: Personalize / Files / Display. Колір тексту задає тема.",
+                        "Only the bar body fades — icons stay solid. Windows: Personalize / Files / Display. Text color follows the theme.",
+                    ))
+                    .color(chrome::muted())
+                    .size(12.0),
+                );
+            });
+            if appearance_changed && matches!(bar_cmd, BarCmd::None) {
+                draft.normalize_opacity();
+                bar_cmd = BarCmd::ReplaceSettings(draft);
+            }
 
             if !state.status.is_empty() {
                 ui.label(RichText::new(&state.status).color(chrome::muted()));
@@ -10896,6 +11278,65 @@ fn pick_combined_task<'a>(matches: &[&'a TaskEntry], foreground: isize) -> &'a T
         .find(|task| task.hwnd == foreground)
         .copied()
         .unwrap_or(matches[0])
+}
+
+const START_TOGGLE_DEBOUNCE: Duration = Duration::from_millis(150);
+const START_FOCUS_HIDE_GUARD: Duration = Duration::from_millis(250);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StartToggle {
+    Show,
+    Hide,
+    Ignore,
+}
+
+/// Win key, hotkey and Start-mark click share this: visible → hide, else show. A second
+/// fire inside the debounce, or a click that already closed Start by focus loss, is dropped.
+fn start_toggle_action(
+    visible: bool,
+    since_last_toggle: Option<Duration>,
+    since_focus_hide: Option<Duration>,
+) -> StartToggle {
+    if since_last_toggle.is_some_and(|d| d < START_TOGGLE_DEBOUNCE) {
+        return StartToggle::Ignore;
+    }
+    if visible {
+        return StartToggle::Hide;
+    }
+    if since_focus_hide.is_some_and(|d| d < START_FOCUS_HIDE_GUARD) {
+        return StartToggle::Ignore;
+    }
+    StartToggle::Show
+}
+
+#[cfg(test)]
+mod start_toggle_tests {
+    use super::*;
+
+    fn ms(n: u64) -> Option<Duration> {
+        Some(Duration::from_millis(n))
+    }
+
+    #[test]
+    fn toggles_by_visibility() {
+        assert_eq!(start_toggle_action(false, None, None), StartToggle::Show);
+        assert_eq!(start_toggle_action(true, None, None), StartToggle::Hide);
+        assert_eq!(start_toggle_action(true, ms(400), None), StartToggle::Hide);
+        assert_eq!(start_toggle_action(false, ms(400), ms(900)), StartToggle::Show);
+    }
+
+    #[test]
+    fn double_fire_is_dropped() {
+        assert_eq!(start_toggle_action(true, ms(20), None), StartToggle::Ignore);
+        assert_eq!(start_toggle_action(false, ms(149), None), StartToggle::Ignore);
+        assert_eq!(start_toggle_action(false, ms(150), None), StartToggle::Show);
+    }
+
+    #[test]
+    fn click_that_closed_start_does_not_reopen() {
+        assert_eq!(start_toggle_action(false, ms(900), ms(30)), StartToggle::Ignore);
+        assert_eq!(start_toggle_action(false, ms(900), ms(250)), StartToggle::Show);
+    }
 }
 
 #[cfg(test)]
@@ -12043,13 +12484,38 @@ fn suppress_window_flash(hwnd: HWND) {
             &disabled as *const i32 as *const c_void,
             std::mem::size_of::<i32>() as u32,
         );
-        let dark: i32 = 1;
+    }
+    apply_immersive_dark(hwnd, chrome::is_dark());
+}
+
+fn apply_immersive_dark(hwnd: HWND, dark: bool) {
+    unsafe {
+        let value: i32 = if dark { 1 } else { 0 };
         let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWA_USE_IMMERSIVE_DARK_MODE,
-            &dark as *const i32 as *const c_void,
+            &value as *const i32 as *const c_void,
             std::mem::size_of::<i32>() as u32,
         );
+    }
+}
+
+/// N2 — `WS_EX_LAYERED` + `LWA_ALPHA` (70–100% Free popouts; never the bar).
+fn apply_hwnd_opacity(hwnd: HWND, opacity: f32) {
+    let alpha = (opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
+    unsafe {
+        let style = GetWindowLongW(hwnd, GWL_EXSTYLE);
+        if alpha >= 255 {
+            if style & WS_EX_LAYERED.0 as i32 != 0 {
+                let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
+                SetWindowLongW(hwnd, GWL_EXSTYLE, style & !WS_EX_LAYERED.0 as i32);
+            }
+            return;
+        }
+        if style & WS_EX_LAYERED.0 as i32 == 0 {
+            SetWindowLongW(hwnd, GWL_EXSTYLE, style | WS_EX_LAYERED.0 as i32);
+        }
+        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
     }
 }
 

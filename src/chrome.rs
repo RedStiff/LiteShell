@@ -1,11 +1,14 @@
 //! Shared chrome tokens — Chrome OS Flex shelf look.
 
+use std::sync::RwLock;
+
 use egui::{
     Color32, CornerRadius, FontData, FontDefinitions, FontFamily, RichText, Sense, Shadow, Stroke,
     Style, Ui, Vec2,
 };
 
 use crate::logutil;
+use crate::settings::UiTheme;
 
 /// Dark shelf strip (Chrome OS Flex / ash).
 pub const COLOR_PANEL: Color32 = Color32::from_rgb(0x20, 0x21, 0x24);
@@ -25,7 +28,121 @@ pub const COLOR_MUTED: Color32 = Color32::from_rgb(0x9a, 0xa0, 0xa6);
 pub const COLOR_SEPARATOR: Color32 = Color32::from_rgb(0x5f, 0x63, 0x68);
 pub const COLOR_SHADOW: Color32 = Color32::from_black_alpha(100);
 /// Running / focus accent (same as selected).
+#[allow(dead_code)]
 pub const COLOR_ACCENT: Color32 = COLOR_SELECTED;
+
+/// Light shelf (N2) — ash-inspired inverse of the dark strip.
+const LIGHT_PANEL: Color32 = Color32::from_rgb(0xe8, 0xea, 0xed);
+const LIGHT_ELEVATED: Color32 = Color32::from_rgb(0xff, 0xff, 0xff);
+const LIGHT_CAPTION: Color32 = Color32::from_rgb(0xf1, 0xf3, 0xf4);
+const LIGHT_HOVER: Color32 = Color32::from_rgb(0xd2, 0xd5, 0xd9);
+const LIGHT_TEXT: Color32 = Color32::from_rgb(0x20, 0x21, 0x24);
+const LIGHT_MUTED: Color32 = Color32::from_rgb(0x5f, 0x63, 0x68);
+const LIGHT_SEPARATOR: Color32 = Color32::from_rgb(0xda, 0xdc, 0xe0);
+const LIGHT_SHADOW: Color32 = Color32::from_black_alpha(60);
+
+#[derive(Clone, Copy)]
+struct ThemeTokens {
+    panel: Color32,
+    elevated: Color32,
+    caption: Color32,
+    hover: Color32,
+    selected: Color32,
+    text: Color32,
+    muted: Color32,
+    separator: Color32,
+    shadow: Color32,
+    dark_chrome: bool,
+}
+
+impl ThemeTokens {
+    const fn dark() -> Self {
+        Self {
+            panel: COLOR_PANEL,
+            elevated: COLOR_ELEVATED,
+            caption: COLOR_CAPTION,
+            hover: COLOR_HOVER,
+            selected: COLOR_SELECTED,
+            text: COLOR_TEXT,
+            muted: COLOR_MUTED,
+            separator: COLOR_SEPARATOR,
+            shadow: COLOR_SHADOW,
+            dark_chrome: true,
+        }
+    }
+
+    const fn light() -> Self {
+        Self {
+            panel: LIGHT_PANEL,
+            elevated: LIGHT_ELEVATED,
+            caption: LIGHT_CAPTION,
+            hover: LIGHT_HOVER,
+            selected: COLOR_SELECTED,
+            text: LIGHT_TEXT,
+            muted: LIGHT_MUTED,
+            separator: LIGHT_SEPARATOR,
+            shadow: LIGHT_SHADOW,
+            dark_chrome: false,
+        }
+    }
+
+    fn for_theme(theme: UiTheme) -> Self {
+        match theme {
+            UiTheme::Dark => Self::dark(),
+            UiTheme::Light => Self::light(),
+        }
+    }
+}
+
+static TOKENS: RwLock<ThemeTokens> = RwLock::new(ThemeTokens::dark());
+
+fn tokens() -> ThemeTokens {
+    *TOKENS.read().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Switch runtime palette (Personalize → theme / panel colour): theme preset + optional
+/// custom panel RGB + selection accent. Call `apply` on each egui ctx after.
+pub fn set_appearance(theme: UiTheme, panel_rgb: Option<[u8; 3]>, accent_rgb: Color32) {
+    if let Ok(mut guard) = TOKENS.write() {
+        let mut t = ThemeTokens::for_theme(theme);
+        if let Some([r, g, b]) = panel_rgb {
+            t.panel = Color32::from_rgb(r, g, b);
+            // Derive elevated/caption from the custom panel so chips still read.
+            t.elevated = mix_rgb(t.panel, if t.dark_chrome { Color32::WHITE } else { Color32::BLACK }, 0.12);
+            t.caption = mix_rgb(t.panel, if t.dark_chrome { Color32::WHITE } else { Color32::BLACK }, 0.06);
+            t.hover = mix_rgb(t.panel, if t.dark_chrome { Color32::WHITE } else { Color32::BLACK }, 0.22);
+        }
+        t.selected = accent_rgb;
+        *guard = t;
+    }
+}
+
+fn mix_rgb(base: Color32, tint: Color32, amount: f32) -> Color32 {
+    let a = amount.clamp(0.0, 1.0);
+    let blend = |c: u8, t: u8| -> u8 {
+        ((c as f32) * (1.0 - a) + (t as f32) * a).round() as u8
+    };
+    Color32::from_rgb(
+        blend(base.r(), tint.r()),
+        blend(base.g(), tint.g()),
+        blend(base.b(), tint.b()),
+    )
+}
+
+pub fn is_dark() -> bool {
+    tokens().dark_chrome
+}
+
+/// Bar body fill with alpha (icons painted opaque on top — «висіння у повітрі»).
+pub fn bar_body(opacity: f32) -> Color32 {
+    let p = tokens().panel;
+    let a = (opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
+    Color32::from_rgba_unmultiplied(p.r(), p.g(), p.b(), a)
+}
+
+pub fn color_from_rgb(rgb: [u8; 3]) -> Color32 {
+    Color32::from_rgb(rgb[0], rgb[1], rgb[2])
+}
 
 pub const RADIUS_PANEL: u8 = 16;
 pub const RADIUS_PILL: u8 = 18;
@@ -40,6 +157,11 @@ pub const ICON_SIZE: f32 = 28.0;
 /// Taskbar app / pin / tray icons (DIP) inside compact tiles.
 /// Sized to fill most of `TILE_SIZE_DIP` (was 22 — looked undersized vs shelf chips).
 pub const BAR_ICON_SIZE: f32 = 28.0;
+/// Small glyph nudge toward the bar interior on top of the hotseat inset (DIP). The inset
+/// already puts tiles on the strip midline, so keep this subtle.
+pub const BAR_ICON_OPTICAL_NUDGE: f32 = 1.0;
+/// Thin PowerToys-style accent line on the inward edge of the bar (DIP).
+pub const EDGE_ACCENT_THICK_DIP: f32 = 2.0;
 /// Icon-only tile on the bar (DIP). Native-like density, 32–40 range.
 pub const TILE_SIZE_DIP: f32 = 36.0;
 /// Persistent taskbar height (DIP). Full-width shelf, not a second flyout.
@@ -78,33 +200,33 @@ pub fn panel_shadow() -> Shadow {
         offset: [0, 10],
         blur: 28,
         spread: 0,
-        color: COLOR_SHADOW,
+        color: tokens().shadow,
     }
 }
 
 pub fn panel() -> Color32 {
-    COLOR_PANEL
+    tokens().panel
 }
 pub fn elevated() -> Color32 {
-    COLOR_ELEVATED
+    tokens().elevated
 }
 pub fn caption() -> Color32 {
-    COLOR_CAPTION
+    tokens().caption
 }
 pub fn hover() -> Color32 {
-    COLOR_HOVER
+    tokens().hover
 }
 pub fn selected() -> Color32 {
-    COLOR_SELECTED
+    tokens().selected
 }
 pub fn accent() -> Color32 {
-    COLOR_ACCENT
+    tokens().selected
 }
 pub fn text() -> Color32 {
-    COLOR_TEXT
+    tokens().text
 }
 pub fn muted() -> Color32 {
-    COLOR_MUTED
+    tokens().muted
 }
 
 pub fn panel_rounding() -> CornerRadius {
@@ -120,7 +242,7 @@ pub fn row_rounding() -> CornerRadius {
 }
 
 pub fn separator_stroke() -> Stroke {
-    Stroke::new(1.0_f32, COLOR_SEPARATOR)
+    Stroke::new(1.0_f32, tokens().separator)
 }
 
 pub fn glyph_family() -> FontFamily {
@@ -145,7 +267,7 @@ pub fn paint_start_mark(ui: &mut Ui) -> egui::Response {
     ui.painter().rect_stroke(
         mark,
         6.0,
-        Stroke::new(START_MARK_STROKE_DIP, Color32::WHITE),
+        Stroke::new(START_MARK_STROKE_DIP, text()),
         egui::StrokeKind::Outside,
     );
     response
@@ -153,31 +275,35 @@ pub fn paint_start_mark(ui: &mut Ui) -> egui::Response {
 
 pub fn apply(ctx: &egui::Context) {
     install_fonts(ctx);
+    let t = tokens();
     let mut style = Style {
-        visuals: egui::Visuals::dark(),
+        visuals: if t.dark_chrome {
+            egui::Visuals::dark()
+        } else {
+            egui::Visuals::light()
+        },
         ..(*ctx.style()).clone()
     };
-    style.visuals.panel_fill = COLOR_PANEL;
-    style.visuals.window_fill = COLOR_PANEL;
-    style.visuals.extreme_bg_color = COLOR_PANEL;
-    style.visuals.faint_bg_color = COLOR_ELEVATED;
+    style.visuals.panel_fill = t.panel;
+    style.visuals.window_fill = t.panel;
+    style.visuals.extreme_bg_color = t.elevated;
+    style.visuals.faint_bg_color = t.elevated;
     style.visuals.window_corner_radius = CornerRadius::same(RADIUS_PANEL);
     style.visuals.window_shadow = panel_shadow();
-    style.visuals.widgets.inactive.bg_fill = COLOR_ELEVATED;
+    style.visuals.widgets.inactive.bg_fill = t.elevated;
     style.visuals.widgets.inactive.corner_radius = row_rounding();
-    style.visuals.widgets.hovered.bg_fill = COLOR_HOVER;
+    style.visuals.widgets.hovered.bg_fill = t.hover;
     style.visuals.widgets.hovered.corner_radius = row_rounding();
-    style.visuals.selection.bg_fill = COLOR_SELECTED;
-    style.visuals.hyperlink_color = COLOR_ACCENT;
+    style.visuals.selection.bg_fill = t.selected;
+    style.visuals.hyperlink_color = t.selected;
     // Do not set override_text_color — it flattens TextEdit hint to the same
     // color as typed text / fill in some egui 0.32 paths.
-    style.visuals.weak_text_color = Some(COLOR_MUTED);
-    style.visuals.extreme_bg_color = COLOR_ELEVATED;
-    style.visuals.text_cursor.stroke = Stroke::new(2.0_f32, COLOR_TEXT);
-    style.visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, COLOR_MUTED);
-    style.visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, COLOR_TEXT);
-    style.visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, COLOR_TEXT);
-    style.visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, COLOR_TEXT);
+    style.visuals.weak_text_color = Some(t.muted);
+    style.visuals.text_cursor.stroke = Stroke::new(2.0_f32, t.text);
+    style.visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, t.muted);
+    style.visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, t.text);
+    style.visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, t.text);
+    style.visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, t.text);
     style.visuals.widgets.noninteractive.bg_stroke = separator_stroke();
     style.spacing.item_spacing = Vec2::new(10.0, 8.0);
     style.spacing.button_padding = Vec2::new(12.0, 8.0);
@@ -243,5 +369,13 @@ mod tests {
         assert!((START_MARK_STROKE_DIP - 2.0).abs() < f32::EPSILON);
         assert!(START_MARK_STROKE_DIP > 0.0);
         assert!(START_MARK_STROKE_DIP < TILE_SIZE_DIP);
+    }
+
+    #[test]
+    fn bar_body_fades_only_alpha() {
+        assert_eq!(bar_body(0.0).a(), 0);
+        assert_eq!(bar_body(1.0), panel());
+        assert!(bar_body(0.5).a() > 100 && bar_body(0.5).a() < 155);
+        assert_eq!(bar_body(-1.0).a(), 0);
     }
 }

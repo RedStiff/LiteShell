@@ -1,0 +1,38 @@
+You are in d:\Projects\LiteShell (sole-shell, UA). No commit. Claude limits reset — ship working code. `cargo check` + targeted tests. End THEME_FLOAT_EXIT=0|1.
+
+## Goal
+Personalize appearance upgrades + edge-aware icon centering.
+
+### 1 — Custom colors (high)
+Beyond Dark/Light presets, let the user pick:
+- **Panel / bar body color** (RGB) — custom overrides the preset panel fill (and related elevated/caption derived or kept from theme).
+- **Edge highlight / frame accent** (RGB) — thin colored line along the *inner* edge of the bar (like PowerToys FancyZones / accent border). Persist both in `settings.json` as e.g. `panel_color: [r,g,b]` Option or `[u8;3]`, `edge_accent: [u8;3]` with `edge_accent_enabled: bool`.
+
+UI in Personalize → «Вигляд оболонки»: keep Dark/Light pills as presets; add swatches + «Інший…» (reuse existing `pick_color` / PersonalizeCmd color path if present) for panel + edge accent. When custom panel set, `chrome::set_theme` / tokens apply it.
+
+Paint the edge accent as a 2–3 DIP stroke on the inward side of the bar strip in `paint_bar_horizontal` / `paint_bar_vertical`.
+
+### 2 — Bar body opacity to 0%, icons stay 100% (high) — «висіння у повітрі»
+Current `apply_hwnd_opacity` on the bar fades icons too — WRONG for this request.
+- `bar_opacity` range **0.0–1.0** (full clear → solid). Default 1.0.
+- Apply alpha only to the **panel fill** of the bar (`CentralPanel` / `chrome::panel()` with alpha), NOT HWND LWA on the bar.
+- Icons, chips, glyphs, Start mark stay fully opaque.
+- Popouts stay independent (`popout_opacity` may remain HWND-layered on Free windows only; do not fade bar icons).
+- Bar GL window likely needs transparency enabled (`with_transparency(true)` for bar surface / clear color alpha 0) so wallpaper shows through when panel alpha < 1. Secondary bars too.
+- Remove or stop calling `apply_hwnd_opacity` for bar HWNDs; keep for Free popouts if useful.
+
+### 3 — Icon optical center for ALL edges (high)
+`BAR_ICON_OPTICAL_NUDGE_Y` only pushes +Y — helps Top, hurts Bottom/sides.
+User: centering only worked on Top; Bottom/Left/Right icons still hug the screen edge.
+
+Fix: inset the hotseat layout rect on the docked edge by `(BAR_HEIGHT_DIP - TILE_SIZE_DIP) / 2` (~6 DIP) so `Align::Max`/`Min` resting tiles share the status strip midline. Keep wave growing inward (do NOT switch to Align::Center). Optional extra ~2–3 DIP optical nudge of the painted glyph toward the interior (edge-aware Vec2) without clipping badly.
+
+Pass `edge` into `paint_task_tile` / strip as needed. Mirror for vertical bars.
+
+### Constraints
+UA `loc::t`. Prefer `bar_logic` helpers + unit tests for inset/nudge math. Touch `settings.rs`, `chrome.rs`, `ui.rs`. Docs one-liner in `docs/liteshell-plan.md` if N table exists.
+
+### Smoke
+1. Personalize: custom panel color + edge accent visible on bar.
+2. Bar opacity → 0: wallpaper through body, icons/chips fully visible; popouts unaffected.
+3. Edge Bottom/Top/Left/Right: icons optically centered with status chips.

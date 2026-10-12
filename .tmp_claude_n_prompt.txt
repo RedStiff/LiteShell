@@ -1,0 +1,50 @@
+You are in d:\Projects\LiteShell (sole-shell, UA). Queue **N** — Chrome OS–inspired polish. Claude budget is limited (~30%): prioritize code that ships; skip long research essays. No commit. `cargo check` + `cargo test --bin liteshell`. End with `N_EXIT=0|1`.
+
+OpenCode (parallel) handles **deep slim_hosts / Edge/Copilot service research**. You still wire UI toggles and call into `slim_hosts` if APIs exist; do not spend the turn reading QEMU dumps.
+
+## N1 — Rename dialog = LiteShell chrome (high)
+Today: `shell_ops::prompt_text_owned` uses `WS_CAPTION` → blue Win32 title bar.
+Replace rename UX with **egui chrome** (same family as Personalize Free):
+- Prefer: modal / Free popout «Перейменувати» with `floating_header`, EDIT field, OK/Cancel pills; Enter/Esc; select stem for files.
+- Desktop F2 / ПКМ Rename and Files rename must use it (not Win32 caption dialog).
+- Wi-Fi password / other `prompt_text` callers: either migrate to same chrome prompt helper or leave Win32 for non-rename — **rename must be chrome**.
+- Delete or stop using captioned Win32 for rename path.
+
+## N2 — Theme + transparency (high)
+In Personalize (new page/section «Вигляд» / Appearance) + persist in `settings.json`:
+- **Color theme:** at least Dark (current) + optional Light or Accent presets; runtime `chrome` colors (not only compile-time consts) — panel / elevated / accent / text.
+- **Bar opacity** slider (e.g. 60–100%); apply to taskbar HWND (layered / DWM acrylic-ish if already used; else `SetLayeredWindowAttributes` alpha).
+- **Floating window opacity** slider for Free popouts (Personalize/Files/Display).
+- Defaults match current look. Survive reboot via settings.
+
+Keep scope shippable: one accent + opacity is enough if full theme system is heavy; do not rewrite all of egui.
+
+## N3 — Bar app icons vertically centered (high)
+Hotseat / pin icons sit **higher** than Wi-Fi / BT / volume / clock chips. Fix vertical alignment so app tiles and status glyphs share the same optical center in the 48dip bar (and vertical bar equivalent).
+Likely in `ui.rs` paint of pins vs status cluster / `BAR_ICON_SIZE` vs tile. Add a unit test if you extract math to `bar_logic`.
+
+## N4 — Context menu declutter (high)
+After `QueryContextMenu` in `shell_ops::fill_shell_context_menu` (desktop + Files), **strip junk verbs**:
+- Examples: «Open with Notepad» / «Відкрити в блокноті» on `.lnk`, editor openers that don't belong, vendor junk.
+- Prefer filter by **canonical verb** (`GetCommandString` GCS_VERBW / GCS_VALIDATEW) + normalized menu label blocklist (UA+EN).
+- Keep: Open, Cut/Copy/Paste, Delete, Rename, Properties, Pin/Unpin (ours), Send to / New where useful.
+- Log once per removed verb class at info. Unit-test the matcher with sample labels/verbs.
+
+## N5 — Slim junk while shell runs (coordinate)
+Extend `slim_hosts` + settings checkbox (default on in sole-shell if safe):
+- Stronger Copilot off (policy + hide/kill surfaces if already patterned).
+- Edge background / Startup Boost / unnecessary Edge processes — **policy / soft-disable while LiteShell runs**; restore on Explorer restore path. Do **not** delete SystemApps binaries.
+- Call from existing declutter path; document what is HKCU vs needs admin.
+If OpenCode lands a patch file / list, integrate it.
+
+## N6 — Docs
+Short **N** table + smoke in `docs/liteshell-plan.md`.
+
+## Constraints
+UA `loc::t`. No Docker. No commit. Prefer deleting dead Win32 rename caption path over leaving two UIs.
+
+## Smoke
+1. F2 → chrome rename (no blue Win32 caption); Enter/Esc.
+2. Personalize → theme/opacity; restart keeps values; bar icons optically centered with status.
+3. ПКМ on `.lnk` — no «Open in Notepad»-class junk; Open/Rename/Delete/Properties remain.
+4. Declutter on — Copilot/Edge junk quieter (log `slim_hosts:`).

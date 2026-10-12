@@ -1,0 +1,24 @@
+LiteShell sole-shell project at D:\Projects\LiteShell. Implement + document (no git commit).
+
+## Goal
+While LiteShell is the user shell, aggressively quiet Windows junk: Copilot, Edge background, Widgets, SearchHost, and other non-essential services/processes — without deleting SystemApps binaries. Restore when Explorer is restored.
+
+## Read first
+- src/slim_hosts.rs (existing B5 declutter)
+- src/settings.rs (declutter_shell_hosts, slim_search_indexer)
+- scripts/restore-explorer-shell.ps1 / shell_swap restore path
+- docs that mention B5
+
+## Do
+1. Research HKCU/HKLM policies and soft techniques that work without admin when possible; note admin-only ones.
+2. Extend `slim_hosts.rs`:
+   - Copilot: strengthen beyond ShowCopilotButton (AppBkgnd, TurnOffWindowsCopilot policy if available, hide windows).
+   - Edge: disable Startup Boost / background mode / prelaunch via registry where documented; optionally soft-stop msedge processes that are background-only (careful: don't kill user's active Edge window mid-browsing — prefer policy + prevent relaunch).
+   - Other junk safe to soft-hide: Widgets, News, OneDrive UI if already patterned — only if low risk.
+   - On apply: log each action. On restore Explorer: revert policies you set (track previous values or delete values you created).
+3. Wire settings if needed; keep sole-shell default sensible.
+4. Update docs/liteshell-plan.md or a short note in an existing doc with the list.
+5. `cargo check` / `cargo test --bin liteshell` if you touch Rust.
+
+## End with
+SLIM_EXIT=0|1 and a bullet list of what was applied.

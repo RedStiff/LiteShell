@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use windows::core::{w, Interface, BOOL, PCSTR, PCWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, HWND, LPARAM, LRESULT, POINT, PROPERTYKEY, RECT, STILL_ACTIVE, WPARAM,
+    CloseHandle, COLORREF, HWND, LPARAM, LRESULT, POINT, PROPERTYKEY, RECT, STILL_ACTIVE, WPARAM,
 };
 use windows::Win32::UI::Shell::PropertiesSystem::PSGetPropertyKeyFromName;
 use windows::Win32::System::Threading::{
@@ -21,9 +21,9 @@ use windows::Win32::System::Com::{
     COINIT_APARTMENTTHREADED,
 };
 use windows::Win32::Graphics::Gdi::{
-    CreateFontIndirectW, DeleteObject, GetMonitorInfoW, GetSysColorBrush, MonitorFromPoint,
-    COLOR_BTNFACE, DEFAULT_CHARSET, HBRUSH, HGDIOBJ, LOGFONTW, MONITORINFO,
-    MONITOR_DEFAULTTOPRIMARY,
+    CreateFontIndirectW, CreateSolidBrush, DeleteObject, GetMonitorInfoW, MonitorFromPoint,
+    SetBkColor, SetBkMode, SetTextColor, DEFAULT_CHARSET, HBRUSH, HDC, HGDIOBJ, LOGFONTW,
+    MONITORINFO, MONITOR_DEFAULTTOPRIMARY, TRANSPARENT,
 };
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForSystem};
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
@@ -32,23 +32,25 @@ use windows::Win32::UI::Shell::{
     ApplicationActivationManager, IApplicationActivationManager, ILFree, SHBindToParent,
     SHCreateItemFromParsingName, SHCreateShellItemArrayFromShellItem, SHFileOperationW,
     SHParseDisplayName, AO_NONE, CMF_EXPLORE, CMF_NORMAL, CMINVOKECOMMANDINFO, FO_DELETE,
-    FOF_ALLOWUNDO, FOF_NOCONFIRMMKDIR, IContextMenu, IContextMenu2, IContextMenu3, IShellFolder,
-    IShellItem, IShellItem2, IShellItemArray, SHFILEOPSTRUCTW,
+    FOF_ALLOWUNDO, FOF_NOCONFIRMMKDIR, GCS_VERBW, IContextMenu, IContextMenu2, IContextMenu3,
+    IShellFolder, IShellItem, IShellItem2, IShellItemArray, SHFILEOPSTRUCTW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
+    CreatePopupMenu, CreateWindowExW, DefWindowProcW, DeleteMenu, DestroyMenu, DestroyWindow,
     DispatchMessageW, GetCursorPos, GetDlgItem, GetMenuItemCount, GetMenuItemID, GetMenuStringW,
     GetMessageW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, IsDialogMessageW, IsWindow,
     LoadCursorW, MessageBoxW, PostQuitMessage, RegisterClassW, SendMessageW, SetForegroundWindow,
     SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, BS_DEFPUSHBUTTON, BS_PUSHBUTTON,
     CS_DBLCLKS, ES_AUTOHSCROLL, HMENU, IDC_ARROW, IDYES, MB_ICONINFORMATION, MB_ICONWARNING,
-    MB_OK, MB_SETFOREGROUND, MB_YESNO, MF_BYPOSITION, MSG, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOW,
-    SW_SHOWNORMAL, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DRAWITEM, WM_INITMENUPOPUP, WM_MEASUREITEM, WM_MENUCHAR,
-    WM_SETFONT, WNDCLASSW, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_EX_CONTROLPARENT,
-    WS_EX_DLGMODALFRAME, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_SYSMENU,
-    WS_TABSTOP, WS_VISIBLE,
+    MB_OK, MB_SETFOREGROUND, MB_YESNO, MF_BYPOSITION, MSG, SWP_NOACTIVATE, SWP_NOSIZE,
+    SWP_NOZORDER, SW_SHOW, SW_SHOWNORMAL, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLOREDIT,
+    WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM, WM_INITMENUPOPUP, WM_MEASUREITEM, WM_MENUCHAR,
+    WM_NCHITTEST, WM_SETFONT, WNDCLASSW, WS_BORDER, WS_CHILD, WS_EX_CLIENTEDGE,
+    WS_EX_CONTROLPARENT, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_TABSTOP,
+    WS_VISIBLE, HTCAPTION,
 };
+use windows::core::PSTR;
 
 use crate::loc;
 use crate::logutil;
@@ -926,8 +928,119 @@ pub fn fill_shell_context_menu(
             ));
             return None;
         }
+        strip_junk_shell_verbs(menu, &ctx);
         Some(ctx)
     }
+}
+
+/// Drop editor / “Open with Notepad”-class clutter after QueryContextMenu (N4).
+fn strip_junk_shell_verbs(menu: HMENU, ctx: &IContextMenu) {
+    unsafe {
+        let mut removed = 0u32;
+        let mut pos = GetMenuItemCount(Some(menu)).max(0) - 1;
+        while pos >= 0 {
+            let id = GetMenuItemID(menu, pos);
+            let mut label_buf = [0u16; 160];
+            let label_len =
+                GetMenuStringW(menu, pos as u32, Some(&mut label_buf), MF_BYPOSITION).max(0) as usize;
+            let label = normalize_menu_label(&String::from_utf16_lossy(&label_buf[..label_len]));
+            let verb = if (SHELL_CMD_FIRST..=SHELL_CMD_LAST).contains(&id) {
+                shell_verb_of(ctx, id - SHELL_CMD_FIRST)
+            } else {
+                String::new()
+            };
+            if is_junk_shell_verb(&verb, &label) {
+                removed += 1;
+                logutil::info(&format!(
+                    "shell_ops: stripped junk menu verb={verb:?} label={label:?}"
+                ));
+                let _ = DeleteMenu(menu, pos as u32, MF_BYPOSITION);
+            }
+            let _ = id;
+            pos -= 1;
+        }
+        if removed > 0 {
+            logutil::info(&format!("shell_ops: stripped {removed} junk context verb(s)"));
+        }
+    }
+}
+
+fn shell_verb_of(ctx: &IContextMenu, id_offset: u32) -> String {
+    let mut buf = vec![0u8; 256];
+    let ok = unsafe {
+        ctx.GetCommandString(
+            id_offset as usize,
+            GCS_VERBW,
+            None,
+            PSTR(buf.as_mut_ptr()),
+            (buf.len() / 2) as u32,
+        )
+        .is_ok()
+    };
+    if !ok {
+        return String::new();
+    }
+    let units = unsafe {
+        std::slice::from_raw_parts(buf.as_ptr() as *const u16, buf.len() / 2)
+    };
+    let end = units.iter().position(|&u| u == 0).unwrap_or(units.len());
+    String::from_utf16_lossy(&units[..end]).to_ascii_lowercase()
+}
+
+/// Labels/verbs that are noise on desktop / Files (especially `.lnk`).
+pub fn is_junk_shell_verb(verb: &str, label: &str) -> bool {
+    let v = verb.trim().to_ascii_lowercase();
+    let l = label.trim().to_ascii_lowercase();
+    if l.is_empty() && v.is_empty() {
+        return false;
+    }
+    // Keep core shell verbs even if a vendor stuffed junk into the display string.
+    const KEEP_VERBS: [&str; 10] = [
+        "open", "openas", "cut", "copy", "paste", "delete", "rename", "properties", "link", "pintostartscreen",
+    ];
+    if KEEP_VERBS.iter().any(|keep| v == *keep) {
+        return false;
+    }
+    const LABEL_BITS: [&str; 26] = [
+        "notepad",
+        "блокнот",
+        "notepad++",
+        "visual studio code",
+        "vscode",
+        "sublime text",
+        "wordpad",
+        "word pad",
+        "відкрити в блокноті",
+        "open with notepad",
+        "edit with notepad",
+        "редагувати за допомогою блокнота",
+        "git gui",
+        "git bash",
+        // Copilot / Windows clutter still injected into Explorer menus.
+        "copilot",
+        "ask copilot",
+        "windows copilot",
+        "запитати copilot",
+        "запитати у copilot",
+        "cast to device",
+        "трансляція на пристрій",
+        "share with skype",
+        "always available offline",
+        "доступно автономно",
+        "troubleshoot compatibility",
+        "усунення проблем із сумісністю",
+    ];
+    if LABEL_BITS.iter().any(|bit| l.contains(bit)) {
+        return true;
+    }
+    if v.contains("copilot") || v == "windows.casttodevice" {
+        return true;
+    }
+    // Bare "edit" on shortcuts often launches Notepad — drop it; keep open/properties.
+    if v == "edit" || (v.is_empty() && (l == "edit" || l == "змінити" || l == "редагувати")) {
+        return true;
+    }
+    false
 }
 
 pub fn invoke_shell_command(ctx: &IContextMenu, owner: HWND, id_offset: u32) {
@@ -1066,9 +1179,14 @@ const PROMPT_CLASS: PCWSTR = w!("LiteShellPrompt");
 const PROMPT_ID_OK: i32 = 1;
 const PROMPT_ID_CANCEL: i32 = 2;
 const PROMPT_ID_EDIT: i32 = 100;
+const PROMPT_ID_TITLE: i32 = 101;
 const EM_SETSEL: u32 = 0x00B1;
+/// Chrome panel RGB(0x20,0x21,0x24) as COLORREF 0x00BBGGRR.
+const PROMPT_BG: COLORREF = COLORREF(0x00_24_21_20);
+const PROMPT_TEXT: COLORREF = COLORREF(0x00_ED_EA_E8);
+const PROMPT_CAPTION_H: i32 = 40;
 
-// Client layout at 96 DPI.
+// Client layout at 96 DPI (body below the chrome caption).
 const PROMPT_W: i32 = 360;
 const PROMPT_H: i32 = 112;
 const PROMPT_MARGIN: i32 = 12;
@@ -1097,9 +1215,8 @@ pub fn prompt_text(prompt: &str, title: &str, default: &str) -> Option<String> {
     prompt_text_owned(None, prompt, title, default)
 }
 
-/// Modal text prompt (F4.4): own Win32 window — label + EDIT + OK / Cancel, no console and
-/// no PowerShell. Runs a nested message loop on the calling thread; `owner` (if any) is
-/// disabled meanwhile. `None` = cancelled or empty input.
+/// Modal text prompt (F4.4 / N1): frameless LiteShell chrome — no Win32 blue caption.
+/// Nested message loop; `owner` disabled meanwhile. `None` = cancelled or empty.
 pub fn prompt_text_owned(
     owner: Option<HWND>,
     prompt: &str,
@@ -1126,32 +1243,34 @@ pub fn prompt_text_owned(
     }
     unsafe {
         let instance = GetModuleHandleW(None).unwrap_or_default();
+        let bg = CreateSolidBrush(PROMPT_BG);
         let wc = WNDCLASSW {
             lpfnWndProc: Some(prompt_wndproc),
             hInstance: instance.into(),
             lpszClassName: PROMPT_CLASS,
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-            hbrBackground: GetSysColorBrush(COLOR_BTNFACE),
+            hbrBackground: bg,
             ..Default::default()
         };
         let _ = RegisterClassW(&wc);
 
         let dpi = GetDpiForSystem().max(96) as i32;
         let s = |v: i32| v * dpi / 96;
-        let style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
-        let ex_style = WS_EX_CONTROLPARENT | WS_EX_DLGMODALFRAME | WS_EX_TOPMOST;
+        // Frameless popup — chrome title is a child STATIC (N1).
+        let style = WS_POPUP | WS_BORDER;
+        let ex_style = WS_EX_CONTROLPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW;
+        let client_h = PROMPT_H + PROMPT_CAPTION_H;
         let mut frame = RECT {
             left: 0,
             top: 0,
             right: s(PROMPT_W),
-            bottom: s(PROMPT_H),
+            bottom: s(client_h),
         };
         let _ = AdjustWindowRectExForDpi(&mut frame, style, false, ex_style, dpi as u32);
-        let caption = wide_null(&format!("{title} — LiteShell"));
         let created = CreateWindowExW(
             ex_style,
             PROMPT_CLASS,
-            PCWSTR(caption.as_ptr()),
+            PCWSTR::null(),
             style,
             0,
             0,
@@ -1181,6 +1300,10 @@ pub fn prompt_text_owned(
             *slot = unit;
         }
         let font = CreateFontIndirectW(&logfont);
+        let mut title_font = logfont;
+        title_font.lfWeight = 600;
+        title_font.lfHeight = -s(16);
+        let title_hf = CreateFontIndirectW(&title_font);
         let child = |class: PCWSTR, text: &[u16], style: u32, ex: WINDOW_EX_STYLE, id: i32, rect: (i32, i32, i32, i32)| {
             let ctl = CreateWindowExW(
                 ex,
@@ -1203,16 +1326,38 @@ pub fn prompt_text_owned(
         let none = WINDOW_EX_STYLE(0);
         let tab = WS_TABSTOP.0;
         let width = PROMPT_W - 2 * PROMPT_MARGIN;
-        child(w!("STATIC"), &wide_null(prompt), 0, none, -1, (PROMPT_MARGIN, 12, width, 18));
+        let caption = child(
+            w!("STATIC"),
+            &wide_null(title),
+            0,
+            none,
+            PROMPT_ID_TITLE,
+            (PROMPT_MARGIN, 10, width, 22),
+        );
+        SendMessageW(
+            caption,
+            WM_SETFONT,
+            Some(WPARAM(title_hf.0 as usize)),
+            Some(LPARAM(1)),
+        );
+        let body_top = PROMPT_CAPTION_H;
+        child(
+            w!("STATIC"),
+            &wide_null(prompt),
+            0,
+            none,
+            -1,
+            (PROMPT_MARGIN, body_top + 8, width, 18),
+        );
         let edit = child(
             w!("EDIT"),
             &wide_null(default),
             tab | ES_AUTOHSCROLL as u32,
             WS_EX_CLIENTEDGE,
             PROMPT_ID_EDIT,
-            (PROMPT_MARGIN, 34, width, 24),
+            (PROMPT_MARGIN, body_top + 30, width, 24),
         );
-        let button_y = PROMPT_H - PROMPT_MARGIN - 28;
+        let button_y = client_h - PROMPT_MARGIN - 28;
         let button_x = |slot: i32| PROMPT_W - PROMPT_MARGIN - 100 - (1 - slot) * 108;
         child(
             w!("BUTTON"),
@@ -1264,6 +1409,7 @@ pub fn prompt_text_owned(
             DispatchMessageW(&msg);
         }
         let _ = DeleteObject(HGDIOBJ(font.0));
+        let _ = DeleteObject(HGDIOBJ(title_hf.0));
     }
     let result = PROMPT.with(|state| {
         let mut state = state.borrow_mut();
@@ -1298,6 +1444,31 @@ unsafe extern "system" fn prompt_wndproc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        WM_NCHITTEST => {
+            // Drag by the chrome title strip; controls stay client.
+            let sx = (lparam.0 & 0xffff) as i16 as i32;
+            let sy = ((lparam.0 >> 16) & 0xffff) as i16 as i32;
+            let mut rc = RECT::default();
+            if unsafe { GetWindowRect(hwnd, &mut rc) }.is_ok() {
+                let dpi = unsafe { GetDpiForSystem() }.max(96) as i32;
+                let caption = PROMPT_CAPTION_H * dpi / 96;
+                if sy >= rc.top && sy < rc.top + caption {
+                    return LRESULT(HTCAPTION as isize);
+                }
+            }
+            let _ = sx;
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORBTN => {
+            let hdc = HDC(wparam.0 as *mut core::ffi::c_void);
+            unsafe {
+                let _ = SetTextColor(hdc, PROMPT_TEXT);
+                let _ = SetBkColor(hdc, PROMPT_BG);
+                let _ = SetBkMode(hdc, TRANSPARENT);
+            }
+            // Leak-free enough: class brush owns the fill; return stock null for statics.
+            LRESULT(unsafe { CreateSolidBrush(PROMPT_BG) }.0 as isize)
+        }
         WM_COMMAND => {
             match (wparam.0 & 0xFFFF) as i32 {
                 PROMPT_ID_OK => {
@@ -1366,6 +1537,24 @@ mod tests {
         assert_eq!(normalize_menu_label("&Paste\tCtrl+V"), "paste");
         assert_eq!(normalize_menu_label("Display settings..."), "display settings");
         assert_eq!(normalize_menu_label(""), "");
+    }
+
+    #[test]
+    fn junk_shell_verbs_match_editors() {
+        assert!(is_junk_shell_verb("", "відкрити в блокноті"));
+        assert!(is_junk_shell_verb("", "Open with Notepad"));
+        assert!(is_junk_shell_verb("edit", "Edit"));
+        assert!(is_junk_shell_verb("", "Edit with Visual Studio Code"));
+        assert!(is_junk_shell_verb("", "Ask Copilot"));
+        assert!(is_junk_shell_verb("", "Запитати Copilot"));
+        assert!(is_junk_shell_verb("windows.casttodevice", "Cast to Device"));
+        assert!(is_junk_shell_verb("runasuser_copilot", "something"));
+        assert!(!is_junk_shell_verb("open", "відкрити"));
+        assert!(!is_junk_shell_verb("delete", "видалити"));
+        assert!(!is_junk_shell_verb("properties", "властивості"));
+        assert!(!is_junk_shell_verb("", "перейменувати"));
+        // Core verb wins over junky display text.
+        assert!(!is_junk_shell_verb("open", "Open with Copilot somehow"));
     }
 
     #[test]

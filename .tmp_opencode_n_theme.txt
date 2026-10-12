@@ -1,0 +1,9 @@
+LiteShell D:\Projects\LiteShell. Implement N2 only (theme + opacity). Do NOT rewrite rename/menu (parent handles). No commit. End THEME_EXIT=0|1.
+
+## N2
+Personalize → section «Вигляд» / Appearance (or pills page):
+- Theme: Dark (default) + Light preset — runtime chrome colors via mutable tokens or apply() that sets egui visuals + helpers in chrome.rs (panel/elevated/accent/text).
+- Bar opacity 60–100% (settings.json); apply SetLayeredWindowAttributes / existing layered path on bar HWND.
+- Free popout opacity 70–100%; apply to Personalize/Files/Display surfaces.
+Persist in settings.rs. Defaults = current look. `cargo test --bin liteshell`.
+Short note in docs/liteshell-plan.md under N if a table exists, else add 3 lines.

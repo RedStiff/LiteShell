@@ -7,6 +7,32 @@ $winlogon = "HKCU:\Software\Microsoft\Windows NT\CurrentVersion\Winlogon"
 Set-ItemProperty -Path $winlogon -Name Shell -Value "explorer.exe" -Type String
 Write-Host "HKCU Winlogon Shell -> explorer.exe"
 
+# B5 revert (best-effort; mirrors slim_hosts::restore_declutter for the
+# kill-without-restore path). Deletes only values LiteShell created.
+$b5 = @(
+    @{ K = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"; V = "TaskbarDa" },
+    @{ K = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"; V = "ShowCopilotButton" },
+    @{ K = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Feeds"; V = "ShellFeedsTaskbarViewMode" },
+    @{ K = "HKCU:\Software\Policies\Microsoft\Dsh"; V = "AllowNewsAndInterests" },
+    @{ K = "HKCU:\Software\Policies\Microsoft\Windows\WindowsCopilot"; V = "TurnOffWindowsCopilot" },
+    @{ K = "HKCU:\Software\Microsoft\Windows\Shell\Copilot"; V = "AppBkgnd" },
+    @{ K = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Search"; V = "SearchboxTaskbarMode" },
+    @{ K = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Search"; V = "SearchboxTaskbarModeCache" },
+    @{ K = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Search"; V = "BingSearchEnabled" },
+    @{ K = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Search"; V = "IsDynamicSearchBoxEnabled" },
+    @{ K = "HKCU:\Software\Policies\Microsoft\Windows\Explorer"; V = "DisableSearchBoxSuggestions" },
+    @{ K = "HKCU:\Software\Policies\Microsoft\Edge"; V = "StartupBoostEnabled" },
+    @{ K = "HKCU:\Software\Policies\Microsoft\Edge"; V = "BackgroundModeEnabled" },
+    @{ K = "HKCU:\Software\Policies\Microsoft\Windows\Windows Search"; V = "AllowCloudSearch" },
+    @{ K = "HKCU:\Software\Policies\Microsoft\Windows\Windows Search"; V = "DisableWebSearch" },
+    @{ K = "HKCU:\Software\Policies\Microsoft\Windows\Windows Search"; V = "ConnectedSearchUseWeb" },
+    @{ K = "HKCU:\Software\Policies\Microsoft\Windows\Windows Search"; V = "AllowCortana" }
+)
+foreach ($e in $b5) {
+    if (Test-Path $e.K) { Remove-ItemProperty -Path $e.K -Name $e.V -ErrorAction SilentlyContinue }
+}
+Write-Host "B5 declutter registry values reverted (best-effort)"
+
 Get-Process liteshell -ErrorAction SilentlyContinue | Stop-Process -Force
 Start-Sleep -Seconds 1
 

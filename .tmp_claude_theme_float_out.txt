@@ -1,0 +1,24 @@
+All three parts are implemented and compile cleanly, but none of it has been seen on screen: I did not launch the shell, so the three smoke checks are still yours to run. `cargo check` has no warnings and `cargo test` passes (199 passed, 1 ignored). Nothing is committed.
+
+**Concurrent edits:** something else rewrote `settings.rs`, `chrome.rs` and `bar_logic.rs` about 20тАУ40 seconds after this run started (new fields, `set_appearance`, `bar_body`, the inset/nudge/accent helpers and their tests). I built on those rather than overwriting them; my work is the `ui.rs` wiring plus small touches to `chrome.rs` and the docs. If that was another agent still running, check it doesn't clobber `ui.rs`.
+
+## What changed
+
+- **Custom colors:** Personalize тЖТ ┬л╨Т╨╕╨│╨╗╤П╨┤ ╨╛╨▒╨╛╨╗╨╛╨╜╨║╨╕┬╗ now has ┬л╨Ъ╨╛╨╗╤Ц╤А ╨┐╨░╨╜╨╡╨╗╤Ц┬╗ (swatches, ┬л╨п╨║ ╤Г ╤В╨╡╨╝╤Ц┬╗, ┬л╨Ж╨╜╤И╨╕╨╣тАж┬╗) and ┬л╨Я╤Ц╨┤╤Б╨▓╤Ц╤В╨║╨░ ╨║╤А╨░╤О ╨┐╨░╨╜╨╡╨╗╤Ц┬╗ (checkbox, swatches, ┬л╨Ж╨╜╤И╨╕╨╣тАж┬╗). ┬л╨Ж╨╜╤И╨╕╨╣тАж┬╗ reuses the system colour dialog. The edge accent is a 2 DIP line on the inward side of the strip, on all four edges.
+- **Bar opacity 0тАУ100%:** the slider now fades only the bar's panel fill; the bar is no longer HWND-layered. Bar windows (primary and secondary) are created transparent and cleared to alpha 0. Popouts keep their own HWND opacity.
+- **Icon centering:** the hotseat rect is inset 6 DIP on the docked edge for Bottom/Top/Left/Right, with wave alignment unchanged (still Max/Min, growing inward). `paint_task_tile` takes `edge` and nudges the glyph toward the interior.
+- **Docs:** added row N6 to `docs/liteshell-plan.md`.
+
+## Things that differ from your spec
+
+- **Field names:** settings use `panel_rgb`, `edge_accent_rgb`, `edge_accent_enabled` (as the other editor wrote them), not `panel_color` / `edge_accent`.
+- **Nudge is 1 DIP, not 2тАУ3:** the inset already puts tiles exactly on the status midline, so 3 DIP on top would push icons past centre. It is `BAR_ICON_OPTICAL_NUDGE` in `chrome.rs` if you want more.
+- **`chrome::set_theme` is gone:** it had become an unused wrapper; `apply_chrome_all` calls `chrome::set_appearance` directly.
+- **Edge accent stays separate from the selection colour:** it only colours the line; selection and running indicators keep Google Blue.
+- **Text colour follows the theme, not the custom panel:** a light custom panel under the Dark theme will have poor contrast. The card's hint says so.
+
+## Main risk to check first
+
+Bar transparency relies on winit's `with_transparent(true)` plus an alpha pixel format; I avoided glutin's `with_transparency(true)` because on WGL it demands a pixel-format attribute that usually matches no config. If the bar comes up black or opaque at opacity < 100%, that window setup is the place to look.
+
+THEME_FLOAT_EXIT=0

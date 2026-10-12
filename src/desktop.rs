@@ -191,6 +191,19 @@ static WHEEL_ACCUM: AtomicI32 = AtomicI32::new(0);
 /// Icon size asked for but not applied yet (0 = none) — see `request_icon_size`.
 static PENDING_ICON_PX: AtomicI32 = AtomicI32::new(0);
 static ICON_RESIZE_ARMED: AtomicBool = AtomicBool::new(false);
+/// How a desktop click closes the bar flyouts (an `EventLoopProxy` send set by the UI).
+static FLYOUT_DISMISSER: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
+
+/// The UI registers how a ЛКМ on the desktop dismisses its flyouts / context menus.
+pub fn set_flyout_dismisser(dismiss: impl Fn() + Send + Sync + 'static) {
+    let _ = FLYOUT_DISMISSER.set(Box::new(dismiss));
+}
+
+fn dismiss_flyouts() {
+    if let Some(dismiss) = FLYOUT_DISMISSER.get() {
+        dismiss();
+    }
+}
 
 /// Desktop view options the Personalize popout edits (H4); all kept in `desktop-layout.json`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2058,6 +2071,7 @@ fn ctrl_held() -> bool {
 }
 
 fn on_lbutton_down(hwnd: HWND, x: i32, y: i32) {
+    dismiss_flyouts();
     unsafe {
         let _ = SetForegroundWindow(hwnd);
         let _ = SetCapture(hwnd);

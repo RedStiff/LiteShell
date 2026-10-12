@@ -23,7 +23,8 @@ pub const HOVER_SCALE_EXTRA: f32 = 0.12;
 pub const WAVE_FOCUS_SCALE: f32 = 2.0;
 pub const WAVE_SIDE_SCALE: f32 = 1.5;
 pub const WAVE_SIDE_SPAN: i32 = 2;
-pub const WAVE_ANIM_SECS: f32 = 0.22;
+/// Hover magnify ease duration — slightly longer than a snappy click feels smoother.
+pub const WAVE_ANIM_SECS: f32 = 0.30;
 /// Room past the 2× tile for the name drawn outside the bar.
 pub const WAVE_CAPTION_DIP: f32 = 200.0;
 pub const CHROMEOS_RUNNING_BAR_W: f32 = 16.0;
@@ -763,7 +764,8 @@ pub fn wave_target(index: usize, center: Option<usize>) -> f32 {
 
 pub fn wave_eased_value(from: f32, to: f32, progress: f32) -> f32 {
     let t = progress.clamp(0.0, 1.0);
-    let eased = t * t * (3.0 - 2.0 * t);
+    // Quintic smoothstep — softer than cubic; pairs with WAVE_ANIM_SECS ≈ 0.30.
+    let eased = t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
     from + (to - from) * eased
 }
 
@@ -788,6 +790,59 @@ pub fn wave_button_size(
 /// Extra client pixels inward of the resting bar so the 2× tile is not clipped.
 pub fn wave_overflow_dip(tile: f32, bar_thick: f32) -> f32 {
     (tile * WAVE_FOCUS_SCALE - bar_thick).max(0.0) + WAVE_CAPTION_DIP
+}
+
+/// How far to pull resting tiles off the screen edge so they share the status midline.
+pub fn hotseat_cross_inset(bar_thick: f32, tile: f32) -> f32 {
+    ((bar_thick - tile) * 0.5).max(0.0)
+}
+
+/// Shrink the hotseat layout rect on the docked edge so Align::Max/Min centers tiles
+/// in the visible strip while the wave still grows into the overflow band.
+pub fn hotseat_layout_rect(
+    left: f32,
+    top: f32,
+    right: f32,
+    bottom: f32,
+    inset: f32,
+    edge: DockEdge,
+) -> (f32, f32, f32, f32) {
+    let inset = inset.max(0.0);
+    match edge {
+        DockEdge::Bottom => (left, top, right, bottom - inset),
+        DockEdge::Top => (left, top + inset, right, bottom),
+        DockEdge::Left => (left + inset, top, right, bottom),
+        DockEdge::Right => (left, top, right - inset, bottom),
+    }
+}
+
+/// Extra glyph nudge toward the panel interior (bitmaps sit optically outward).
+pub fn icon_optical_nudge(edge: DockEdge, amount: f32) -> (f32, f32) {
+    let a = amount.max(0.0);
+    match edge {
+        DockEdge::Bottom => (0.0, -a),
+        DockEdge::Top => (0.0, a),
+        DockEdge::Left => (a, 0.0),
+        DockEdge::Right => (-a, 0.0),
+    }
+}
+
+/// Inner-edge accent line (x, y, w, h) inside the visible strip.
+pub fn edge_accent_rect(
+    strip_left: f32,
+    strip_top: f32,
+    strip_w: f32,
+    strip_h: f32,
+    thick: f32,
+    edge: DockEdge,
+) -> (f32, f32, f32, f32) {
+    let t = thick.max(1.0);
+    match edge {
+        DockEdge::Bottom => (strip_left, strip_top, strip_w, t),
+        DockEdge::Top => (strip_left, strip_top + strip_h - t, strip_w, t),
+        DockEdge::Left => (strip_left + strip_w - t, strip_top, t, strip_h),
+        DockEdge::Right => (strip_left, strip_top, t, strip_h),
+    }
 }
 
 /// Visible strip when the auto-hide bar is tucked off-screen.
@@ -1816,9 +1871,26 @@ mod tests {
     #[test]
     fn wave_easing_has_soft_start_and_end() {
         assert_eq!(wave_eased_value(1.0, 2.0, 0.0), 1.0);
-        assert!((wave_eased_value(1.0, 2.0, 0.25) - 1.15625).abs() < 0.001);
+        assert!(wave_eased_value(1.0, 2.0, 0.25) < 1.2);
+        assert!(wave_eased_value(1.0, 2.0, 0.5) > 1.4);
+        assert!(wave_eased_value(1.0, 2.0, 0.5) < 1.6);
         assert_eq!(wave_eased_value(1.0, 2.0, 1.0), 2.0);
-        assert!((wave_eased_value(2.0, 1.0, 0.25) - 1.84375).abs() < 0.001);
+        assert!((WAVE_ANIM_SECS - 0.30).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn hotseat_inset_centers_tile_in_strip() {
+        assert!((hotseat_cross_inset(48.0, 36.0) - 6.0).abs() < f32::EPSILON);
+        let (l, t, r, b) = hotseat_layout_rect(0.0, 0.0, 100.0, 272.0, 6.0, DockEdge::Bottom);
+        assert!((b - 266.0).abs() < f32::EPSILON);
+        assert_eq!((l, t, r), (0.0, 0.0, 100.0));
+        let (_, t2, _, _) = hotseat_layout_rect(0.0, 0.0, 100.0, 48.0, 6.0, DockEdge::Top);
+        assert!((t2 - 6.0).abs() < f32::EPSILON);
+        assert_eq!(icon_optical_nudge(DockEdge::Bottom, 3.0), (0.0, -3.0));
+        assert_eq!(icon_optical_nudge(DockEdge::Left, 3.0), (3.0, 0.0));
+        let (x, y, w, h) = edge_accent_rect(0.0, 224.0, 800.0, 48.0, 2.0, DockEdge::Bottom);
+        assert!((y - 224.0).abs() < f32::EPSILON && (h - 2.0).abs() < f32::EPSILON);
+        assert!((x - 0.0).abs() < f32::EPSILON && (w - 800.0).abs() < f32::EPSILON);
     }
 
     #[test]

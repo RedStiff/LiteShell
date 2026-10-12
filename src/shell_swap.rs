@@ -257,6 +257,8 @@ pub fn restore_explorer_shell() {
     crate::desktop::shutdown_for_explorer_restore();
     crate::work_area::restore();
     crate::explorer_bar::show_native_taskbars();
+    // B5 revert: declutter policies (+ opt-in indexer) go back when Explorer does.
+    crate::slim_hosts::restore_all_for_explorer();
 
     match write_shell(EXPLORER_SHELL) {
         Ok(()) => logutil::info("shell_swap: HKCU Winlogon Shell -> explorer.exe"),

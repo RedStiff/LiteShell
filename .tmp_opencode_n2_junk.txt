@@ -1,0 +1,19 @@
+LiteShell D:\Projects\LiteShell. No commit. You are weaker than Claude — keep diffs small, run `cargo test --bin liteshell` and fix failures. End JUNK_EXIT=0|1.
+
+Parent handles N2 theme/opacity. Claude handles Start/Win/dismiss. You own:
+
+## 1 — Copilot / Windows junk still in shell context menus (high)
+`shell_ops::is_junk_shell_verb` + `strip_junk_shell_verbs` after QueryContextMenu.
+Add UA+EN / verb matches for: Copilot, Ask Copilot, Windows Copilot, Cast to Device, Share (OneDrive noise if clearly junk), Edit with Notepad already partially covered — expand carefully; KEEP Open/Cut/Copy/Paste/Delete/Rename/Properties/Pin/Send to/New.
+Also strengthen `slim_hosts::apply_copilot_context_block` — block additional known Copilot/CLSID shell extensions if documented; soft-hide copilot.exe already patterned. Do NOT delete SystemApps. Restore path must delete any new Blocked values you add.
+
+Unit-test matcher with sample labels (UA+EN). Log stripped verbs at info.
+
+## 2 — Wave animation smoothness (medium)
+`bar_logic::WAVE_ANIM_SECS` (0.22) + `wave_eased_value` + `animate_wave_scale` in ui.rs.
+Make hover wave feel smoother: slightly longer ease (~0.28–0.32s) and/or smootherstep; avoid stutter from hover index flickering. Keep Align::Max/Min edge growth (NOT Center — breaks clicks). Add/adjust unit test for easing.
+
+## Docs
+One line each in docs/liteshell-plan.md N table if present (junk + wave).
+
+Verify every change; do not touch Personalize theme UI.

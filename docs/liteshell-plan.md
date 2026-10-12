@@ -208,6 +208,21 @@ flowchart LR
 | J2 | Sort by Size/Type/Date + Show desktop icons | high | [x] 2026-10-11 — ПКМ Sort by / View toggle; `show_desktop_icons` у layout |
 | J3 | Live smoke J + Flex VM (коли підніме користувач) | med | [ ] smoke ПКМ Sort/View; Flex — deferred |
 
+### N — Chrome UX + slim (2026-10-11)
+
+| # | Що | Пріоритет | Статус |
+|---|---|---|---|
+| N1 | Rename без синьої Win32-шапки: frameless chrome prompt (`shell_ops::prompt_text_owned`) | high | [~] код |
+| N2 | Тема Dark/Light + прозорість бару (60–100%) і Free-вікон (70–100%) у Personalize → «Вигляд оболонки»; `settings.json`; HWND `WS_EX_LAYERED` | high | [~] код |
+| N3 | Іконки hotseat: оптичний nudge + Max/Min wave (не Center) | high | [x] |
+| N4 | Фільтр junk-verbів ПКМ (+ Copilot / Cast to Device) | high | [x] `is_junk_shell_verb` |
+| N5 | Slim Copilot/Edge + restore на Explorer (`slim_hosts` B5.6); додаткові Blocked CLSID | high | [x] |
+| N2b | Start: без мерехтіння; Win debounce; dismiss flyouts по ЛКМ на столі | high | [~] Claude |
+| N2c | Wave: 0.30s quintic ease | med | [~] |
+| N6 | Вигляд: свій колір панелі (`panel_rgb`) + підсвітка внутрішнього краю (`edge_accent_*`); прозорість лише тла бару 0–100% (значки 100%, per-pixel alpha замість HWND LWA); hotseat inset — центр значків на всіх краях | high | [~] код |
+
+N smoke: (1) F2 — chrome rename; (2) Personalize → тема/прозорість, рестарт тримає; (3) ПКМ `.lnk` без Notepad/Copilot junk; (4) Win 10× open/close без спалаху; (5) ПКМ pin → клік по столу закриває меню.
+
 ### M — Free-вікна: заголовок, розмір, picker шпалер; rename = діалог (2026-10-11)
 
 | # | Що | Пріоритет | Статус |
@@ -402,13 +417,16 @@ G2 smoke (після `cargo build --release`; перевірено лише в �
 
 Мета: RAM-виграш після того, як LiteShell покриває їхні ролі. Кожен крок — окремий інкремент + RSS до/після.
 
-1. [x] Widgets / taskbar feeds / Copilot pin — HKCU (`src/slim_hosts.rs`, Setting `declutter_shell_hosts`).
+1. [x] Widgets / taskbar feeds / Copilot pin — HKCU (`src/slim_hosts.rs`, Setting `declutter_shell_hosts`). **B5.6 (2026-10-11):** посилено — `TurnOffWindowsCopilot` (user policy, no admin) + `Shell\Copilot\AppBkgnd=0`; видимі вікна `copilot.exe` soft-hide.
 2. [x] `StartMenuExperienceHost`: single-shot dismiss + optional 1×200 ms retry only if `IAppVisibility` без HWND; без 10× EnumWindows (`start_dismiss.rs`).
 3. [x] `SearchHost` UI: HKCU `SearchboxTaskbarMode=0` + cache + `DisableSearchBoxSuggestions` / Bing off (`slim_hosts.rs`); бінарник не чіпаємо; WSearch indexer — окремо (B5.5).
 4. [x] `ShellHost` XAML tray: незалежність після B2 NIM — marker HKCU + одноразовий `SW_HIDE` видимих вікон `shellhost.exe` (**без** TerminateProcess / rename; `ShellExperienceHost` не чіпаємо).
-5. [x] Опційно звузити індексатор WSearch — Setting `slim_search_indexer` (default off): stop + `DEMAND_START` якщо є права; інакше лише HKCU Windows Search policies (`slim_hosts.rs`). Не плутати з SearchHost UI (B5.3).
+5. [x] Опційно звузити індексатор WSearch — Setting `slim_search_indexer` (default off): stop + `DEMAND_START` якщо є права; інакше лише HKCU Windows Search policies (`slim_hosts.rs`). Не плутати з SearchHost UI (B5.3). Restore тепер відкочує і HKCU policies B5.5.
+6. [x] **B5.6 Edge quiet (2026-10-11):** HKCU user policies `Policies\Microsoft\Edge`: `StartupBoostEnabled=0` (no prelaunch), `BackgroundModeEnabled=0` (no background mode) — документовані Edge policy, no admin. Після цього `taskkill /IM msedge.exe /T /F` **лише якщо немає жодного видимого вікна msedge** (не вбиває активний браузер; без вікна graceful WM_CLOSE не працює). Повторний запуск Edge користувачем не блокується.
 
-**Ніколи в B5:** `dwm`, `sihost` (без тестів), `ctfmon` / `TextInputHost`, масове вбивство `RuntimeBroker`.
+**B5 restore (2026-10-11):** `slim_hosts::restore_all_for_explorer()` викликається з `shell_swap::restore_explorer_shell()` — видаляє всі HKCU значення, які B5 створив (prev values не track-имо: видалення = OS default / policy not configured). Fallback для kill-path — `restore-explorer-shell.ps1` теж revert-ить той самий список. Toggle `declutter_shell_hosts` off в UI → `restore_declutter()`. OneDrive/UI-шний OneDrive — **не робимо** (нет патерну, низька цінність). HKLM policies / сервіси (Edge Update, Copilot machine policy) — admin-only, поза B5.
+
+**Ніколи в B5:** `dwm`, `sihost` (без тестів), `ctfmon` / `TextInputHost`, масове вбивство `RuntimeBroker`, видалення/перейменування SystemApps бінарників, kill `msedge.exe` коли є видиме вікно.
 
 **Exit:** стабільна сесія; RSS shell-стеку нижчий за baseline B0; panic rollback досі працює.
 - [x] Post-B1 shell-ish **~354 MB** vs B0 **~973 MB** (shell-replace-b0).

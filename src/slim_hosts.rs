@@ -1,17 +1,23 @@
 //! B5 — slim shell hosts via HKCU policies (no process kill, no binary delete).
-//! B5.1: Widgets / Feeds / Copilot.
+//! B5.1: Widgets / Feeds / Copilot (policy + AppBkgnd + soft-hide copilot.exe).
 //! B5.3: hide taskbar Search UI (SearchHost).
 //! B5.4: independence from ShellHost XAML tray — soft-hide surfaces, keep binary.
 //! B5.5: optional WSearch indexer slim (opt-in Setting; needs admin for service change).
+//! B5.6: Edge — StartupBoost / background mode / prelaunch off via HKCU policies +
+//!        soft-stop of background-only msedge (skipped while a visible Edge window exists).
+//! Restore: `restore_declutter()` deletes every value B5.1/B5.3/B5.4/B5.6 created
+//! (policies return to "not configured"; user prefs return to OS defaults).
 
 use std::path::Path;
+use std::process::Stdio;
 
 use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, MAX_PATH, TRUE};
 use windows::Win32::Foundation::ERROR_SUCCESS;
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_WRITE, REG_DWORD,
-    REG_OPTION_NON_VOLATILE,
+    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY,
+    HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, KEY_WRITE, REG_DWORD, REG_OPTION_NON_VOLATILE,
+    REG_SZ,
 };
 use windows::Win32::System::Services::{
     ChangeServiceConfigW, CloseServiceHandle, ControlService, OpenSCManagerW, OpenServiceW,
@@ -31,15 +37,113 @@ use crate::logutil;
 /// Apply B5 declutter policies. Safe to call repeatedly.
 pub fn apply_taskbar_declutter() {
     apply_widgets_feeds_copilot();
+    apply_copilot_context_block();
     apply_search_ui_block();
+    apply_edge_quiet();
     apply_shellhost_independence();
+    set_dword(
+        w!("Software\\LiteShell\\SlimHosts"),
+        w!("DeclutterApplied"),
+        1,
+    );
     logutil::info(
-        "slim_hosts: declutter applied (Widgets/Feeds/Copilot + Search UI + ShellHost soft)",
+        "slim_hosts: declutter applied (Widgets/Feeds/Copilot + Ask Copilot menu + Search UI + Edge quiet + ShellHost soft)",
     );
 }
 
-/// B5.1 — Widgets / News and interests / Copilot pin.
+/// Revert every registry value B5.1/B5.3/B5.4/B5.6 create (Explorer restore,
+/// declutter Setting turned off). Values we did not create are left alone only
+/// by virtue of being deleted back to "not configured" — Windows defaults return.
+pub fn restore_declutter() {
+    let mut reverted = 0usize;
+    let pairs: &[(PCWSTR, PCWSTR)] = &[
+        // B5.1 Widgets / Feeds / Copilot
+        (
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced"),
+            w!("TaskbarDa"),
+        ),
+        (
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced"),
+            w!("ShowCopilotButton"),
+        ),
+        (
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Feeds"),
+            w!("ShellFeedsTaskbarViewMode"),
+        ),
+        (
+            w!("Software\\Policies\\Microsoft\\Dsh"),
+            w!("AllowNewsAndInterests"),
+        ),
+        (
+            w!("Software\\Policies\\Microsoft\\Windows\\WindowsCopilot"),
+            w!("TurnOffWindowsCopilot"),
+        ),
+        (
+            w!("Software\\Microsoft\\Windows\\Shell\\Copilot"),
+            w!("AppBkgnd"),
+        ),
+        // Copilot shell extensions (context menu)
+        (
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Shell Extensions\\Blocked"),
+            w!("{CB3B0003-8088-4EDE-8769-8B354AB2FF8C}"),
+        ),
+        (
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Shell Extensions\\Blocked"),
+            w!("{2DE88605-722D-4A54-A21A-593726210977}"),
+        ),
+        // B5.3 Search UI
+        (
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Search"),
+            w!("SearchboxTaskbarMode"),
+        ),
+        (
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Search"),
+            w!("SearchboxTaskbarModeCache"),
+        ),
+        (
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Search"),
+            w!("BingSearchEnabled"),
+        ),
+        (
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Search"),
+            w!("IsDynamicSearchBoxEnabled"),
+        ),
+        (
+            w!("Software\\Policies\\Microsoft\\Windows\\Explorer"),
+            w!("DisableSearchBoxSuggestions"),
+        ),
+        // B5.6 Edge quiet
+        (
+            w!("Software\\Policies\\Microsoft\\Edge"),
+            w!("StartupBoostEnabled"),
+        ),
+        (
+            w!("Software\\Policies\\Microsoft\\Edge"),
+            w!("BackgroundModeEnabled"),
+        ),
+        // B5.4 markers
+        (
+            w!("Software\\LiteShell\\SlimHosts"),
+            w!("ShellHostIndependent"),
+        ),
+        (
+            w!("Software\\LiteShell\\SlimHosts"),
+            w!("DeclutterApplied"),
+        ),
+    ];
+    for (subkey, name) in pairs {
+        if delete_value(*subkey, *name) {
+            reverted += 1;
+        }
+    }
+    logutil::info(&format!(
+        "slim_hosts: declutter restore — reverted {reverted} value(s); SystemApps binaries untouched"
+    ));
+}
+
+/// B5.1 — Widgets / News and interests / Copilot pin + background + policy.
 fn apply_widgets_feeds_copilot() {
+    logutil::info("slim_hosts: B5.1 Widgets/Feeds/Copilot");
     set_dword(
         w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced"),
         w!("TaskbarDa"),
@@ -59,6 +163,45 @@ fn apply_widgets_feeds_copilot() {
         w!("Software\\Policies\\Microsoft\\Dsh"),
         w!("AllowNewsAndInterests"),
         0,
+    );
+    // Policy (user scope — no admin needed): "Turn off Windows Copilot".
+    set_dword(
+        w!("Software\\Policies\\Microsoft\\Windows\\WindowsCopilot"),
+        w!("TurnOffWindowsCopilot"),
+        1,
+    );
+    // Stop Copilot from running as a background app (AppBkgnd = 0).
+    set_dword(
+        w!("Software\\Microsoft\\Windows\\Shell\\Copilot"),
+        w!("AppBkgnd"),
+        0,
+    );
+}
+
+/// Block Copilot / AI shell extensions that still inject desktop & Files ПКМ verbs.
+fn apply_copilot_context_block() {
+    logutil::info("slim_hosts: block Copilot / AI context menu extensions");
+    // Ask Copilot (File Explorer / desktop).
+    set_sz(
+        w!("Software\\Microsoft\\Windows\\CurrentVersion\\Shell Extensions\\Blocked"),
+        w!("{CB3B0003-8088-4EDE-8769-8B354AB2FF8C}"),
+        "Ask Copilot",
+    );
+    // Copilot / Microsoft 365 context helpers seen on Win11 24H2+.
+    set_sz(
+        w!("Software\\Microsoft\\Windows\\CurrentVersion\\Shell Extensions\\Blocked"),
+        w!("{2DE88605-722D-4A54-A21A-593726210977}"),
+        "Microsoft Copilot",
+    );
+    set_dword(
+        w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced"),
+        w!("ShowCopilotButton"),
+        0,
+    );
+    set_dword(
+        w!("Software\\Policies\\Microsoft\\Windows\\WindowsCopilot"),
+        w!("TurnOffWindowsCopilot"),
+        1,
     );
 }
 
@@ -95,6 +238,87 @@ fn apply_search_ui_block() {
     );
 }
 
+/// B5.6 — quiet Edge: Startup Boost / background mode / prelaunch via HKCU
+/// policies (no admin), then soft-stop background-only msedge.
+///
+/// Policies are documented user-scope Edge policies under
+/// `HKCU\Software\Policies\Microsoft\Edge`. Process stop is skipped while a
+/// **visible** msedge window exists (user may be browsing) — we never kill the
+/// active browser; policies prevent background relaunch afterwards.
+fn apply_edge_quiet() {
+    logutil::info("slim_hosts: B5.6 Edge quiet");
+    // Startup Boost off — no msedge prelaunch at sign-in.
+    set_dword(
+        w!("Software\\Policies\\Microsoft\\Edge"),
+        w!("StartupBoostEnabled"),
+        0,
+    );
+    // "Continue running background apps when Microsoft Edge is closed" off.
+    set_dword(
+        w!("Software\\Policies\\Microsoft\\Edge"),
+        w!("BackgroundModeEnabled"),
+        0,
+    );
+    soft_stop_background_edge();
+}
+
+/// Kill msedge only when no visible msedge window exists (background mode /
+/// Startup Boost leftovers). Never touches a visible browser window.
+fn soft_stop_background_edge() {
+    if any_visible_process_window("msedge.exe") {
+        logutil::info(
+            "slim_hosts: Edge visible window present — background stop skipped (policies still prevent relaunch)",
+        );
+        return;
+    }
+    // No visible Edge window was found, so /F cannot interrupt browsing;
+    // background-only processes have no HWND for a graceful close anyway.
+    let status = std::process::Command::new("taskkill")
+        .args(["/IM", "msedge.exe", "/T", "/F"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    match status {
+        Ok(s) if s.success() => logutil::info(
+            "slim_hosts: force-stopped background-only msedge (no visible window; policies prevent relaunch)",
+        ),
+        Ok(_) => logutil::info("slim_hosts: taskkill msedge reported no matching process (clean)"),
+        Err(err) => logutil::info(&format!("slim_hosts: taskkill msedge failed: {err}")),
+    }
+}
+
+/// True when `exe` owns at least one visible top-level window.
+fn any_visible_process_window(exe: &str) -> bool {
+    let mut state = VisibleProcEnum {
+        target: exe.to_string(),
+        found: false,
+    };
+    unsafe {
+        let _ = EnumWindows(
+            Some(enum_visible_proc),
+            LPARAM(&mut state as *mut VisibleProcEnum as isize),
+        );
+    }
+    state.found
+}
+
+struct VisibleProcEnum {
+    target: String,
+    found: bool,
+}
+
+unsafe extern "system" fn enum_visible_proc(hwnd: HWND, lparam: LPARAM) -> windows::core::BOOL {
+    let state = unsafe { &mut *(lparam.0 as *mut VisibleProcEnum) };
+    if state.found || hwnd.0.is_null() || !unsafe { IsWindowVisible(hwnd).as_bool() } {
+        return TRUE;
+    }
+    if process_basename(hwnd).eq_ignore_ascii_case(&state.target) {
+        state.found = true;
+    }
+    TRUE
+}
+
 /// B5.4 — LiteShell owns NotifyIcon UI (B2). Never TerminateProcess / rename ShellHost.exe
 /// (Quick Settings / XAML islands may still need the binary). Soft-hide visible
 /// ShellHost top-level windows; do **not** touch ShellExperienceHost.
@@ -107,7 +331,7 @@ fn apply_shellhost_independence() {
     );
     let hidden = soft_hide_shellhost_windows();
     logutil::info(&format!(
-        "slim_hosts: ShellHost independence (B2 NIM); soft-hid {hidden} window(s); binary kept"
+        "slim_hosts: ShellHost/Copilot independence (B2 NIM); soft-hid {hidden} window(s); binary kept"
     ));
 }
 
@@ -137,7 +361,7 @@ unsafe extern "system" fn enum_shellhost(hwnd: HWND, lparam: LPARAM) -> windows:
         return TRUE;
     }
     let exe = process_basename(hwnd);
-    if !exe.eq_ignore_ascii_case("shellhost.exe") {
+    if !exe.eq_ignore_ascii_case("shellhost.exe") && !exe.eq_ignore_ascii_case("copilot.exe") {
         return TRUE;
     }
     // Hide only — never WM_CLOSE/TerminateProcess (binary stays; can reappear).
@@ -194,10 +418,41 @@ pub fn apply_indexer_slim() {
 }
 
 /// Restore automatic WSearch start (best-effort) when the Setting is turned off.
+/// Also reverts the B5.5 HKCU Windows Search policies.
 pub fn restore_indexer() {
+    for (subkey, name) in [
+        (
+            w!("Software\\Policies\\Microsoft\\Windows\\Windows Search"),
+            w!("AllowCloudSearch"),
+        ),
+        (
+            w!("Software\\Policies\\Microsoft\\Windows\\Windows Search"),
+            w!("DisableWebSearch"),
+        ),
+        (
+            w!("Software\\Policies\\Microsoft\\Windows\\Windows Search"),
+            w!("ConnectedSearchUseWeb"),
+        ),
+        (
+            w!("Software\\Policies\\Microsoft\\Windows\\Windows Search"),
+            w!("AllowCortana"),
+        ),
+        (w!("Software\\LiteShell\\SlimHosts"), w!("IndexerSlim")),
+    ] {
+        let _ = delete_value(subkey, name);
+    }
     match configure_wsearch(WsearchMode::Restore) {
         Ok(msg) => logutil::info(&format!("slim_hosts: indexer restore — {msg}")),
         Err(err) => logutil::info(&format!("slim_hosts: indexer restore failed: {err}")),
+    }
+}
+
+/// One-shot revert for Explorer shell restore: declutter policies + indexer
+/// (only when the opt-in marker was set). Never deletes binaries.
+pub fn restore_all_for_explorer() {
+    restore_declutter();
+    if read_dword(w!("Software\\LiteShell\\SlimHosts"), w!("IndexerSlim")).is_some() {
+        restore_indexer();
     }
 }
 
@@ -335,5 +590,85 @@ fn set_dword(subkey: windows::core::PCWSTR, value_name: windows::core::PCWSTR, d
                 set.0
             ));
         }
+    }
+}
+
+fn set_sz(subkey: windows::core::PCWSTR, value_name: windows::core::PCWSTR, data: &str) {
+    unsafe {
+        let mut key = HKEY::default();
+        let mut disposition = 0u32;
+        let create = RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            subkey,
+            Some(0),
+            None,
+            REG_OPTION_NON_VOLATILE,
+            KEY_WRITE,
+            None,
+            &mut key,
+            Some(std::ptr::addr_of_mut!(disposition).cast()),
+        );
+        if create != ERROR_SUCCESS {
+            logutil::info(&format!(
+                "slim_hosts: RegCreateKeyEx (SZ) failed status={}",
+                create.0
+            ));
+            return;
+        }
+        let wide: Vec<u16> = data.encode_utf16().chain(std::iter::once(0)).collect();
+        let bytes = std::slice::from_raw_parts(
+            wide.as_ptr().cast::<u8>(),
+            wide.len() * std::mem::size_of::<u16>(),
+        );
+        let set = RegSetValueExW(key, value_name, Some(0), REG_SZ, Some(bytes));
+        let _ = RegCloseKey(key);
+        if set != ERROR_SUCCESS {
+            logutil::info(&format!(
+                "slim_hosts: RegSetValueEx (SZ) failed status={}",
+                set.0
+            ));
+        }
+    }
+}
+
+/// Delete one HKCU value (restore path). Returns true when the value existed
+/// and was removed; missing values are a clean no-op.
+fn delete_value(subkey: PCWSTR, value_name: PCWSTR) -> bool {
+    unsafe {
+        let mut key = HKEY::default();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, subkey, Some(0), KEY_SET_VALUE, &mut key)
+            != ERROR_SUCCESS
+        {
+            return false;
+        }
+        let status = RegDeleteValueW(key, value_name);
+        let _ = RegCloseKey(key);
+        status == ERROR_SUCCESS
+    }
+}
+
+/// Read one HKCU REG_DWORD; `None` when missing / wrong type.
+fn read_dword(subkey: PCWSTR, value_name: PCWSTR) -> Option<u32> {
+    unsafe {
+        let mut key = HKEY::default();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, subkey, Some(0), KEY_READ, &mut key) != ERROR_SUCCESS {
+            return None;
+        }
+        let mut kind = REG_DWORD;
+        let mut data = 0u32;
+        let mut size = std::mem::size_of::<u32>() as u32;
+        let status = windows::Win32::System::Registry::RegQueryValueExW(
+            key,
+            value_name,
+            None,
+            Some(&mut kind),
+            Some((&mut data as *mut u32).cast::<u8>()),
+            Some(&mut size),
+        );
+        let _ = RegCloseKey(key);
+        if status != ERROR_SUCCESS || kind != REG_DWORD {
+            return None;
+        }
+        Some(data)
     }
 }

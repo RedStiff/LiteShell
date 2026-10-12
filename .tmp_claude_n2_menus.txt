@@ -1,0 +1,27 @@
+You are in d:\Projects\LiteShell (sole-shell, UA). No commit. Budget ~30% left — ship code, not essays.
+`cargo check` then targeted tests. End with `MENUS_EXIT=0|1`.
+
+OpenCode (parallel) does junk/Copilot + wave. You own Start/Win reliability + popout dismiss. Do not rewrite theme/opacity (parent does N2).
+
+## A — Start menu flicker on open (high)
+`present_popout` for Start does multiple place/redraw/visible cycles and calls `schedule_start_dismiss` late — white flash / double paint. Fix so Start paints once off-screen then reveals once; avoid redundant `redraw_popout` / second geom pass when size stable. Keep DWM erase-flash workaround intent. Log once per show.
+
+## B — Win button / ToggleMenu unreliable (high)
+`ui::toggle`, hotkey `ToggleMenu`, Start mark click: menu sometimes fails to open or close.
+Likely causes: race with `schedule_start_dismiss` / native Start; `pending_toggle`; focus grace; double-toggle same frame; `hide_other_popouts` interaction.
+Fix: deterministic toggle (if visible → hide else show); debounce double-fire (~150ms); ensure bar Start click and Win hotkey share one path; after hide, native dismiss must not immediately re-show; after show, FG grab once after dismiss.
+
+## C — Taskbar context menus dismiss properly (high)
+Today flyouts (TaskMenu / Settings / WinX) dismiss mainly via bar click (`dismiss_popouts_after_bar_click`).
+Required: also dismiss when:
+1. ЛКМ on desktop (empty or icon) — wire desktop → EventLoopProxy UserEvent (add `DismissFlyouts` or reuse) → `hide_dismissible_popouts`
+2. Opening another bar icon / another flyout (already `hide_other_popouts` — verify TaskMenu closes when Activate/LaunchExe/OpenTaskMenu for different target)
+3. Opening Start / Wi‑Fi / etc. closes TaskMenu/Settings/WinX
+
+Desktop must not hard-depend on ui internals; use existing proxy pattern (`personalize::set_opener` style) or a small `ui::set_dismiss_proxy`.
+
+## Constraints
+UA `loc::t` if new strings. No Docker. Prefer small helpers + unit tests where pure logic extracts. Touch `ui.rs` / `desktop.rs` / `hotkey.rs` only as needed.
+
+## Smoke notes (document in reply)
+Win open/close 10×; Start no flash; ПКМ pin menu → click desktop → menu gone; ПКМ → click other pin → previous gone.

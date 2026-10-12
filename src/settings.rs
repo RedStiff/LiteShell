@@ -46,9 +46,45 @@ pub enum TaskbarAppsOn {
     OpenOnly,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+/// Shelf chrome palette (N2). Unknown legacy values (e.g. `"studio"`) map to Dark.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UiTheme {
+    #[default]
+    Dark,
+    Light,
+}
+
+impl<'de> Deserialize<'de> for UiTheme {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Ok(match raw.to_ascii_lowercase().as_str() {
+            "light" => UiTheme::Light,
+            _ => UiTheme::Dark,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Settings {
     pub edge: BarEdge,
+    /// Dark (default Chrome OS shelf) or Light.
+    #[serde(default)]
+    pub theme: UiTheme,
+    /// Optional custom bar/panel RGB; `None` = theme preset.
+    #[serde(default)]
+    pub panel_rgb: Option<[u8; 3]>,
+    /// Inner-edge highlight (PowerToys-style accent border).
+    #[serde(default = "default_edge_accent_rgb")]
+    pub edge_accent_rgb: [u8; 3],
+    #[serde(default)]
+    pub edge_accent_enabled: bool,
+    /// Bar *body* fill alpha 0.0–1.0 (icons stay opaque). Default solid.
+    #[serde(default = "default_bar_opacity")]
+    pub bar_opacity: f32,
+    /// Free popouts (Personalize / Files / Display) HWND alpha 0.70–1.00.
+    #[serde(default = "default_popout_opacity")]
+    pub popout_opacity: f32,
     #[serde(default = "default_true")]
     pub bar_on_cursor_monitor: bool,
     #[serde(default = "default_true")]
@@ -91,7 +127,9 @@ pub struct Settings {
     /// Cairo-style: hide Explorer `Shell_TrayWnd` while LiteShell runs (Explorer stays shell).
     #[serde(default = "default_true")]
     pub hide_native_taskbar: bool,
-    /// B5.1–B5.4: Widgets/Feeds/Copilot + Search UI + ShellHost soft-hide (no kills).
+    /// B5.1–B5.4 + B5.6: Widgets/Feeds/Copilot (policy + AppBkgnd) + Search UI +
+    /// Edge StartupBoost/background quiet + ShellHost/Copilot soft-hide (no kills).
+    /// Reverted by `restore_declutter()` on Explorer restore or toggle-off.
     #[serde(default = "default_true")]
     pub declutter_shell_hosts: bool,
     /// B5.5: opt-in — stop WSearch / DEMAND_START + HKCU indexer policies (needs admin for service).
@@ -103,10 +141,28 @@ fn default_true() -> bool {
     true
 }
 
+fn default_bar_opacity() -> f32 {
+    1.0
+}
+
+fn default_popout_opacity() -> f32 {
+    1.0
+}
+
+fn default_edge_accent_rgb() -> [u8; 3] {
+    [0x8a, 0xb4, 0xf8] // Google Blue — same as chrome selected
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
             edge: BarEdge::Bottom,
+            theme: UiTheme::Dark,
+            panel_rgb: None,
+            edge_accent_rgb: default_edge_accent_rgb(),
+            edge_accent_enabled: false,
+            bar_opacity: default_bar_opacity(),
+            popout_opacity: default_popout_opacity(),
             bar_on_cursor_monitor: true,
             show_wifi: true,
             show_bluetooth: true,
@@ -133,6 +189,15 @@ impl Default for Settings {
     }
 }
 
+impl Settings {
+    /// Clamp opacity sliders after load / UI edit.
+    pub fn normalize_opacity(&mut self) {
+        // Bar body may go fully clear; icons stay opaque in paint.
+        self.bar_opacity = self.bar_opacity.clamp(0.0, 1.0);
+        self.popout_opacity = self.popout_opacity.clamp(0.70, 1.0);
+    }
+}
+
 fn path() -> std::path::PathBuf {
     logutil::app_dir().join(FILE_NAME)
 }
@@ -143,7 +208,10 @@ pub fn load() -> Settings {
         return Settings::default();
     };
     match serde_json::from_slice::<Settings>(&bytes) {
-        Ok(settings) => settings,
+        Ok(mut settings) => {
+            settings.normalize_opacity();
+            settings
+        }
         Err(err) => {
             logutil::info(&format!("settings.json parse: {err}"));
             Settings::default()
@@ -153,7 +221,9 @@ pub fn load() -> Settings {
 
 pub fn save(settings: &Settings) {
     let path = path();
-    if let Ok(json) = serde_json::to_string_pretty(settings) {
+    let mut normalized = settings.clone();
+    normalized.normalize_opacity();
+    if let Ok(json) = serde_json::to_string_pretty(&normalized) {
         if let Err(err) = std::fs::write(&path, json) {
             logutil::info(&format!("settings.json write: {err}"));
         }
@@ -184,9 +254,58 @@ mod tests {
     }
 
     #[test]
-    fn ignores_legacy_studio_theme_field() {
+    fn legacy_studio_theme_falls_back_to_dark() {
         let json = r#"{"theme":"studio","edge":"bottom"}"#;
         let parsed: Settings = serde_json::from_str(json).unwrap();
         assert_eq!(parsed.edge, BarEdge::Bottom);
+        assert_eq!(parsed.theme, UiTheme::Dark);
+        assert!((parsed.bar_opacity - 1.0).abs() < f32::EPSILON);
+        assert!((parsed.popout_opacity - 1.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn theme_and_opacity_roundtrip() {
+        let mut s = Settings {
+            theme: UiTheme::Light,
+            bar_opacity: 0.75,
+            popout_opacity: 0.85,
+            ..Settings::default()
+        };
+        s.normalize_opacity();
+        let json = serde_json::to_string(&s).unwrap();
+        let parsed: Settings = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.theme, UiTheme::Light);
+        assert!((parsed.bar_opacity - 0.75).abs() < f32::EPSILON);
+        assert!((parsed.popout_opacity - 0.85).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn opacity_clamped() {
+        let mut s = Settings {
+            bar_opacity: -0.2,
+            popout_opacity: 1.5,
+            ..Settings::default()
+        };
+        s.normalize_opacity();
+        assert!((s.bar_opacity - 0.0).abs() < f32::EPSILON);
+        assert!((s.popout_opacity - 1.0).abs() < f32::EPSILON);
+        s.bar_opacity = 0.0;
+        s.normalize_opacity();
+        assert!((s.bar_opacity - 0.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn custom_panel_and_edge_accent_roundtrip() {
+        let s = Settings {
+            panel_rgb: Some([32, 64, 96]),
+            edge_accent_enabled: true,
+            edge_accent_rgb: [255, 128, 0],
+            ..Settings::default()
+        };
+        let json = serde_json::to_string(&s).unwrap();
+        let parsed: Settings = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.panel_rgb, Some([32, 64, 96]));
+        assert!(parsed.edge_accent_enabled);
+        assert_eq!(parsed.edge_accent_rgb, [255, 128, 0]);
     }
 }
