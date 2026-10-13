@@ -71,6 +71,7 @@ use crate::pins::{self, Pin};
 use crate::popout_geom::{self, FrameHit};
 use crate::settings::{self, BarEdge, CombineButtons, Settings, TaskbarAppsOn, UiTheme};
 use crate::start_dismiss;
+use crate::switcher;
 use crate::status::{self, BtDevice, StatusChips, WifiNetwork};
 use crate::taskbar::{self, TaskEntry};
 use crate::tray::{self, TrayIcon};
@@ -115,6 +116,13 @@ const PERSONALIZE_WIDTH_DIP: f32 = 540.0;
 const PERSONALIZE_HEIGHT_DIP: f32 = 820.0;
 const DISPLAY_WIDTH_DIP: f32 = 440.0;
 const DISPLAY_HEIGHT_DIP: f32 = 660.0;
+const RUN_WIDTH_DIP: f32 = 420.0;
+const SWITCHER_WIDTH_DIP: f32 = 720.0;
+const SWITCHER_HEIGHT_DIP: f32 = 220.0;
+const DESKS_OVERVIEW_WIDTH_DIP: f32 = 960.0;
+const DESKS_OVERVIEW_HEIGHT_DIP: f32 = 520.0;
+const RUN_HEIGHT_DIP: f32 = 80.0;
+const RUN_HISTORY_MAX: usize = 12;
 const CPL_WIDTH_DIP: f32 = 480.0;
 const CPL_HEIGHT_DIP: f32 = 640.0;
 const WINX_WIDTH_DIP: f32 = 300.0;
@@ -133,7 +141,7 @@ const FLYOUT_POLL_MS: u64 = 150;
 const ACCENT_SWEEP: Duration = Duration::from_secs(120);
 /// Flyouts a click elsewhere closes; the floating windows (Files, Personalize, Display,
 /// Control Panel) stay until an explicit close.
-const DISMISSIBLE_POPOUTS: [PopoutId; 11] = [
+const DISMISSIBLE_POPOUTS: [PopoutId; 12] = [
     PopoutId::Start,
     PopoutId::Wifi,
     PopoutId::Volume,
@@ -145,6 +153,7 @@ const DISMISSIBLE_POPOUTS: [PopoutId; 11] = [
     PopoutId::Calendar,
     PopoutId::Language,
     PopoutId::Battery,
+    PopoutId::Run,
 ];
 /// Off-screen paints a popout may take for its fitted size to settle before the reveal.
 const PARKED_FIT_PASSES: u8 = 3;
@@ -161,6 +170,8 @@ const VOLUME_OSD_HOLD: Duration = Duration::from_millis(1400);
 pub enum UserEvent {
     ToggleMenu,
     OpenSearch,
+    /// Win+R / Win+X «Запуск» — the Run popout.
+    OpenRun,
     OpenExplorer,
     ToggleQuickSettings,
     ToggleCalendar,
@@ -176,6 +187,14 @@ pub enum UserEvent {
         mods: TaskMods,
     },
     TaskNavigate(TaskNav),
+    /// Win+Ctrl+Left/Right — switch LiteShell desk.
+    DeskDelta { delta: i32 },
+    /// Alt+Tab (hold Alt): step the selection, opening the switcher on the first step.
+    AltTabStep { backward: bool },
+    AltTabCommit,
+    AltTabCancel,
+    /// Win+Tab / bar task view — desks overview.
+    OpenDesksOverview,
     /// ЛКМ on the desktop (empty area or icon) — close bar flyouts / context menus.
     DismissFlyouts,
     /// Another app's HWND was activated (shell hook) — dismiss flyouts if it is not ours.
@@ -282,6 +301,9 @@ enum PopoutId {
     Files,
     Personalize,
     Display,
+    Run,
+    Switcher,
+    DesksOverview,
 }
 
 /// What the Display window shows (I2); refreshed on open and after every mode change.
@@ -471,11 +493,19 @@ enum BarCmd {
     OpenPowerSettings,
     ToggleDesktop,
     OpenTaskView,
+    /// Switcher tile clicked.
+    SwitcherPick(usize),
+    /// Desks overview: desk header clicked.
+    DesksSwitch(usize),
+    /// Desks overview: a window tile clicked.
+    DesksActivate { desk: usize, hwnd: isize },
     OpenNotificationCenter,
     OpenNotificationSettings,
     OpenFocusAssist,
     OpenCalendarDay { year: i32, month: u32, day: u32 },
     OpenSearch,
+    /// Run popout: execute the line.
+    RunCommand(String),
     /// B4.2 — navigate LiteShell folder browser.
     FilesEnter(std::path::PathBuf),
     FilesOpen(std::path::PathBuf),
@@ -527,6 +557,7 @@ pub fn run(groups: Vec<StartGroup>) {
         let user = match event {
             hotkey::HotkeyWake::ToggleMenu => UserEvent::ToggleMenu,
             hotkey::HotkeyWake::OpenSearch => UserEvent::OpenSearch,
+            hotkey::HotkeyWake::OpenRun => UserEvent::OpenRun,
             hotkey::HotkeyWake::OpenExplorer => UserEvent::OpenExplorer,
             hotkey::HotkeyWake::ToggleQuickSettings => UserEvent::ToggleQuickSettings,
             hotkey::HotkeyWake::ToggleCalendar => UserEvent::ToggleCalendar,
@@ -534,6 +565,11 @@ pub fn run(groups: Vec<StartGroup>) {
                 UserEvent::ActivateTask { index, mods }
             }
             hotkey::HotkeyWake::TaskNavigate(nav) => UserEvent::TaskNavigate(nav),
+            hotkey::HotkeyWake::DeskDelta { delta } => UserEvent::DeskDelta { delta },
+            hotkey::HotkeyWake::AltTabStep { backward } => UserEvent::AltTabStep { backward },
+            hotkey::HotkeyWake::AltTabCommit => UserEvent::AltTabCommit,
+            hotkey::HotkeyWake::AltTabCancel => UserEvent::AltTabCancel,
+            hotkey::HotkeyWake::OpenDesksOverview => UserEvent::OpenDesksOverview,
         };
         let _ = wake_proxy.send_event(user);
     }));
@@ -809,6 +845,17 @@ struct ShellApp {
     /// M2 — sizes the user gave the resizable floating windows (`popouts.json`).
     popout_sizes: popout_geom::PopoutSizes,
     popout_sizes_dirty: bool,
+    run_win: Option<PopoutWin>,
+    run_text: String,
+    run_focus: bool,
+    run_history: Vec<String>,
+    switcher_win: Option<PopoutWin>,
+    switcher_entries: Vec<switcher::SwitcherEntry>,
+    switcher_index: usize,
+    switcher_open: bool,
+    desks_win: Option<PopoutWin>,
+    desks_entries: Vec<Vec<switcher::SwitcherEntry>>,
+    desks_overview_open: bool,
     display: Option<PopoutWin>,
     display_state: DisplayState,
     bar: Option<GlowSurface>,
@@ -939,6 +986,17 @@ impl ShellApp {
             files_cwd: None,
             files_entries: Vec::new(),
             files_menu_fallback: None,
+            run_win: None,
+            run_text: String::new(),
+            run_focus: false,
+            run_history: load_run_history(),
+            switcher_win: None,
+            switcher_entries: Vec::new(),
+            switcher_index: 0,
+            switcher_open: false,
+            desks_win: None,
+            desks_entries: Vec::new(),
+            desks_overview_open: false,
             display: None,
             display_state: DisplayState::default(),
             personalize: None,
@@ -977,7 +1035,15 @@ impl ShellApp {
             overflow_textures: HashMap::new(),
             icon_failed: HashSet::new(),
             icon_preload_started: false,
-            user_pins: pins::load(),
+            user_pins: {
+                crate::desks::load();
+                let pins = crate::desks::pins_for_current();
+                if pins.is_empty() {
+                    pins::load()
+                } else {
+                    pins
+                }
+            },
             status: status::probe(),
             volume_state: audio::probe(),
             status_ticks: 0,
@@ -1002,7 +1068,11 @@ impl ShellApp {
             hwnd_order: HashMap::new(),
             hwnd_order_seq: 0,
             task_menu_target: None,
-            settings: settings::load(),
+            settings: {
+                let s = settings::load();
+                crate::browser::set_redirect_enabled(s.redirect_edge_to_default_browser);
+                s
+            },
             bt_devices: Vec::new(),
             launcher_folders,
             open_launcher_folder: None,
@@ -1174,6 +1244,28 @@ impl ShellApp {
             "LiteShellDisplay",
             DISPLAY_WIDTH_DIP,
             DISPLAY_HEIGHT_DIP,
+            PopoutAnchor::Free,
+        );
+
+        self.run_win = self.make_popout(
+            event_loop,
+            "LiteShellRun",
+            RUN_WIDTH_DIP,
+            RUN_HEIGHT_DIP,
+            PopoutAnchor::StartLeft,
+        );
+        self.switcher_win = self.make_popout(
+            event_loop,
+            "LiteShellSwitcher",
+            SWITCHER_WIDTH_DIP,
+            SWITCHER_HEIGHT_DIP,
+            PopoutAnchor::Free,
+        );
+        self.desks_win = self.make_popout(
+            event_loop,
+            "LiteShellDesksOverview",
+            DESKS_OVERVIEW_WIDTH_DIP,
+            DESKS_OVERVIEW_HEIGHT_DIP,
             PopoutAnchor::Free,
         );
 
@@ -1395,6 +1487,9 @@ impl ShellApp {
             PopoutId::Files => self.files.as_ref(),
             PopoutId::Personalize => self.personalize.as_ref(),
             PopoutId::Display => self.display.as_ref(),
+            PopoutId::Run => self.run_win.as_ref(),
+            PopoutId::Switcher => self.switcher_win.as_ref(),
+            PopoutId::DesksOverview => self.desks_win.as_ref(),
         }
     }
 
@@ -1415,6 +1510,9 @@ impl ShellApp {
             PopoutId::Files => self.files.as_mut(),
             PopoutId::Personalize => self.personalize.as_mut(),
             PopoutId::Display => self.display.as_mut(),
+            PopoutId::Run => self.run_win.as_mut(),
+            PopoutId::Switcher => self.switcher_win.as_mut(),
+            PopoutId::DesksOverview => self.desks_win.as_mut(),
         }
     }
 
@@ -1451,6 +1549,9 @@ impl ShellApp {
             PopoutId::Files,
             PopoutId::Personalize,
             PopoutId::Display,
+            PopoutId::Run,
+            PopoutId::Switcher,
+            PopoutId::DesksOverview,
         ] {
             if let Some(hwnd) = self.popout(id).and_then(PopoutWin::hwnd) {
                 hwnds.push(hwnd.0 as isize);
@@ -1463,6 +1564,7 @@ impl ShellApp {
     fn note_last_app_hwnd(&mut self) {
         let fg = unsafe { GetForegroundWindow() }.0 as isize;
         if fg != 0 && !self.our_hwnds().contains(&fg) {
+            crate::desks::note_window(fg);
             self.last_app_hwnd = Some(fg);
         }
     }
@@ -1475,7 +1577,31 @@ impl ShellApp {
         }
     }
 
+    fn sync_desk_pins(&mut self) {
+        crate::desks::set_pins_for_current(self.user_pins.clone());
+    }
+
+    fn switch_desk(&mut self, desk: usize) {
+        self.sync_desk_pins();
+        crate::desks::switch_to(desk);
+        crate::desktop::on_desk_switch(crate::desks::current());
+        self.user_pins = crate::desks::pins_for_current();
+        self.request_bar_redraw();
+    }
+
+    fn tasks_on_current_desk(&self) -> Vec<taskbar::TaskEntry> {
+        let skip = self.our_hwnds();
+        taskbar::list_tasks(&skip)
+            .into_iter()
+            .filter(|t| {
+                crate::desks::note_window(t.hwnd);
+                crate::desks::visible_on_current(t.hwnd)
+            })
+            .collect()
+    }
+
     fn persist_settings(&mut self) {
+        crate::browser::set_redirect_enabled(self.settings.redirect_edge_to_default_browser);
         settings::save(&self.settings);
         self.apply_chrome_all();
         self.relayout_after_settings();
@@ -1498,6 +1624,9 @@ impl ShellApp {
             PopoutId::Files,
             PopoutId::Personalize,
             PopoutId::Display,
+            PopoutId::Run,
+            PopoutId::Switcher,
+            PopoutId::DesksOverview,
         ] {
             if self.popout_visible(id) {
                 self.lock_popout_geom(id);
@@ -1554,6 +1683,9 @@ impl ShellApp {
             PopoutId::Files,
             PopoutId::Personalize,
             PopoutId::Display,
+            PopoutId::Run,
+            PopoutId::Switcher,
+            PopoutId::DesksOverview,
         ] {
             if let Some(pop) = self.popout(id) {
                 chrome::apply_style(&pop.surface.egui_glow.egui_ctx);
@@ -1639,6 +1771,10 @@ impl ShellApp {
         ) {
             return false;
         }
+        if id == PopoutId::Switcher {
+            // Alt is held; Alt-up / Esc arrive as hotkey commands.
+            return false;
+        }
         let Some(pop) = self.popout(id) else {
             return false;
         };
@@ -1672,6 +1808,9 @@ impl ShellApp {
             PopoutId::Calendar,
             PopoutId::Language,
             PopoutId::Battery,
+            PopoutId::Run,
+            PopoutId::Switcher,
+            PopoutId::DesksOverview,
         ] {
             if id != keep && self.popout_visible(id) {
                 self.hide_popout(id, event_loop);
@@ -2621,6 +2760,122 @@ impl ShellApp {
         }
     }
 
+    fn open_run(&mut self, event_loop: &ActiveEventLoop) {
+        if self.bar.is_none() {
+            if !self.create_failed {
+                logutil::info("Win+R queued until winit resumed");
+            }
+            return;
+        }
+        self.task_nav = None;
+        self.schedule_start_dismiss();
+        if self.popout_visible(PopoutId::Run) {
+            self.run_focus = true;
+            self.activate_popout_foreground(PopoutId::Run);
+            return;
+        }
+        self.run_text.clear();
+        self.run_focus = true;
+        logutil::info("ui Win+R -> show run");
+        self.show_popout(PopoutId::Run, event_loop);
+    }
+
+    fn switcher_step(&mut self, event_loop: &ActiveEventLoop, backward: bool) {
+        if self.bar.is_none() {
+            return;
+        }
+        if self.switcher_open {
+            self.switcher_index =
+                switcher::step_index(self.switcher_entries.len(), self.switcher_index, backward);
+            if let Some(pop) = self.popout(PopoutId::Switcher) {
+                pop.surface.window().request_redraw();
+            }
+            self.refresh_switcher_preview();
+            return;
+        }
+        self.task_nav = None;
+        let entries = switcher::entries_current_desk(&self.our_hwnds());
+        if entries.is_empty() {
+            return;
+        }
+        self.switcher_index = switcher::step_index(entries.len(), 0, backward);
+        self.switcher_entries = entries;
+        self.switcher_open = true;
+        self.present_popout(PopoutId::Switcher, false, event_loop);
+        if !self.popout_visible(PopoutId::Switcher) {
+            self.switcher_open = false;
+            return;
+        }
+        self.refresh_switcher_preview();
+    }
+
+    fn refresh_switcher_preview(&mut self) {
+        let Some(entry) = self.switcher_entries.get(self.switcher_index) else {
+            self.clear_thumb_preview();
+            return;
+        };
+        let Some(pop) = self.popout(PopoutId::Switcher) else {
+            return;
+        };
+        let Ok(pos) = pop.surface.window().outer_position() else {
+            return;
+        };
+        let size = pop.surface.window().outer_size();
+        let anchor = (
+            pos.x,
+            pos.y,
+            pos.x + size.width as i32,
+            pos.y + size.height as i32,
+        );
+        let edge = self.settings.edge;
+        if let Some(preview) = self.thumb_preview.as_mut() {
+            preview.show_group(&[entry.hwnd], anchor, edge);
+        }
+    }
+
+    fn switcher_commit(&mut self, event_loop: &ActiveEventLoop) {
+        if !self.switcher_open {
+            return;
+        }
+        let target = self.switcher_entries.get(self.switcher_index).map(|e| e.hwnd);
+        self.clear_thumb_preview();
+        self.hide_popout(PopoutId::Switcher, event_loop);
+        if let Some(hwnd) = target {
+            taskbar::activate(hwnd, false);
+        }
+    }
+
+    fn open_desks_overview(&mut self, event_loop: &ActiveEventLoop) {
+        if self.bar.is_none() {
+            return;
+        }
+        self.task_nav = None;
+        if self.desks_overview_open {
+            self.hide_popout(PopoutId::DesksOverview, event_loop);
+            return;
+        }
+        self.schedule_start_dismiss();
+        self.sync_desk_pins();
+        self.desks_entries = switcher::entries_all_desks(&self.our_hwnds()).into();
+        self.desks_overview_open = true;
+        self.show_popout(PopoutId::DesksOverview, event_loop);
+        if !self.popout_visible(PopoutId::DesksOverview) {
+            self.desks_overview_open = false;
+        }
+    }
+
+    fn run_execute(&mut self, line: &str) {
+        let line = line.trim();
+        if line.is_empty() {
+            return;
+        }
+        self.run_history.retain(|entry| !entry.eq_ignore_ascii_case(line));
+        self.run_history.insert(0, line.to_string());
+        self.run_history.truncate(RUN_HISTORY_MAX);
+        save_run_history(&self.run_history);
+        taskbar::open_uri(line);
+    }
+
     fn toggle_quick_settings(&mut self, event_loop: &ActiveEventLoop) {
         if self.bar.is_none() {
             if self.create_failed {
@@ -3028,6 +3283,12 @@ impl ShellApp {
         if id == PopoutId::TaskMenu {
             self.task_menu_target = None;
         }
+        if id == PopoutId::Switcher {
+            self.switcher_open = false;
+        }
+        if id == PopoutId::DesksOverview {
+            self.desks_overview_open = false;
+        }
         event_loop.set_control_flow(self.wait_flow());
         if let Some(bar) = self.bar.as_ref() {
             bar.window().request_redraw();
@@ -3190,6 +3451,19 @@ impl ShellApp {
             PopoutId::Files => (420.0, 320.0, 1600.0, 1600.0),
             PopoutId::Personalize => (440.0, 360.0, 1400.0, 1600.0),
             PopoutId::ControlPanel => (360.0, 320.0, 1200.0, 1600.0),
+            PopoutId::Run => (RUN_WIDTH_DIP, RUN_HEIGHT_DIP, RUN_WIDTH_DIP, RUN_HEIGHT_DIP),
+            PopoutId::Switcher => (
+                SWITCHER_WIDTH_DIP,
+                SWITCHER_HEIGHT_DIP,
+                SWITCHER_WIDTH_DIP,
+                SWITCHER_HEIGHT_DIP,
+            ),
+            PopoutId::DesksOverview => (
+                DESKS_OVERVIEW_WIDTH_DIP,
+                DESKS_OVERVIEW_HEIGHT_DIP,
+                DESKS_OVERVIEW_WIDTH_DIP,
+                DESKS_OVERVIEW_HEIGHT_DIP,
+            ),
             PopoutId::Display => (
                 DISPLAY_WIDTH_DIP,
                 240.0,
@@ -3873,6 +4147,7 @@ impl ShellApp {
             FlyoutShellCmd::Launch(item) => self.launch(&item, event_loop),
             FlyoutShellCmd::TogglePin { path, title } => {
                 let now_pinned = pins::toggle(&mut self.user_pins, path.clone(), title);
+                self.sync_desk_pins();
                 logutil::info(&format!(
                     "flyout pin {} {path}",
                     if now_pinned { "add" } else { "remove" }
@@ -4194,6 +4469,21 @@ impl ShellApp {
         // Desktop state lock — only for the popout that shows it.
         let personalize_view =
             (id == PopoutId::Personalize).then(crate::desktop::view_settings);
+        let mut run_text = self.run_text.clone();
+        let run_history = self.run_history.clone();
+        let mut run_focus = self.run_focus;
+        let switcher_entries = if id == PopoutId::Switcher {
+            self.switcher_entries.clone()
+        } else {
+            Vec::new()
+        };
+        let switcher_index = self.switcher_index;
+        let desks_entries = if id == PopoutId::DesksOverview {
+            self.desks_entries.clone()
+        } else {
+            Vec::new()
+        };
+        let desk_now = crate::desks::current();
         let display = if id == PopoutId::Display {
             self.display_state.clone()
         } else {
@@ -4303,6 +4593,18 @@ impl ShellApp {
                                             )
                                         }),
                                     PopoutId::Display => paint_display_panel(ui, &display),
+                                    PopoutId::Switcher => {
+                                        paint_switcher_panel(ui, &switcher_entries, switcher_index)
+                                    }
+                                    PopoutId::DesksOverview => {
+                                        paint_desks_overview(ui, &desks_entries, desk_now)
+                                    }
+                                    PopoutId::Run => paint_run_panel(
+                                        ui,
+                                        &mut run_text,
+                                        &run_history,
+                                        &mut run_focus,
+                                    ),
                             PopoutId::TaskMenu => {
                                 if let Some(target) = &task {
                                     paint_task_menu(
@@ -4335,6 +4637,10 @@ impl ShellApp {
             }
             (cmd, hide, used)
         };
+        if id == PopoutId::Run {
+            self.run_text = run_text;
+            self.run_focus = run_focus;
+        }
         if picker.is_some() {
             self.wallpaper_picker = picker;
         }
@@ -4464,8 +4770,7 @@ impl ShellApp {
             self.volume_state = audio::probe();
             self.place_bar();
         }
-        let skip = self.our_hwnds();
-        let tasks = taskbar::list_tasks(&skip);
+        let tasks = self.tasks_on_current_desk();
         let pins = self.displayed_pins();
         let slots = self.merge_slots_for_settings(&pins, &tasks);
         self.bar_peers = slots
@@ -4770,6 +5075,7 @@ impl ShellApp {
             }
             BarCmd::TogglePin { path, title } => {
                 let now_pinned = pins::toggle(&mut self.user_pins, path.clone(), title);
+                self.sync_desk_pins();
                 self.hide_popout(PopoutId::TaskMenu, event_loop);
                 logutil::info(&format!(
                     "pin {} {path}",
@@ -4797,6 +5103,7 @@ impl ShellApp {
             }
             BarCmd::ReorderPins { from, to } => {
                 pins::reorder(&mut self.user_pins, from, to);
+                self.sync_desk_pins();
                 logutil::info(&format!("pin reorder {from} -> {to}"));
             }
             BarCmd::CloseWindow(hwnd) => {
@@ -5031,7 +5338,22 @@ impl ShellApp {
             BarCmd::Display(cmd) => self.apply_display_cmd(event_loop, cmd),
             BarCmd::OpenTaskView => {
                 self.hide_all_popouts(event_loop);
-                hotkey::open_task_view();
+                self.open_desks_overview(event_loop);
+            }
+            BarCmd::SwitcherPick(index) => {
+                self.switcher_index = index;
+                self.switcher_commit(event_loop);
+            }
+            BarCmd::DesksSwitch(desk) => {
+                self.hide_popout(PopoutId::DesksOverview, event_loop);
+                self.switch_desk(desk);
+            }
+            BarCmd::DesksActivate { desk, hwnd } => {
+                self.hide_popout(PopoutId::DesksOverview, event_loop);
+                if desk != crate::desks::current() {
+                    self.switch_desk(desk);
+                }
+                taskbar::activate(hwnd, false);
             }
             BarCmd::OpenNotificationCenter => {
                 self.hide_all_popouts(event_loop);
@@ -5122,6 +5444,10 @@ impl ShellApp {
                 self.request_personalize_redraw();
             }
             BarCmd::LaunchCplAction(action) => self.run_cpl_action(event_loop, action),
+            BarCmd::RunCommand(line) => {
+                self.hide_popout(PopoutId::Run, event_loop);
+                self.run_execute(&line);
+            }
             BarCmd::WinXLaunch(id) => {
                 winx::launch(id);
                 self.hide_popout(PopoutId::WinX, event_loop);
@@ -5345,6 +5671,9 @@ impl ShellApp {
             PopoutId::Files,
             PopoutId::Personalize,
             PopoutId::Display,
+            PopoutId::Run,
+            PopoutId::Switcher,
+            PopoutId::DesksOverview,
         ] {
             if let Some(pop) = self.popout(id) {
                 if pop.visible && wanted(id, pop) {
@@ -5371,6 +5700,9 @@ impl ShellApp {
             PopoutId::Files,
             PopoutId::Personalize,
             PopoutId::Display,
+            PopoutId::Run,
+            PopoutId::Switcher,
+            PopoutId::DesksOverview,
         ] {
             if self.popout(id).is_some_and(|pop| pop.window_id() == window_id) {
                 return Some(id);
@@ -5452,6 +5784,7 @@ impl ApplicationHandler<UserEvent> for ShellApp {
                 WindowEvent::DroppedFile(path) => {
                     let path = path.to_string_lossy().into_owned();
                     if pins::pin_from_path(&mut self.user_pins, &path) {
+                        self.sync_desk_pins();
                         logutil::info(&format!("pin dropped onto bar: {path}"));
                         self.request_bar_redraw();
                     }
@@ -5521,6 +5854,9 @@ impl ApplicationHandler<UserEvent> for ShellApp {
                     PopoutId::Files => self.files = None,
                     PopoutId::Personalize => self.personalize = None,
                     PopoutId::Display => self.display = None,
+                    PopoutId::Run => self.run_win = None,
+                    PopoutId::Switcher => self.switcher_win = None,
+                    PopoutId::DesksOverview => self.desks_win = None,
                 }
                 return;
             }
@@ -5587,6 +5923,7 @@ impl ApplicationHandler<UserEvent> for ShellApp {
         match event {
             UserEvent::ToggleMenu => self.toggle(event_loop),
             UserEvent::OpenSearch => self.open_search(event_loop),
+            UserEvent::OpenRun => self.open_run(event_loop),
             UserEvent::DismissFlyouts => {
                 self.clear_thumb_preview();
                 self.hide_dismissible_popouts(event_loop);
@@ -5613,6 +5950,20 @@ impl ApplicationHandler<UserEvent> for ShellApp {
                 self.activate_task_number(event_loop, index, mods);
             }
             UserEvent::TaskNavigate(nav) => self.on_task_nav(event_loop, nav),
+            UserEvent::DeskDelta { delta } => {
+                let next = (crate::desks::current() as i32 + delta)
+                    .rem_euclid(crate::desks::DESK_COUNT as i32) as usize;
+                self.switch_desk(next);
+            }
+            UserEvent::AltTabStep { backward } => self.switcher_step(event_loop, backward),
+            UserEvent::AltTabCommit => self.switcher_commit(event_loop),
+            UserEvent::AltTabCancel => {
+                if self.switcher_open {
+                    self.clear_thumb_preview();
+                    self.hide_popout(PopoutId::Switcher, event_loop);
+                }
+            }
+            UserEvent::OpenDesksOverview => self.open_desks_overview(event_loop),
             UserEvent::RequestRedraw(source) => {
                 self.request_bar_redraw();
                 self.request_live_popouts(source);
@@ -5651,11 +6002,13 @@ impl ApplicationHandler<UserEvent> for ShellApp {
                 match request {
                     pins::PinRequest::Pin(path) => {
                         if pins::pin_from_path(&mut self.user_pins, &path) {
+                            self.sync_desk_pins();
                             logutil::info(&format!("pin add (desktop) {path}"));
                         }
                     }
                     pins::PinRequest::Toggle { path, title } => {
                         let now_pinned = pins::toggle(&mut self.user_pins, path.clone(), title);
+                        self.sync_desk_pins();
                         logutil::info(&format!(
                             "pin {} (desktop) {path}",
                             if now_pinned { "add" } else { "remove" }
@@ -5708,6 +6061,9 @@ impl ApplicationHandler<UserEvent> for ShellApp {
             PopoutId::Files,
             PopoutId::Personalize,
             PopoutId::Display,
+            PopoutId::Run,
+            PopoutId::Switcher,
+            PopoutId::DesksOverview,
         ] {
             if let Some(pop) = self.popout_mut(id) {
                 pop.surface.destroy();
@@ -6863,6 +7219,14 @@ fn paint_task_view_button(ui: &mut egui::Ui, cmd: &mut BarCmd) {
     {
         *cmd = BarCmd::OpenTaskView;
     }
+    ui.label(
+        egui::RichText::new(format!(
+            "{}/{}",
+            crate::desks::current() + 1,
+            crate::desks::DESK_COUNT
+        ))
+        .small(),
+    );
 }
 
 fn paint_search_button(ui: &mut egui::Ui, cmd: &mut BarCmd) {
@@ -10394,6 +10758,225 @@ fn floating_body_height(ui: &egui::Ui, window_dip: f32) -> f32 {
         - FLOATING_HEADER_GAP_DIP
         - ui.spacing().item_spacing.y
         - f32::from(chrome::PAD_PANEL)
+}
+
+fn run_history_path() -> PathBuf {
+    logutil::app_dir().join("run-history.json")
+}
+
+fn load_run_history() -> Vec<String> {
+    let Ok(bytes) = std::fs::read(run_history_path()) else {
+        return Vec::new();
+    };
+    let mut list = serde_json::from_slice::<Vec<String>>(&bytes).unwrap_or_default();
+    list.truncate(RUN_HISTORY_MAX);
+    list
+}
+
+fn save_run_history(list: &[String]) {
+    if cfg!(test) {
+        return;
+    }
+    match serde_json::to_string_pretty(list) {
+        Ok(json) => {
+            if let Err(err) = std::fs::write(run_history_path(), json) {
+                logutil::info(&format!("run-history.json write: {err}"));
+            }
+        }
+        Err(err) => logutil::info(&format!("run-history.json encode: {err}")),
+    }
+}
+
+/// Alt+Tab — a row of window tiles for the current desk; the selected one has a strong stroke.
+fn paint_switcher_panel(
+    ui: &mut egui::Ui,
+    entries: &[switcher::SwitcherEntry],
+    selected: usize,
+) -> BarCmd {
+    let mut cmd = BarCmd::None;
+    ui.set_min_size(Vec2::new(
+        SWITCHER_WIDTH_DIP - f32::from(chrome::PAD_PANEL) * 2.0,
+        SWITCHER_HEIGHT_DIP - f32::from(chrome::PAD_PANEL) * 2.0,
+    ));
+    ui.label(
+        RichText::new(entries.get(selected).map_or("", |e| e.title.as_str()))
+            .color(chrome::text())
+            .size(15.0),
+    );
+    ui.add_space(8.0);
+    egui::ScrollArea::horizontal()
+        .id_salt("liteshell-switcher")
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                for (i, entry) in entries.iter().enumerate() {
+                    if paint_window_tile(ui, entry, i == selected, Vec2::new(120.0, 110.0)) {
+                        cmd = BarCmd::SwitcherPick(i);
+                    }
+                }
+            });
+        });
+    cmd
+}
+
+/// Win+Tab — one column per desk: the header switches desk, a tile activates its window.
+fn paint_desks_overview(
+    ui: &mut egui::Ui,
+    desks: &[Vec<switcher::SwitcherEntry>],
+    current: usize,
+) -> BarCmd {
+    let mut cmd = BarCmd::None;
+    ui.set_min_size(Vec2::new(
+        DESKS_OVERVIEW_WIDTH_DIP - f32::from(chrome::PAD_PANEL) * 2.0,
+        DESKS_OVERVIEW_HEIGHT_DIP - f32::from(chrome::PAD_PANEL) * 2.0,
+    ));
+    let col_w = (ui.available_width() / desks.len().max(1) as f32 - 8.0).max(120.0);
+    ui.horizontal_top(|ui| {
+        for (desk, entries) in desks.iter().enumerate() {
+            ui.allocate_ui_with_layout(
+                Vec2::new(col_w, ui.available_height()),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    let head = RichText::new(format!("{} {}", loc::t("Стіл", "Desk"), desk + 1))
+                        .color(chrome::text())
+                        .size(15.0)
+                        .strong();
+                    let mut button = egui::Button::new(head)
+                        .fill(chrome::elevated())
+                        .min_size(Vec2::new(col_w, 30.0));
+                    if desk == current {
+                        button = button.stroke(egui::Stroke::new(2.0, chrome::COLOR_SELECTED));
+                    }
+                    if ui.add(button).clicked() {
+                        cmd = BarCmd::DesksSwitch(desk);
+                    }
+                    ui.add_space(6.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt(("liteshell-desk", desk))
+                        .show(ui, |ui| {
+                            for entry in entries {
+                                if paint_window_tile(ui, entry, false, Vec2::new(col_w - 8.0, 44.0))
+                                {
+                                    cmd = BarCmd::DesksActivate {
+                                        desk,
+                                        hwnd: entry.hwnd,
+                                    };
+                                }
+                                ui.add_space(4.0);
+                            }
+                        });
+                },
+            );
+        }
+    });
+    cmd
+}
+
+/// A titled tile; `true` when clicked.
+fn paint_window_tile(
+    ui: &mut egui::Ui,
+    entry: &switcher::SwitcherEntry,
+    selected: bool,
+    size: Vec2,
+) -> bool {
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    let fill = if response.hovered() {
+        chrome::elevated()
+    } else {
+        chrome::panel()
+    };
+    let stroke = if selected {
+        egui::Stroke::new(2.5, chrome::COLOR_SELECTED)
+    } else {
+        egui::Stroke::new(1.0, chrome::muted())
+    };
+    let painter = ui.painter();
+    painter.rect(
+        rect,
+        chrome::pill_rounding(),
+        fill,
+        stroke,
+        egui::StrokeKind::Inside,
+    );
+    let exe = std::path::Path::new(&entry.exe)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    painter.text(
+        rect.left_top() + Vec2::new(8.0, 6.0),
+        egui::Align2::LEFT_TOP,
+        exe,
+        egui::FontId::proportional(11.0),
+        chrome::muted(),
+    );
+    let max_chars = if size.x > 200.0 { 40 } else { 14 };
+    let title: String = entry.title.chars().take(max_chars).collect();
+    painter.text(
+        rect.left_bottom() + Vec2::new(8.0, -6.0),
+        egui::Align2::LEFT_BOTTOM,
+        title,
+        egui::FontId::proportional(13.0),
+        chrome::text(),
+    );
+    response.clicked()
+}
+
+/// Win+R — one-line Run box: Enter launches, Esc closes, Up / Down walk the history.
+fn paint_run_panel(
+    ui: &mut egui::Ui,
+    text: &mut String,
+    history: &[String],
+    focus: &mut bool,
+) -> BarCmd {
+    let mut cmd = BarCmd::None;
+    let id = egui::Id::new("liteshell-run-input");
+    let hint = loc::t(
+        "Програма, папка, документ або адреса — Enter запускає",
+        "Program, folder, document or URL — Enter to run",
+    );
+    Frame::new()
+        .fill(chrome::elevated())
+        .corner_radius(chrome::pill_rounding())
+        .inner_margin(Margin::symmetric(14, chrome::PAD_PILL))
+        .show(ui, |ui| {
+            let edit = egui::TextEdit::singleline(text)
+                .desired_width(f32::INFINITY)
+                .frame(false)
+                .margin(Margin::symmetric(4, 2))
+                .text_color(chrome::text())
+                .id(id)
+                .hint_text(RichText::new(hint).color(chrome::muted()).size(14.0));
+            let response = edit.show(ui).response;
+            if *focus {
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
+                ui.memory_mut(|m| m.request_focus(id));
+                response.request_focus();
+                if response.has_focus() {
+                    *focus = false;
+                } else {
+                    ui.ctx().request_repaint();
+                }
+            }
+            let step = ui.input(|i| {
+                i.key_pressed(Key::ArrowUp) as i32 - i.key_pressed(Key::ArrowDown) as i32
+            });
+            if step != 0 && !history.is_empty() {
+                let at = history.iter().position(|entry| entry == text.as_str());
+                let next = match (at, step > 0) {
+                    (None, true) => Some(0),
+                    (Some(i), true) => (i + 1 < history.len()).then_some(i + 1),
+                    (Some(i), false) => i.checked_sub(1),
+                    (None, false) => None,
+                };
+                if let Some(i) = next {
+                    *text = history[i].clone();
+                }
+            }
+            let enter = ui.input(|i| i.key_pressed(Key::Enter));
+            if enter && !text.trim().is_empty() {
+                cmd = BarCmd::RunCommand(text.clone());
+            }
+        });
+    cmd
 }
 
 /// I2 — floating chrome Display window: display, mode (size · Hz · depth), orientation;

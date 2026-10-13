@@ -220,8 +220,12 @@ pub fn open_settings_home() {
 }
 
 /// Hook for `taskbar::open_uri`: every `ms-settings:` URI goes through the Settings chain,
-/// every packaged `shell:AppsFolder\Family!App` through [`open_packaged_app`].
+/// every packaged `shell:AppsFolder\Family!App` through [`open_packaged_app`], and web
+/// links (also behind `microsoft-edge:` / an Edge shortcut) to the default browser.
 pub fn open_special_uri(uri: &str) -> bool {
+    if crate::browser::open_redirected(uri) {
+        return true;
+    }
     if let Some(aumid) = packaged_aumid(uri) {
         let (uri, aumid) = (uri.to_string(), aumid.to_string());
         std::thread::spawn(move || {

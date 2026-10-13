@@ -307,6 +307,93 @@ pub fn restore_explorer_shell() {
     }
 }
 
+/// The running shell polls this file in `desktop::sync` and restores Explorer itself.
+pub const RESTORE_FLAG_FILE: &str = "panic.flag";
+
+/// Tray agent «Повернути Explorer». A running LiteShell is asked to do it (it has the
+/// desktop / work area / accent teardown and the exit-42 host handoff); with none running
+/// the agent writes Shell → explorer.exe and starts Explorer as the shell by itself.
+pub fn restore_explorer_from_agent() -> Result<(), String> {
+    if crate::shell_instance_running() {
+        let flag = logutil::app_dir().join(RESTORE_FLAG_FILE);
+        std::fs::write(&flag, b"tray-agent")
+            .map_err(|err| format!("write {}: {err}", flag.display()))?;
+        logutil::info("shell_swap: agent restore — signalled the running LiteShell");
+        // A hung shell never picks the flag up: do it from here then.
+        std::thread::spawn(move || {
+            for _ in 0..12 {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                if !flag.is_file() {
+                    return;
+                }
+            }
+            let _ = std::fs::remove_file(&flag);
+            logutil::error("shell_swap: agent restore — LiteShell did not answer, restoring here");
+            if let Err(err) = restore_explorer_without_shell() {
+                logutil::error(&format!("shell_swap: agent restore: {err}"));
+            }
+        });
+        return Ok(());
+    }
+    restore_explorer_without_shell()
+}
+
+fn restore_explorer_without_shell() -> Result<(), String> {
+    crate::slim_hosts::restore_all_for_explorer();
+    write_shell(EXPLORER_SHELL)?;
+    logutil::info("shell_swap: agent restore — HKCU Winlogon Shell -> explorer.exe");
+    if crate::desktop::progman_present() {
+        logutil::info("shell_swap: agent restore — Explorer already owns the desktop");
+        return Ok(());
+    }
+    // Off the agent's message loop: the Progman wait takes seconds.
+    std::thread::spawn(start_explorer_as_shell);
+    Ok(())
+}
+
+/// `restore-explorer-shell.ps1` without the script: folder-only explorer windows would
+/// keep a new `explorer.exe` from becoming the shell, so they go first.
+fn start_explorer_as_shell() {
+    let kill = || {
+        let _ = std::process::Command::new("taskkill")
+            .args(["/F", "/IM", "explorer.exe"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    };
+    let start = || {
+        let windir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".to_string());
+        if let Err(err) = std::process::Command::new(Path::new(&windir).join("explorer.exe"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            logutil::error(&format!("shell_swap: agent restore — start explorer: {err}"));
+        }
+    };
+    kill();
+    std::thread::sleep(std::time::Duration::from_millis(800));
+    start();
+    for attempt in 1..=15 {
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        if crate::desktop::progman_present() {
+            logutil::info(&format!(
+                "shell_swap: agent restore — Progman present (attempt {attempt})"
+            ));
+            return;
+        }
+        if attempt == 5 || attempt == 10 {
+            logutil::info("shell_swap: agent restore — no Progman yet, restarting explorer.exe");
+            kill();
+            std::thread::sleep(std::time::Duration::from_millis(700));
+            start();
+        }
+    }
+    logutil::error("shell_swap: agent restore — Progman still missing (sign out may be required)");
+}
+
 /// After LiteShell exits, run restore-explorer-shell.ps1 (Progman without logoff).
 /// Idempotent with the host exit-42 path.
 fn spawn_restore_watchdog() {
@@ -314,7 +401,8 @@ fn spawn_restore_watchdog() {
     let script = logutil::app_dir().join("restore-explorer-shell.ps1");
     let script_src =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/restore-explorer-shell.ps1");
-    if !script.is_file() {
+    // Refresh, not only create: an older copy also stopped the tray agent.
+    if script_src.is_file() || !script.is_file() {
         let _ = std::fs::copy(&script_src, &script);
     }
     if !script.is_file() {

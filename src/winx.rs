@@ -57,7 +57,7 @@ pub fn launch(id: &str) {
         "settings" => crate::shell_ops::open_settings_home(),
         "explorer" => taskbar::open_uri("explorer"),
         "search" => taskbar::open_uri("ms-search:"),
-        "run" => taskbar::open_uri("shell:::{2559a1f3-21d7-11d4-bdaf-00c04f79fbb0}"),
+        "run" => crate::hotkey::open_run(),
         "shutdown_s" => taskbar::open_cmd("shutdown.exe", "/s /t 0"),
         "shutdown_r" => taskbar::open_cmd("shutdown.exe", "/r /t 0"),
         "shutdown_l" => taskbar::open_cmd("shutdown.exe", "/l"),

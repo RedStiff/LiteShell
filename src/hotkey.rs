@@ -50,11 +50,17 @@ static WAKE_UI: OnceLock<Arc<dyn Fn(HotkeyWake) + Send + Sync>> = OnceLock::new(
 pub enum HotkeyWake {
     ToggleMenu,
     OpenSearch,
+    OpenRun,
     OpenExplorer,
     ToggleQuickSettings,
     ToggleCalendar,
     ActivateTask { index: u8, mods: TaskMods },
     TaskNavigate(TaskNav),
+    DeskDelta { delta: i32 },
+    AltTabStep { backward: bool },
+    AltTabCommit,
+    AltTabCancel,
+    OpenDesksOverview,
 }
 
 thread_local! {
@@ -273,6 +279,10 @@ fn apply_host_cmd(cmd: &HostCmd) {
             post_host(WM_ALLOW_FG, 0, 0);
             wake_ui(HotkeyWake::OpenSearch);
         }
+        HostCmd::OpenRun => {
+            post_host(WM_ALLOW_FG, 0, 0);
+            wake_ui(HotkeyWake::OpenRun);
+        }
         HostCmd::OpenExplorer => wake_ui(HotkeyWake::OpenExplorer),
         HostCmd::ToggleQuickSettings => wake_ui(HotkeyWake::ToggleQuickSettings),
         HostCmd::ToggleCalendar => wake_ui(HotkeyWake::ToggleCalendar),
@@ -283,6 +293,19 @@ fn apply_host_cmd(cmd: &HostCmd) {
             });
         }
         HostCmd::TaskNavigate(nav) => wake_ui(HotkeyWake::TaskNavigate(*nav)),
+        HostCmd::DeskDelta { delta } => wake_ui(HotkeyWake::DeskDelta { delta: *delta }),
+        HostCmd::AltTabStep { backward } => {
+            post_host(WM_ALLOW_FG, 0, 0);
+            wake_ui(HotkeyWake::AltTabStep {
+                backward: *backward,
+            });
+        }
+        HostCmd::AltTabCommit => wake_ui(HotkeyWake::AltTabCommit),
+        HostCmd::AltTabCancel => wake_ui(HotkeyWake::AltTabCancel),
+        HostCmd::OpenDesksOverview => {
+            post_host(WM_ALLOW_FG, 0, 0);
+            wake_ui(HotkeyWake::OpenDesksOverview);
+        }
     }
 }
 
@@ -305,6 +328,12 @@ fn wake_ui(event: HotkeyWake) {
     if let Some(wake) = WAKE_UI.get() {
         wake(event);
     }
+}
+
+/// Open the LiteShell Run popout (Win+X «Запуск») — same path as Win+R.
+pub fn open_run() {
+    post_host(WM_ALLOW_FG, 0, 0);
+    wake_ui(HotkeyWake::OpenRun);
 }
 
 /// Open Windows Task View (same as Win+Tab). Uses injected keys so the hook ignores them.

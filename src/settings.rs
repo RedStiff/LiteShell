@@ -151,6 +151,10 @@ pub struct Settings {
     /// B5.5: opt-in — stop WSearch / DEMAND_START + HKCU indexer policies (needs admin for service).
     #[serde(default)]
     pub slim_search_indexer: bool,
+    /// Web links behind `microsoft-edge:` / `msedge.exe <url>` (and plain `http(s)`) open
+    /// in the default browser's own command, not in Edge. See `browser.rs`.
+    #[serde(default = "default_true")]
+    pub redirect_edge_to_default_browser: bool,
 }
 
 fn default_true() -> bool {
@@ -206,6 +210,7 @@ impl Default for Settings {
             hide_native_taskbar: true,
             declutter_shell_hosts: true,
             slim_search_indexer: false,
+            redirect_edge_to_default_browser: true,
         }
     }
 }
@@ -349,6 +354,19 @@ mod tests {
         };
         let parsed: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
         assert_eq!(parsed, s);
+    }
+
+    #[test]
+    fn browser_redirect_defaults_on() {
+        let legacy: Settings = serde_json::from_str(r#"{"edge":"bottom"}"#).unwrap();
+        assert!(legacy.redirect_edge_to_default_browser);
+        let off = Settings {
+            redirect_edge_to_default_browser: false,
+            ..Settings::default()
+        };
+        let parsed: Settings =
+            serde_json::from_str(&serde_json::to_string(&off).unwrap()).unwrap();
+        assert!(!parsed.redirect_edge_to_default_browser);
     }
 
     #[test]

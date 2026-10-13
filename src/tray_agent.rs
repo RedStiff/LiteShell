@@ -2,6 +2,7 @@
 //! and so the bar can be forced visible if it vanished.
 
 use std::mem::size_of;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -12,10 +13,10 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, GetCursorPos, GetMessageW, LoadIconW, PostQuitMessage, RegisterClassW,
-    SetForegroundWindow, TrackPopupMenu, TranslateMessage, HMENU, IDI_APPLICATION, MF_STRING,
-    MSG, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WM_APP, WM_CREATE,
-    WM_DESTROY, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW, WS_POPUP,
+    DispatchMessageW, GetCursorPos, GetMessageW, PostQuitMessage, RegisterClassW,
+    RegisterWindowMessageW, SetForegroundWindow, TrackPopupMenu, TranslateMessage, HMENU,
+    MF_SEPARATOR, MF_STRING, MSG, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOW_EX_STYLE,
+    WM_APP, WM_CREATE, WM_DESTROY, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW, WS_POPUP,
 };
 
 use crate::logutil;
@@ -26,8 +27,12 @@ const CALLBACK: u32 = WM_APP + 77;
 const ID_ENABLE: usize = 1;
 const ID_SHOW_BAR: usize = 2;
 const ID_EXIT: usize = 3;
+const ID_RESTORE_EXPLORER: usize = 4;
 const ICON_UID: u32 = 1;
 const AGENT_MUTEX: PCWSTR = w!("Local\\LiteShell.TrayAgent");
+/// `TaskbarCreated` — broadcast when a notification area (Explorer or LiteShell's tray
+/// host) comes up; every icon has to be added again.
+static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 
 /// Spawn a detached `--tray-agent` that survives Explorer restore / bar vanish.
 pub fn spawn_recover_agent() {
@@ -58,6 +63,11 @@ pub fn run() {
     }
     logutil::info("tray_agent: starting");
     unsafe {
+        // Before the window exists: the first broadcast may come while it is created.
+        TASKBAR_CREATED.store(
+            RegisterWindowMessageW(w!("TaskbarCreated")),
+            Ordering::SeqCst,
+        );
         let hinstance = GetModuleHandleW(None).unwrap_or_default();
         let wc = WNDCLASSW {
             lpfnWndProc: Some(wnd_proc),
@@ -110,7 +120,7 @@ fn acquire_agent_mutex() -> bool {
 
 fn add_icon(hwnd: HWND) {
     unsafe {
-        let icon = LoadIconW(None, IDI_APPLICATION).unwrap_or_default();
+        let icon = crate::app_icon::small_hicon();
         let tip = "LiteShell";
         let mut data = NOTIFYICONDATAW {
             cbSize: size_of::<NOTIFYICONDATAW>() as u32,
@@ -125,8 +135,8 @@ fn add_icon(hwnd: HWND) {
             data.szTip[i] = unit;
         }
         // ADD then MODIFY covers TaskbarCreated / already-present cases.
-        let _ = Shell_NotifyIconW(NIM_ADD, &mut data);
-        let _ = Shell_NotifyIconW(NIM_MODIFY, &mut data);
+        let _ = Shell_NotifyIconW(NIM_ADD, &data);
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &data);
     }
 }
 
@@ -149,6 +159,13 @@ fn show_menu(hwnd: HWND) {
         };
         let _ = AppendMenuW(menu, MF_STRING, ID_SHOW_BAR, w!("Показати панель"));
         let _ = AppendMenuW(menu, MF_STRING, ID_ENABLE, w!("Увімкнути LiteShell"));
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING,
+            ID_RESTORE_EXPLORER,
+            w!("Повернути Explorer"),
+        );
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(menu, MF_STRING, ID_EXIT, w!("Вихід"));
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
@@ -174,6 +191,7 @@ fn handle_cmd(hwnd: HWND, cmd: usize) {
     match cmd {
         ID_SHOW_BAR => post_show_bar(),
         ID_ENABLE => enable_liteshell(hwnd),
+        ID_RESTORE_EXPLORER => restore_explorer(),
         ID_EXIT => unsafe {
             remove_icon(hwnd);
             let _ = DestroyWindow(hwnd);
@@ -199,6 +217,15 @@ fn enable_liteshell(hwnd: HWND) {
             }
         }
         Err(err) => logutil::error(&format!("tray_agent: set shell: {err}")),
+    }
+}
+
+/// The agent stays: its icon is the way back («Увімкнути LiteShell») once Explorer runs,
+/// and `TaskbarCreated` re-adds it to Explorer's notification area.
+fn restore_explorer() {
+    match shell_swap::restore_explorer_from_agent() {
+        Ok(()) => logutil::info("tray_agent: Повернути Explorer requested"),
+        Err(err) => logutil::error(&format!("tray_agent: restore explorer: {err}")),
     }
 }
 
@@ -263,6 +290,11 @@ unsafe extern "system" fn wnd_proc(
             if mouse == WM_RBUTTONUP || mouse == WM_LBUTTONUP {
                 show_menu(hwnd);
             }
+            LRESULT(0)
+        }
+        _ if msg != 0 && msg == TASKBAR_CREATED.load(Ordering::SeqCst) => {
+            logutil::info("tray_agent: TaskbarCreated — re-adding icon");
+            add_icon(hwnd);
             LRESULT(0)
         }
         WM_DESTROY => {

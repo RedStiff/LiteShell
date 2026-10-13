@@ -33,7 +33,10 @@ foreach ($e in $b5) {
 }
 Write-Host "B5 declutter registry values reverted (best-effort)"
 
-Get-Process liteshell -ErrorAction SilentlyContinue | Stop-Process -Force
+# The tray agent (`liteshell.exe --tray-agent`) stays: it is the way back to LiteShell.
+Get-CimInstance Win32_Process -Filter "Name = 'liteshell.exe'" -ErrorAction SilentlyContinue |
+    Where-Object { $_.CommandLine -notmatch '--tray-agent' } |
+    ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 Start-Sleep -Seconds 1
 
 Add-Type @"

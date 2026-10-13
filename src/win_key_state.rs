@@ -30,6 +30,7 @@ const VK_RETURN: u16 = 0x0D;
 const VK_ESCAPE: u16 = 0x1B;
 const VK_APPS: u16 = 0x5D;
 const VK_F10: u16 = 0x79;
+const VK_TAB: u16 = 0x09;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TaskMods {
@@ -58,6 +59,7 @@ fn task_nav_direction(vk: u16) -> Option<TaskNav> {
     }
 }
 
+#[derive(Clone, Copy)]
 enum ModKind {
     Shift,
     Ctrl,
@@ -99,6 +101,8 @@ pub enum HostCmd {
     ToggleMenu,
     /// Win+S: open Start with the search box focused.
     OpenSearch,
+    /// Win+R: LiteShell Run popout.
+    OpenRun,
     /// Win+E: LiteShell Files browser (B4); thin explorer via «У Explorer».
     OpenExplorer,
     /// Win+A: toggle Quick Settings (volume / radios / brightness).
@@ -109,6 +113,16 @@ pub enum HostCmd {
     /// Win+1 … Win+9, Win+0. Modifiers match the task-button clicks.
     ActivateTask { index: u8, mods: TaskMods },
     TaskNavigate(TaskNav),
+    /// Win+Ctrl+Left/Right — previous / next LiteShell desk.
+    DeskDelta { delta: i32 },
+    /// Alt+Tab / Alt+Shift+Tab — open or step the window switcher.
+    AltTabStep { backward: bool },
+    /// Alt released while the switcher is open — activate selection.
+    AltTabCommit,
+    /// Esc while switcher open — dismiss without activating.
+    AltTabCancel,
+    /// Win+Tab — desks overview (replaces system Task View inject).
+    OpenDesksOverview,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -152,6 +166,10 @@ pub struct WinKeyMachine {
     qs_vk: Option<u16>,
     /// N swallowed with Win for calendar.
     calendar_vk: Option<u16>,
+    /// R swallowed with Win for the Run popout.
+    run_vk: Option<u16>,
+    /// Alt+Tab switcher session is live (Tab steps until Alt up / Esc).
+    alt_tab: bool,
 }
 
 impl WinKeyMachine {
@@ -213,6 +231,7 @@ impl WinKeyMachine {
                     self.explorer_vk = None;
                     self.qs_vk = None;
                     self.calendar_vk = None;
+                    self.run_vk = None;
                 }
                 return KeyOutcome {
                     swallow: true,
@@ -226,6 +245,7 @@ impl WinKeyMachine {
                 self.explorer_vk = None;
                 self.qs_vk = None;
                 self.calendar_vk = None;
+                self.run_vk = None;
                 let was_chord = self.saw_combo;
                 self.saw_combo = false;
                 if was_chord {
@@ -265,10 +285,60 @@ impl WinKeyMachine {
                 }
             } else if is_up {
                 self.clear_mod_bit(kind, bit);
+                // Alt released while Alt+Tab switcher is open → commit.
+                if matches!(kind, ModKind::Alt)
+                    && self.alt_bits == 0
+                    && self.alt_tab
+                {
+                    self.alt_tab = false;
+                    return KeyOutcome {
+                        swallow: true,
+                        cmds: vec![HostCmd::AltTabCommit],
+                    };
+                }
             }
             return KeyOutcome {
                 swallow: false,
                 cmds: Vec::new(),
+            };
+        }
+
+        // Alt+Tab / Alt+Shift+Tab — own switcher (swallow so OS Alt+Tab does not flash).
+        if vk == VK_TAB
+            && is_down
+            && self.alt_bits != 0
+            && self.lwin_held == false
+            && self.ctrl_bits == 0
+        {
+            self.alt_tab = true;
+            let backward = self.shift_bits != 0;
+            return KeyOutcome {
+                swallow: true,
+                cmds: vec![HostCmd::AltTabStep { backward }],
+            };
+        }
+
+        // Esc cancels an open Alt+Tab switcher.
+        if vk == VK_ESCAPE && is_down && self.alt_tab {
+            self.alt_tab = false;
+            return KeyOutcome {
+                swallow: true,
+                cmds: vec![HostCmd::AltTabCancel],
+            };
+        }
+
+        // Win+Tab — desks overview (not system Task View).
+        if vk == VK_TAB
+            && is_down
+            && self.lwin_held
+            && self.ctrl_bits == 0
+            && self.alt_bits == 0
+            && self.shift_bits == 0
+        {
+            self.saw_combo = true;
+            return KeyOutcome {
+                swallow: true,
+                cmds: vec![HostCmd::OpenDesksOverview],
             };
         }
 
@@ -377,6 +447,57 @@ impl WinKeyMachine {
         }
         if vk == VK_A && is_up && self.qs_vk == Some(VK_A) {
             self.qs_vk = None;
+            return KeyOutcome {
+                swallow: true,
+                cmds: Vec::new(),
+            };
+        }
+
+        // Win+Ctrl+←/→ — virtual desks (before generic ReplayChord).
+        const VK_LEFT: u16 = 0x25;
+        const VK_RIGHT: u16 = 0x27;
+        if is_down
+            && self.lwin_held
+            && self.ctrl_bits != 0
+            && self.shift_bits == 0
+            && self.alt_bits == 0
+            && (vk == VK_LEFT || vk == VK_RIGHT)
+        {
+            self.saw_combo = true;
+            let delta = if vk == VK_LEFT { -1 } else { 1 };
+            return KeyOutcome {
+                swallow: true,
+                cmds: vec![HostCmd::DeskDelta { delta }],
+            };
+        }
+
+        const VK_R: u16 = 0x52;
+        if vk == VK_R
+            && is_down
+            && self.lwin_held
+            && self.shift_bits == 0
+            && self.ctrl_bits == 0
+            && self.alt_bits == 0
+        {
+            self.saw_combo = true;
+            let cancel_nav = self.task_nav;
+            self.task_nav = false;
+            let repeat = self.run_vk == Some(VK_R);
+            self.run_vk = Some(VK_R);
+            let mut cmds = Vec::new();
+            if !repeat {
+                if cancel_nav {
+                    cmds.push(HostCmd::TaskNavigate(TaskNav::Cancel));
+                }
+                cmds.push(HostCmd::OpenRun);
+            }
+            return KeyOutcome {
+                swallow: true,
+                cmds,
+            };
+        }
+        if vk == VK_R && is_up && self.run_vk == Some(VK_R) {
+            self.run_vk = None;
             return KeyOutcome {
                 swallow: true,
                 cmds: Vec::new(),
@@ -568,10 +689,10 @@ mod tests {
         let mut m = WinKeyMachine::new();
         down(&mut m, VK_LWIN, false);
         assert_eq!(
-            down(&mut m, 0x52, false).cmds,
-            vec![HostCmd::ReplayChord { vk: 0x52 }]
+            down(&mut m, 0x44, false).cmds,
+            vec![HostCmd::ReplayChord { vk: 0x44 }]
         );
-        let second = down(&mut m, 0x52, false);
+        let second = down(&mut m, 0x44, false);
         assert!(!second.swallow);
         assert!(second.cmds.is_empty());
     }

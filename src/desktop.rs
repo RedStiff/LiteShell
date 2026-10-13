@@ -274,6 +274,10 @@ struct DesktopState {
     metrics: Metrics,
     /// Icon top-left in desktop client coords (keyed by full path).
     positions: HashMap<String, (i32, i32)>,
+    /// Virtual desk `positions` belongs to.
+    desk: usize,
+    /// Saved positions per desk; the `desk` slot is stale (live copy is `positions`).
+    desk_stash: Vec<HashMap<String, (i32, i32)>>,
     /// Layout area in client coords (excludes taskbar / work-area chrome).
     work_client: RECT,
     selected: HashSet<PathBuf>,
@@ -307,7 +311,10 @@ struct DesktopState {
 #[derive(Serialize, Deserialize)]
 #[serde(default)]
 struct LayoutFile {
+    /// Positions of desk 0 (legacy single-desk key).
     positions: HashMap<String, [i32; 2]>,
+    /// Positions of desks 1…3 (index 0 = desk 1); missing = empty layouts.
+    other_desks: Vec<HashMap<String, [i32; 2]>>,
     auto_arrange: bool,
     align_to_grid: bool,
     /// Icon px, 16…256 (32 / 48 / 96 are Explorer's Bags `IconSize`); missing / 0 = Medium.
@@ -327,6 +334,7 @@ impl Default for LayoutFile {
     fn default() -> Self {
         Self {
             positions: HashMap::new(),
+            other_desks: Vec::new(),
             auto_arrange: false,
             align_to_grid: false,
             icon_size: 0,
@@ -357,6 +365,19 @@ fn state() -> &'static Mutex<DesktopState> {
     STATE.get_or_init(|| {
         let file = load_layout_file();
         let icon_gap = normalize_icon_gap(file.icon_gap);
+        let desk = crate::desks::current();
+        let mut desk_stash: Vec<HashMap<String, (i32, i32)>> = (0..crate::desks::DESK_COUNT)
+            .map(|i| {
+                let src = if i == 0 {
+                    Some(&file.positions)
+                } else {
+                    file.other_desks.get(i - 1)
+                };
+                src.map(|m| m.iter().map(|(k, v)| (k.clone(), (v[0], v[1]))).collect())
+                    .unwrap_or_default()
+            })
+            .collect();
+        let positions = std::mem::take(&mut desk_stash[desk]);
         Mutex::new(DesktopState {
             items: Vec::new(),
             wallpaper: None,
@@ -365,11 +386,9 @@ fn state() -> &'static Mutex<DesktopState> {
             background: personalization::background_color(),
             icon_bgra: HashMap::new(),
             metrics: load_metrics(normalize_icon_px(file.icon_size), icon_gap),
-            positions: file
-                .positions
-                .into_iter()
-                .map(|(k, v)| (k, (v[0], v[1])))
-                .collect(),
+            positions,
+            desk,
+            desk_stash,
             work_client: RECT {
                 left: PAD_PX,
                 top: PAD_PX,
@@ -591,8 +610,9 @@ pub fn after_thin_explorer_launch() {
 
 /// Create / destroy / refresh the surface. Safe to call from the UI tick.
 pub fn sync() {
-    // C1.1 test hook: `%LOCALAPPDATA%\LiteShell\panic.flag` → same path as Settings panic.
-    let panic_flag = crate::logutil::app_dir().join("panic.flag");
+    // `%LOCALAPPDATA%\LiteShell\panic.flag` → same path as Settings panic. Written by the
+    // tray agent's «Повернути Explorer» (and the C1.1 test hook).
+    let panic_flag = crate::logutil::app_dir().join(crate::shell_swap::RESTORE_FLAG_FILE);
     if panic_flag.is_file() {
         let _ = std::fs::remove_file(&panic_flag);
         logutil::info("desktop: panic.flag — restore_explorer_shell (C1.1)");
@@ -1018,6 +1038,29 @@ fn pump_ui_messages_briefly() {
             DispatchMessageW(&msg);
         }
     }
+}
+
+/// Virtual desk changed: save this desk's icon layout, load the target's, repaint.
+pub fn on_desk_switch(desk: usize) {
+    {
+        let Ok(mut guard) = state().lock() else {
+            return;
+        };
+        if desk >= guard.desk_stash.len() || guard.desk == desk {
+            return;
+        }
+        let old = guard.desk;
+        let cur = std::mem::take(&mut guard.positions);
+        guard.desk_stash[old] = cur;
+        guard.positions = std::mem::take(&mut guard.desk_stash[desk]);
+        guard.desk = desk;
+        guard.selected.clear();
+        guard.focused = None;
+        guard.drag = None;
+        guard.band = None;
+        persist_layout(&guard);
+    }
+    refresh_content(true);
 }
 
 fn refresh_content(force_repaint: bool) {
@@ -1864,12 +1907,17 @@ fn load_layout_file() -> LayoutFile {
 }
 
 fn persist_layout(guard: &DesktopState) {
+    let desk_map = |i: usize| -> HashMap<String, [i32; 2]> {
+        let src = if i == guard.desk {
+            &guard.positions
+        } else {
+            &guard.desk_stash[i]
+        };
+        src.iter().map(|(k, (x, y))| (k.clone(), [*x, *y])).collect()
+    };
     let file = LayoutFile {
-        positions: guard
-            .positions
-            .iter()
-            .map(|(k, (x, y))| (k.clone(), [*x, *y]))
-            .collect(),
+        positions: desk_map(0),
+        other_desks: (1..guard.desk_stash.len()).map(desk_map).collect(),
         auto_arrange: guard.auto_arrange,
         align_to_grid: guard.align_to_grid,
         icon_size: guard.metrics.icon,

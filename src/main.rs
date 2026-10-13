@@ -1,8 +1,10 @@
 #![windows_subsystem = "windows"]
 
+mod app_icon;
 mod attention;
 mod audio;
 mod bar_logic;
+mod browser;
 mod catalog;
 mod category_moves;
 mod chrome;
@@ -24,10 +26,12 @@ mod notifications;
 mod personalization;
 mod pins;
 mod popout_geom;
+mod desks;
 mod settings;
 mod shell_ops;
 mod shell_swap;
 mod slim_hosts;
+mod switcher;
 mod start_dismiss;
 mod startup_run;
 mod status;
@@ -80,6 +84,21 @@ fn main() {
 
     let groups = catalog::load();
     ui::run(groups);
+}
+
+/// A LiteShell shell process (not the tray agent) holds the single-instance mutex.
+pub fn shell_instance_running() -> bool {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE};
+    unsafe {
+        match OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, SINGLE_INSTANCE_MUTEX) {
+            Ok(handle) => {
+                let _ = CloseHandle(handle);
+                true
+            }
+            Err(_) => false,
+        }
+    }
 }
 
 fn acquire_single_instance() -> bool {

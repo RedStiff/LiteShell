@@ -393,6 +393,9 @@ pub fn open_uri_raw(uri: &str) -> bool {
 
 /// `open_cmd` that reports whether `ShellExecuteEx` itself succeeded.
 pub fn open_cmd_checked(file: &str, params: Option<&str>) -> bool {
+    if params.is_some_and(|params| crate::browser::open_edge_command_redirected(file, params)) {
+        return true;
+    }
     shell_execute_raw("open", file, params, "open cmd", SW_SHOWNORMAL.0, false).is_ok()
 }
 
@@ -459,7 +462,15 @@ pub fn expand_env_path(raw: &str) -> String {
     expand_env(raw)
 }
 
+/// `open_cmd_checked` without the browser redirect — what the redirect itself launches with.
+pub fn open_cmd_raw(file: &str, params: &str) -> bool {
+    shell_execute_raw("open", file, Some(params), "open cmd", SW_SHOWNORMAL.0, false).is_ok()
+}
+
 pub fn open_cmd(file: &str, params: &str) {
+    if crate::browser::open_edge_command_redirected(file, params) {
+        return;
+    }
     let _ = shell_execute("open", file, Some(params), "open cmd", SW_SHOWNORMAL.0, false);
 }
 
