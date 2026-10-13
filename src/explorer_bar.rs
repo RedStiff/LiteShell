@@ -111,8 +111,16 @@ pub fn native_taskbar_visible() -> bool {
 /// Hide Explorer primary + secondary taskbars. Safe to call repeatedly.
 pub fn hide_native_taskbars() {
     let first = !WE_HID_NATIVE.load(Ordering::SeqCst);
-    nudge_explorer_autohide();
     let hwnds = list_tray_hwnds();
+    let any_visible = hwnds
+        .iter()
+        .any(|hwnd| unsafe { IsWindowVisible(*hwnd).as_bool() });
+    // Already suppressed — do not ABM_SETSTATE again (that flashed the desktop/bar).
+    if !first && !any_visible {
+        WE_HID_NATIVE.store(true, Ordering::SeqCst);
+        return;
+    }
+    nudge_explorer_autohide();
     if hwnds.is_empty() {
         WE_HID_NATIVE.store(true, Ordering::SeqCst);
         if first {

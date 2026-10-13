@@ -6,6 +6,7 @@ mod bar_logic;
 mod catalog;
 mod category_moves;
 mod chrome;
+mod classic_chrome;
 mod cpl;
 mod desktop;
 mod display_settings;
@@ -33,6 +34,7 @@ mod status;
 mod taskbar;
 mod thumb_preview;
 mod tray;
+mod tray_agent;
 mod ui;
 mod win_key_state;
 mod window_accent;
@@ -53,6 +55,12 @@ const SINGLE_INSTANCE_MUTEX: windows::core::PCWSTR = w!("Local\\LiteShell.StartM
 static INSTANCE_MUTEX: OnceLock<isize> = OnceLock::new();
 
 fn main() {
+    // Recover tray survives Explorer restore; must not take the shell single-instance mutex.
+    if std::env::args().any(|a| a == "--tray-agent") {
+        tray_agent::run();
+        return;
+    }
+
     if !acquire_single_instance() {
         // A second host must not relaunch us every 2 s (busy cursor, log spam).
         std::process::exit(shell_swap::EXIT_ALREADY_RUNNING);
@@ -60,6 +68,8 @@ fn main() {
 
     logutil::init();
     let _ = taskbar::is_implemented();
+    // Always keep a tray recover icon while the shell runs (bar vanish / soft hide).
+    tray_agent::spawn_recover_agent();
 
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);

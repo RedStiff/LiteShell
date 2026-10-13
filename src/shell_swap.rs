@@ -281,6 +281,7 @@ pub fn restore_explorer_shell() {
     // B5 revert: declutter policies (+ opt-in indexer) go back when Explorer does.
     crate::slim_hosts::restore_all_for_explorer();
     crate::window_accent::reset_all();
+    crate::classic_chrome::reset_all();
 
     match write_shell(EXPLORER_SHELL) {
         Ok(()) => logutil::info("shell_swap: HKCU Winlogon Shell -> explorer.exe"),
@@ -289,6 +290,9 @@ pub fn restore_explorer_shell() {
             return;
         }
     }
+
+    // Tray recover icon must outlive this process so the user can switch back to LiteShell.
+    crate::tray_agent::spawn_recover_agent();
 
     if was_custom {
         // Watchdog covers Start-Process / non-host launches; the host also runs restore on 42.

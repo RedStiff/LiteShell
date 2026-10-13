@@ -137,6 +137,7 @@ unsafe extern "system" fn show_event(
         return;
     }
     crate::window_accent::on_window(hwnd.0 as isize);
+    crate::classic_chrome::on_window(hwnd.0 as isize);
 }
 
 unsafe extern "system" fn foreground_event(
@@ -166,6 +167,7 @@ fn on_foreign_activated(hwnd: isize) {
     }
     // Apps may reset their border on activation — re-apply (N7).
     crate::window_accent::on_window(hwnd);
+    crate::classic_chrome::on_window(hwnd);
 }
 
 pub fn shellhook_msg() -> u32 {
@@ -195,8 +197,10 @@ pub fn on_shell_hook(wparam: WPARAM, lparam: LPARAM) {
         on_foreign_activated(hwnd);
     } else if kind == HSHELL_WINDOWCREATED {
         crate::window_accent::on_window(hwnd);
+        crate::classic_chrome::on_window(hwnd);
     } else if kind == HSHELL_WINDOWDESTROYED {
         crate::window_accent::forget(hwnd);
+        crate::classic_chrome::forget(hwnd);
     }
     if dirty {
         if let Some(wake) = REDRAW.get() {

@@ -92,12 +92,20 @@ fn config_of(settings: &Settings) -> Config {
 }
 
 fn classify(class: &str, ours: bool, visible: bool, tool: bool) -> Scope {
-    if class == DESKTOP_CLASS {
+    // Shell / IME / sink noise first — even when the HWND is our process (tray host).
+    if class == DESKTOP_CLASS
+        || SKIP_CLASSES.contains(&class)
+        || class == "IME"
+        || class == "MSCTFIME UI"
+        || class == "Winit Thread Event Target"
+        || class == "LiteShellTraySink"
+        || class == "LiteShellTrayAgent"
+    {
         Scope::Skip
     } else if ours {
         // Popouts are created hidden and are tool windows — still ours.
         Scope::Ours
-    } else if !visible || tool || SKIP_CLASSES.contains(&class) {
+    } else if !visible || tool {
         Scope::Skip
     } else if EXPLORER_CLASSES.contains(&class) {
         Scope::Explorer
@@ -154,11 +162,13 @@ fn set_border(hwnd: HWND, color: u32) -> u32 {
 }
 
 /// DWM call `wanted` needs for a window whose border LiteShell last set to `current`
-/// (colour, settled); `None` = already there (re-applying on every activation for good
-/// would be pointless DWM traffic under «Усі вікна»).
+/// (colour, settled); `None` = already there.
+///
+/// Same colour must never re-hit DWM — even during SETTLE. Re-applying
+/// `DWMWA_BORDER_COLOR` every foreground poll (~150 ms) made windows blink for seconds.
 fn border_update(current: Option<(u32, bool)>, wanted: Option<u32>) -> Option<u32> {
     match (current, wanted) {
-        (Some((have, true)), Some(want)) if have == want => None,
+        (Some((have, _)), Some(want)) if have == want => None,
         (_, Some(want)) => Some(want),
         (Some(_), None) => Some(COLOR_DEFAULT),
         (None, None) => None,
@@ -282,8 +292,8 @@ pub fn on_window(hwnd: isize) {
     }
 }
 
-/// Periodic safety net: colour whatever no event reported (cheap — windows that already
-/// have the colour are not touched).
+/// Rare safety net for windows that never fired a WinEvent. Only touches HWNDs that
+/// still need a colour change — never re-DWM settled matches (see `border_update`).
 pub fn refresh() {
     let config = config();
     if config.color.is_some() {
@@ -341,6 +351,8 @@ mod tests {
         assert_eq!(classify("Notepad", false, true, true), Scope::Skip);
         assert_eq!(classify("Progman", false, true, false), Scope::Skip);
         assert_eq!(classify("Shell_TrayWnd", false, true, false), Scope::Skip);
+        assert_eq!(classify("Shell_TrayWnd", true, true, false), Scope::Skip);
+        assert_eq!(classify("IME", true, true, false), Scope::Skip);
     }
 
     #[test]
@@ -387,8 +399,8 @@ mod tests {
     #[test]
     fn border_update_skips_same_color() {
         assert_eq!(border_update(Some((7, true)), Some(7)), None);
-        // A window still settling takes the colour again — it may have dropped it.
-        assert_eq!(border_update(Some((7, false)), Some(7)), Some(7));
+        // Same colour while "unsettled" must also skip — re-DWM blinked every ~500 ms.
+        assert_eq!(border_update(Some((7, false)), Some(7)), None);
         assert_eq!(border_update(None, Some(7)), Some(7));
         assert_eq!(border_update(Some((7, true)), Some(9)), Some(9));
         assert_eq!(border_update(Some((7, true)), None), Some(COLOR_DEFAULT));

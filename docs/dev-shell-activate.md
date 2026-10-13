@@ -21,7 +21,7 @@
    # далі п.1 (stop) → п.3–5; Winlogon сам стартує host через wscript — другий раз не запускати
    Remove-Item "$rel\liteshell.running-old.exe" -Force
    ```
-2. **`cargo build --release`** у корені репо. Перевірити mtime exe:
+2. **`cargo build --release`** у корені репо (exe + `liteshell_tray_hook.dll`). Перевірити mtime exe:
    ```powershell
    (Get-Item target\release\liteshell.exe).LastWriteTime
    ```
@@ -74,6 +74,7 @@ Get-CimInstance Win32_Process -Filter "Name='liteshell.exe'" |
 - `Shell` містить `host.cmd` → перереєструвати VBS.
 - `liteshell.exe` CommandLine не той шлях / mtime старіший за коміт з фіксом → rebuild + restart host.
 - Підсвітка вікон: окремий чекбокс **«Кольорова рамка вікон»** (+ Провідник / Усі вікна); смужка бару її не вмикає.
+- Шапки класичних CPL: **«Шапки класичних панелей»** (`classic_frame_chrome`) — лише `DWMWA_CAPTION_COLOR` під колір панелі.
 
 ## Пов’язане
 

@@ -91,6 +91,10 @@ pub struct Settings {
     pub window_accent_explorer: bool,
     #[serde(default)]
     pub window_accent_all: bool,
+    /// Classic CPL / MMC title bars use the LiteShell panel colour
+    /// (`DWMWA_CAPTION_COLOR`). Default on.
+    #[serde(default = "default_true")]
+    pub classic_frame_chrome: bool,
     /// Bar *body* fill alpha 0.0–1.0 (icons stay opaque). Default solid.
     #[serde(default = "default_bar_opacity")]
     pub bar_opacity: f32,
@@ -177,6 +181,7 @@ impl Default for Settings {
             window_accent_liteshell: true,
             window_accent_explorer: true,
             window_accent_all: false,
+            classic_frame_chrome: true,
             bar_opacity: default_bar_opacity(),
             popout_opacity: default_popout_opacity(),
             bar_on_cursor_monitor: true,
@@ -344,5 +349,18 @@ mod tests {
         };
         let parsed: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
         assert_eq!(parsed, s);
+    }
+
+    #[test]
+    fn classic_frame_chrome_defaults_on() {
+        let legacy: Settings = serde_json::from_str(r#"{"edge":"bottom"}"#).unwrap();
+        assert!(legacy.classic_frame_chrome);
+        let off = Settings {
+            classic_frame_chrome: false,
+            ..Settings::default()
+        };
+        let parsed: Settings =
+            serde_json::from_str(&serde_json::to_string(&off).unwrap()).unwrap();
+        assert!(!parsed.classic_frame_chrome);
     }
 }

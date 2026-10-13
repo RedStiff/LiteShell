@@ -359,6 +359,7 @@ pub fn open_classic(file: &str, params: Option<&str>, thin_explorer: bool) -> bo
         "shell_ops: classic {file} launched: {run} {}",
         args.as_deref().unwrap_or("")
     ));
+    crate::classic_chrome::note_launch(thin_explorer);
     if thin_explorer {
         crate::desktop::after_thin_explorer_launch();
     }

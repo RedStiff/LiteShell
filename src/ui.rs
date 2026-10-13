@@ -129,7 +129,8 @@ const LAUNCH_DISMISS_MS: u64 = 200;
 /// border re-check of the foreground window.
 const FLYOUT_POLL_MS: u64 = 150;
 /// N7 safety net: full re-sweep of window borders this often.
-const ACCENT_SWEEP: Duration = Duration::from_secs(3);
+/// Rare EnumWindows safety net only — never a few-second cadence (that flickered DWM).
+const ACCENT_SWEEP: Duration = Duration::from_secs(120);
 /// Flyouts a click elsewhere closes; the floating windows (Files, Personalize, Display,
 /// Control Panel) stay until an explicit close.
 const DISMISSIBLE_POPOUTS: [PopoutId; 11] = [
@@ -1785,13 +1786,20 @@ impl ShellApp {
         }
         self.fg_poll_at = Instant::now();
         let fg = unsafe { GetForegroundWindow() }.0 as isize;
-        crate::window_accent::on_window(fg);
+        let fg_changed = self.flyout_poll_fg != Some(fg);
+        // Tint only when foreground actually changes — not every 150 ms poll.
+        if fg_changed {
+            crate::window_accent::on_window(fg);
+            crate::classic_chrome::on_window(fg);
+        }
         if self.accent_sweep_at.elapsed() >= ACCENT_SWEEP {
             self.accent_sweep_at = Instant::now();
+            // Safety net for brand-new HWNDs that missed SHOW; skip-same exits immediately.
             crate::window_accent::refresh();
+            crate::classic_chrome::refresh();
         }
         if !self.flyout_poll_wanted() {
-            self.flyout_poll_fg = None;
+            self.flyout_poll_fg = Some(fg);
             self.flyout_mouse_down = false;
             return;
         }
@@ -3318,19 +3326,13 @@ impl ShellApp {
             (geom_stable, bar_hwnd)
         };
         if geom_stable {
-            // Geom stable: do not SPI/AppBar every place_bar (was thrashing with Explorer).
-            const RECONCILE: Duration = Duration::from_secs(2);
+            // Quiet path: no SPI / AppBar / desktop reclaim / ABS nudge on a timer.
+            // Those caused periodic bar + window flashes. Geom-change path still does them.
+            const RECONCILE: Duration = Duration::from_secs(120);
             if self.last_work_area_reconcile.elapsed() >= RECONCILE {
                 self.last_work_area_reconcile = Instant::now();
-                // Explorer may re-show its bar after explorer.exe restart / Win11 nudge.
+                // Only hide if Explorer taskbar became visible again (no ABS nudge if already hid).
                 crate::explorer_bar::sync_with_setting(self.settings.hide_native_taskbar);
-                work_area::apply_for_bar_mode(
-                    bar_hwnd,
-                    monitor,
-                    bar_rect,
-                    self.settings.edge,
-                    self.settings.auto_hide,
-                );
                 if self.settings.declutter_shell_hosts {
                     let n = crate::slim_hosts::rehide_shellhost_surfaces();
                     if n > 0 {
@@ -3338,7 +3340,6 @@ impl ShellApp {
                     }
                 }
                 self.publish_bar_click_through(overflow);
-                crate::desktop::sync();
             }
             return;
         }
@@ -5219,6 +5220,9 @@ impl ShellApp {
                     || self.settings.window_accent_liteshell != next.window_accent_liteshell
                     || self.settings.window_accent_explorer != next.window_accent_explorer
                     || self.settings.window_accent_all != next.window_accent_all;
+                let classic_chrome_changed = self.settings.classic_frame_chrome
+                    != next.classic_frame_chrome
+                    || theme_changed;
                 let popout_opacity_changed =
                     (self.settings.popout_opacity - next.popout_opacity).abs() > f32::EPSILON;
                 // Only the look differs (opacity, colours, accent): nothing moves, so no
@@ -5233,6 +5237,7 @@ impl ShellApp {
                     probe.window_accent_liteshell = self.settings.window_accent_liteshell;
                     probe.window_accent_explorer = self.settings.window_accent_explorer;
                     probe.window_accent_all = self.settings.window_accent_all;
+                    probe.classic_frame_chrome = self.settings.classic_frame_chrome;
                     probe.bar_opacity = self.settings.bar_opacity;
                     probe.popout_opacity = self.settings.popout_opacity;
                     probe == self.settings
@@ -5285,6 +5290,9 @@ impl ShellApp {
                 }
                 if window_accent_changed {
                     crate::window_accent::configure(&self.settings);
+                }
+                if classic_chrome_changed {
+                    crate::classic_chrome::configure(&self.settings);
                 }
                 settings::save(&self.settings);
                 if !look_only {
@@ -5381,6 +5389,7 @@ impl ApplicationHandler<UserEvent> for ShellApp {
         self.attach_displays(event_loop);
         // N7 — startup sweep: accent border on our windows and the already open ones.
         crate::window_accent::configure(&self.settings);
+        crate::classic_chrome::configure(&self.settings);
         if std::mem::take(&mut self.pending_toggle) {
             self.toggle(event_loop);
         }
@@ -5715,6 +5724,7 @@ impl ApplicationHandler<UserEvent> for ShellApp {
         }
         self.extra_bars.clear();
         crate::window_accent::reset_all();
+        crate::classic_chrome::reset_all();
         work_area::restore();
         crate::explorer_bar::show_native_taskbars();
         logutil::error("winit event loop exiting");
@@ -10927,6 +10937,15 @@ fn paint_personalize_panel(
                             .changed();
                     });
                 });
+                appearance_changed |= ui
+                    .checkbox(
+                        &mut draft.classic_frame_chrome,
+                        loc::t(
+                            "Шапки класичних панелей",
+                            "Classic panel title bars",
+                        ),
+                    )
+                    .changed();
                 ui.horizontal(|ui| {
                     personalize_swatch(
                         ui,

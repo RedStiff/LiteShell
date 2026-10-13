@@ -60,6 +60,8 @@
 
 `cpl::dispatch(action)`: Classic запускає сам через `shell_ops::open_classic` (кожен `*.cpl` — лише як `%SystemRoot%\System32\rundll32.exe shell32.dll,Control_RunDLL <applet>[,<params>]`, бо голий ShellExecute `.cpl` на Win11 редіректить у Settings; виняток — аплети-сторінки `powercfg` / `ncpa` / `appwiz` / `firewall`: `Control_RunDLL` у sole-shell для них нічого не відкриває, тож вони йдуть у тонкий Explorer на `shell:::{CLSID}` сторінки (`cpl_folder_page`); запуск логується; для тонкого Explorer — `desktop::after_thin_explorer_launch`); сторінки LiteShell повертає як `NeedsUi(CplUiRequest::…)` — `cpl` не викликає `ui`. Якщо класичний запуск не вдався — `NeedsUi(ShowUnavailable { title, body })`. Вікно хабу статичне: тік годинника й repaint інших поверхонь його не перемальовують (`request_live_popouts`).
 
+**Шапки класичних діалогів** (`classic_frame_chrome`, default on): `DWMWA_CAPTION_COLOR` / `TEXT_COLOR` для вікон classic-хостів (`rundll32` / `mmc` / …) у колір панелі теми (`src/classic_chrome.rs`). Клієнт діалогу лишається системним.
+
 | Рядок (UA / EN) | Категорія | Дія |
 |---|---|---|
 | Звук / Sound | Обладнання / Hardware | `mmsys.cpl` |
