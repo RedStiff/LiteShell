@@ -300,6 +300,8 @@ pub fn apply_style(ctx: &egui::Context) {
     style.visuals.widgets.inactive.corner_radius = row_rounding();
     style.visuals.widgets.hovered.bg_fill = t.hover;
     style.visuals.widgets.hovered.corner_radius = row_rounding();
+    // Keep egui hover/active outline (expansion + bg_stroke from dark()/light()).
+    // Bar bands must leave room for it — see BAR_HOVER_OUTLINE_PAD in ui.rs.
     style.visuals.selection.bg_fill = t.selected;
     style.visuals.hyperlink_color = t.selected;
     // Do not set override_text_color — it flattens TextEdit hint to the same

@@ -264,6 +264,109 @@ impl Drop for ThumbPreview {
     }
 }
 
+/// Live previews inside a window of ours (the Alt+Tab tiles): DWM draws each thumbnail
+/// over the destination window's own content, at a rect in its client px.
+#[derive(Default)]
+pub struct ThumbGrid {
+    dest: isize,
+    /// (source hwnd, DWM thumbnail id, destination rect it was last given)
+    thumbs: Vec<(isize, isize, (i32, i32, i32, i32))>,
+}
+
+impl ThumbGrid {
+    /// `cells`: `(source hwnd, cell)` with the cell as `left, top, right, bottom` client px
+    /// of `dest`. A preview keeps its source's aspect, centred in the cell; thumbnails of
+    /// sources no longer listed are dropped.
+    pub fn sync(&mut self, dest: HWND, cells: &[(isize, (i32, i32, i32, i32))]) {
+        if self.dest != dest.0 as isize {
+            self.clear();
+            self.dest = dest.0 as isize;
+        }
+        let mut old = std::mem::take(&mut self.thumbs);
+        for &(hwnd, cell) in cells {
+            let Some(source) = resolve_preview_source(hwnd) else {
+                continue;
+            };
+            let (thumb, last) = match old.iter().position(|(src, ..)| *src == source) {
+                Some(at) => {
+                    let (_, thumb, rect) = old.swap_remove(at);
+                    (thumb, Some(rect))
+                }
+                None => {
+                    let src = HWND(source as *mut core::ffi::c_void);
+                    // A window DWM refuses keeps the tile's painted placeholder.
+                    let Ok(thumb) = (unsafe { DwmRegisterThumbnail(dest, src) }) else {
+                        continue;
+                    };
+                    (thumb, None)
+                }
+            };
+            let rect = fit_in_cell(unsafe { DwmQueryThumbnailSourceSize(thumb) }.ok(), cell);
+            if last != Some(rect) {
+                let props = DWM_THUMBNAIL_PROPERTIES {
+                    dwFlags: DWM_TNP_RECTDESTINATION
+                        | DWM_TNP_VISIBLE
+                        | DWM_TNP_OPACITY
+                        | DWM_TNP_SOURCECLIENTAREAONLY,
+                    rcDestination: RECT {
+                        left: rect.0,
+                        top: rect.1,
+                        right: rect.2,
+                        bottom: rect.3,
+                    },
+                    rcSource: RECT::default(),
+                    opacity: 255,
+                    fVisible: TRUE,
+                    fSourceClientAreaOnly: false.into(),
+                };
+                if let Err(err) = unsafe { DwmUpdateThumbnailProperties(thumb, &props) } {
+                    logutil::info(&format!("DwmUpdateThumbnailProperties: {err}"));
+                }
+            }
+            self.thumbs.push((source, thumb, rect));
+        }
+        for (_, thumb, _) in old {
+            unsafe {
+                let _ = DwmUnregisterThumbnail(thumb);
+            }
+        }
+    }
+
+    pub fn clear(&mut self) {
+        for (_, thumb, _) in self.thumbs.drain(..) {
+            unsafe {
+                let _ = DwmUnregisterThumbnail(thumb);
+            }
+        }
+    }
+}
+
+impl Drop for ThumbGrid {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+/// Rect of a `source`-sized picture in `cell` (`left, top, right, bottom`): aspect kept,
+/// never enlarged, centred. The whole cell when the source size is unknown.
+fn fit_in_cell(
+    source: Option<windows::Win32::Foundation::SIZE>,
+    cell: (i32, i32, i32, i32),
+) -> (i32, i32, i32, i32) {
+    let (cell_w, cell_h) = (cell.2 - cell.0, cell.3 - cell.1);
+    let Some(source) = source.filter(|s| s.cx > 0 && s.cy > 0 && cell_w > 0 && cell_h > 0) else {
+        return cell;
+    };
+    let scale = (cell_w as f32 / source.cx as f32)
+        .min(cell_h as f32 / source.cy as f32)
+        .min(1.0);
+    let width = ((source.cx as f32 * scale).round() as i32).clamp(1, cell_w);
+    let height = ((source.cy as f32 * scale).round() as i32).clamp(1, cell_h);
+    let left = cell.0 + (cell_w - width) / 2;
+    let top = cell.1 + (cell_h - height) / 2;
+    (left, top, left + width, top + height)
+}
+
 fn resolve_preview_source(hwnd: isize) -> Option<isize> {
     if hwnd == 0 {
         return None;
@@ -367,6 +470,23 @@ mod tests {
         assert!(w <= PREVIEW_MAX_W);
         assert!(h <= PREVIEW_MAX_H);
         assert!((w as f32 / h as f32 - 1920.0 / 1080.0).abs() < 0.05);
+    }
+
+    #[test]
+    fn fit_in_cell_centres_and_keeps_aspect() {
+        use windows::Win32::Foundation::SIZE;
+        let cell = (100, 50, 400, 250);
+        assert_eq!(
+            fit_in_cell(Some(SIZE { cx: 1920, cy: 1080 }), cell),
+            (100, 65, 400, 234)
+        );
+        // Smaller than the cell: native size, centred.
+        assert_eq!(
+            fit_in_cell(Some(SIZE { cx: 100, cy: 100 }), cell),
+            (200, 100, 300, 200)
+        );
+        assert_eq!(fit_in_cell(None, cell), cell);
+        assert_eq!(fit_in_cell(Some(SIZE { cx: 0, cy: 0 }), cell), cell);
     }
 
     #[test]

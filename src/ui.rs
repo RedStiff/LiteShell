@@ -117,10 +117,17 @@ const PERSONALIZE_HEIGHT_DIP: f32 = 820.0;
 const DISPLAY_WIDTH_DIP: f32 = 440.0;
 const DISPLAY_HEIGHT_DIP: f32 = 660.0;
 const RUN_WIDTH_DIP: f32 = 420.0;
+/// Alt+Tab overlay before its first showing; then it is the work area of the bar monitor.
 const SWITCHER_WIDTH_DIP: f32 = 720.0;
 const SWITCHER_HEIGHT_DIP: f32 = 220.0;
 const DESKS_OVERVIEW_WIDTH_DIP: f32 = 960.0;
-const DESKS_OVERVIEW_HEIGHT_DIP: f32 = 520.0;
+/// Columns plus the title bar.
+const DESKS_OVERVIEW_HEIGHT_DIP: f32 = 520.0 + popout_geom::CAPTION_DIP;
+/// Room of the "1/4" desk indicator beside the Task View button.
+const DESK_INDICATOR_DIP: f32 = 32.0;
+/// Space for egui widget hover/active frame: expansion(1) + stroke(1) + slack.
+/// Must stay ≥ style.visuals.clip_rect_margin so outlines are not clipped on the bar.
+const BAR_HOVER_OUTLINE_PAD: f32 = 3.0;
 const RUN_HEIGHT_DIP: f32 = 80.0;
 const RUN_HISTORY_MAX: usize = 12;
 const CPL_WIDTH_DIP: f32 = 480.0;
@@ -419,6 +426,8 @@ enum PopoutAnchor {
     /// Floating window (I1): centred on the primary work area when shown, then wherever
     /// the user drags it — never tied to the bar.
     Free,
+    /// Overlay over the whole work area of the bar monitor (Alt+Tab).
+    WorkArea,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -495,8 +504,10 @@ enum BarCmd {
     OpenTaskView,
     /// Switcher tile clicked.
     SwitcherPick(usize),
-    /// Desks overview: desk header clicked.
+    /// Desks overview: desk header or the empty part of its column clicked.
     DesksSwitch(usize),
+    DesksClose,
+    DesksDrag,
     /// Desks overview: a window tile clicked.
     DesksActivate { desk: usize, hwnd: isize },
     OpenNotificationCenter,
@@ -941,6 +952,8 @@ struct ShellApp {
     extra_bars: Vec<GlowSurface>,
     need_sync_extra_bars: bool,
     thumb_preview: Option<crate::thumb_preview::ThumbPreview>,
+    /// Live previews inside the Alt+Tab tiles.
+    switcher_thumbs: crate::thumb_preview::ThumbGrid,
     /// Hovered running task for delayed DWM thumbnail preview.
     thumb_hover: Option<(isize, Instant)>,
 }
@@ -1095,6 +1108,7 @@ impl ShellApp {
             extra_bars: Vec::new(),
             need_sync_extra_bars: false,
             thumb_preview: crate::thumb_preview::ThumbPreview::new(),
+            switcher_thumbs: crate::thumb_preview::ThumbGrid::default(),
             thumb_hover: None,
         };
         logutil::info(&format!(
@@ -1259,7 +1273,7 @@ impl ShellApp {
             "LiteShellSwitcher",
             SWITCHER_WIDTH_DIP,
             SWITCHER_HEIGHT_DIP,
-            PopoutAnchor::Free,
+            PopoutAnchor::WorkArea,
         );
         self.desks_win = self.make_popout(
             event_loop,
@@ -2790,10 +2804,11 @@ impl ShellApp {
             if let Some(pop) = self.popout(PopoutId::Switcher) {
                 pop.surface.window().request_redraw();
             }
-            self.refresh_switcher_preview();
             return;
         }
         self.task_nav = None;
+        // The hover preview of a bar tile would sit over the overlay.
+        self.clear_thumb_preview();
         let entries = switcher::entries_current_desk(&self.our_hwnds());
         if entries.is_empty() {
             return;
@@ -2804,33 +2819,33 @@ impl ShellApp {
         self.present_popout(PopoutId::Switcher, false, event_loop);
         if !self.popout_visible(PopoutId::Switcher) {
             self.switcher_open = false;
-            return;
         }
-        self.refresh_switcher_preview();
     }
 
-    fn refresh_switcher_preview(&mut self) {
-        let Some(entry) = self.switcher_entries.get(self.switcher_index) else {
-            self.clear_thumb_preview();
+    /// Live DWM previews into the tiles the switcher just painted.
+    fn sync_switcher_thumbs(&mut self, previews: &[(isize, Rect)]) {
+        let Some(pop) = self.popout(PopoutId::Switcher).filter(|pop| pop.visible) else {
             return;
         };
-        let Some(pop) = self.popout(PopoutId::Switcher) else {
+        let Some(hwnd) = pop.surface.hwnd() else {
             return;
         };
-        let Ok(pos) = pop.surface.window().outer_position() else {
-            return;
-        };
-        let size = pop.surface.window().outer_size();
-        let anchor = (
-            pos.x,
-            pos.y,
-            pos.x + size.width as i32,
-            pos.y + size.height as i32,
-        );
-        let edge = self.settings.edge;
-        if let Some(preview) = self.thumb_preview.as_mut() {
-            preview.show_group(&[entry.hwnd], anchor, edge);
-        }
+        let ppp = pop.surface.egui_glow.egui_ctx.pixels_per_point();
+        let cells: Vec<(isize, (i32, i32, i32, i32))> = previews
+            .iter()
+            .map(|(source, rect)| {
+                (
+                    *source,
+                    (
+                        (rect.min.x * ppp).round() as i32,
+                        (rect.min.y * ppp).round() as i32,
+                        (rect.max.x * ppp).round() as i32,
+                        (rect.max.y * ppp).round() as i32,
+                    ),
+                )
+            })
+            .collect();
+        self.switcher_thumbs.sync(hwnd, &cells);
     }
 
     fn switcher_commit(&mut self, event_loop: &ActiveEventLoop) {
@@ -3246,7 +3261,9 @@ impl ShellApp {
                 ));
             }
         }
-        if !self.popout(id).is_some_and(|pop| pop.anchor == PopoutAnchor::Free) {
+        if !self.popout(id).is_some_and(|pop| {
+            matches!(pop.anchor, PopoutAnchor::Free | PopoutAnchor::WorkArea)
+        }) {
             self.ensure_auto_hide_revealed();
         }
         if let Some(bar) = self.bar.as_ref() {
@@ -3285,6 +3302,7 @@ impl ShellApp {
         }
         if id == PopoutId::Switcher {
             self.switcher_open = false;
+            self.switcher_thumbs.clear();
         }
         if id == PopoutId::DesksOverview {
             self.desks_overview_open = false;
@@ -3333,6 +3351,9 @@ impl ShellApp {
         if anchor == PopoutAnchor::Free {
             return self.lock_free_popout_geom(id);
         }
+        if anchor == PopoutAnchor::WorkArea {
+            return self.lock_work_area_popout_geom(id);
+        }
         let (x, y, width, height, scale) = if matches!(
             id,
             PopoutId::Settings | PopoutId::WinX | PopoutId::TaskMenu
@@ -3368,6 +3389,31 @@ impl ShellApp {
         );
         pop.surface.enforce_locked_geom();
         Some((x, y, width, height, scale))
+    }
+
+    /// Overlay: the monitor of the bar less the bar strip, whatever the system work area is.
+    fn lock_work_area_popout_geom(&mut self, id: PopoutId) -> Option<(i32, i32, i32, i32, f32)> {
+        let (.., scale, monitor, bar) = bar_geom(&self.settings)?;
+        let mut area = monitor;
+        match self.settings.edge {
+            BarEdge::Bottom => area.bottom = area.bottom.min(bar.top),
+            BarEdge::Top => area.top = area.top.max(bar.bottom),
+            BarEdge::Left => area.left = area.left.max(bar.right),
+            BarEdge::Right => area.right = area.right.min(bar.left),
+        }
+        let (width, height) = (area.right - area.left, area.bottom - area.top);
+        if width <= 0 || height <= 0 {
+            return None;
+        }
+        let pop = self.popout_mut(id)?;
+        pop.width_dip = width as f32 / scale;
+        pop.height_dip = height as f32 / scale;
+        pop.surface.set_locked_geom(
+            PhysicalPosition::new(area.left, area.top),
+            PhysicalSize::new(width as u32, height as u32),
+        );
+        pop.surface.enforce_locked_geom();
+        Some((area.left, area.top, width, height, scale))
     }
 
     /// Floating window: centred once per showing, afterwards only its size follows the
@@ -3480,6 +3526,10 @@ impl ShellApp {
     fn fit_popout_to_content(&mut self, id: PopoutId, content: Vec2) {
         // The user's size, not the content's (M2).
         if user_resizable(id) || (content.x <= 1.0 && content.y <= 1.0) {
+            return;
+        }
+        // The overlay is the work area, whatever it holds.
+        if self.popout(id).is_some_and(|pop| pop.anchor == PopoutAnchor::WorkArea) {
             return;
         }
         let pad = f32::from(chrome::PAD_PANEL) * 2.0;
@@ -4478,6 +4528,7 @@ impl ShellApp {
             Vec::new()
         };
         let switcher_index = self.switcher_index;
+        let mut switcher_previews: Vec<(isize, Rect)> = Vec::new();
         let desks_entries = if id == PopoutId::DesksOverview {
             self.desks_entries.clone()
         } else {
@@ -4594,7 +4645,12 @@ impl ShellApp {
                                         }),
                                     PopoutId::Display => paint_display_panel(ui, &display),
                                     PopoutId::Switcher => {
-                                        paint_switcher_panel(ui, &switcher_entries, switcher_index)
+                                        paint_switcher_panel(
+                                            ui,
+                                            &switcher_entries,
+                                            switcher_index,
+                                            &mut switcher_previews,
+                                        )
                                     }
                                     PopoutId::DesksOverview => {
                                         paint_desks_overview(ui, &desks_entries, desk_now)
@@ -4659,6 +4715,9 @@ impl ShellApp {
             self.fit_popout_to_content(id, Vec2::new(want_w, want_h));
         } else {
             self.fit_popout_to_content(id, used);
+        }
+        if id == PopoutId::Switcher {
+            self.sync_switcher_thumbs(&switcher_previews);
         }
         self.apply_bar_cmd(event_loop, cmd);
     }
@@ -5348,6 +5407,8 @@ impl ShellApp {
                 self.hide_popout(PopoutId::DesksOverview, event_loop);
                 self.switch_desk(desk);
             }
+            BarCmd::DesksClose => self.hide_popout(PopoutId::DesksOverview, event_loop),
+            BarCmd::DesksDrag => self.start_popout_drag(PopoutId::DesksOverview),
             BarCmd::DesksActivate { desk, hwnd } => {
                 self.hide_popout(PopoutId::DesksOverview, event_loop);
                 if desk != crate::desks::current() {
@@ -7107,10 +7168,12 @@ fn paint_bar(
         .frame(
             Frame::new()
                 .fill(chrome::bar_body(settings.bar_opacity))
+                // Cross-axis pad keeps hover expansion+stroke inside the HWND;
+                // along-axis pad keeps launcher/cluster edges from clipping too.
                 .inner_margin(if edge.is_vertical() {
                     Margin {
-                        left: 0,
-                        right: 0,
+                        left: BAR_HOVER_OUTLINE_PAD as i8,
+                        right: BAR_HOVER_OUTLINE_PAD as i8,
                         top: 4,
                         bottom: 4,
                     }
@@ -7118,8 +7181,8 @@ fn paint_bar(
                     Margin {
                         left: 4,
                         right: 4,
-                        top: 0,
-                        bottom: 0,
+                        top: BAR_HOVER_OUTLINE_PAD as i8,
+                        bottom: BAR_HOVER_OUTLINE_PAD as i8,
                     }
                 }),
         )
@@ -7252,7 +7315,8 @@ fn launcher_side_buttons_dip(settings: &Settings) -> f32 {
         extra += tile;
     }
     if settings.show_task_view {
-        extra += tile;
+        // The button and the "1/4" desk indicator beside it.
+        extra += tile + DESK_INDICATOR_DIP;
     }
     extra
 }
@@ -7361,13 +7425,13 @@ fn paint_bar_horizontal(
     };
 
     ui.scope_builder(UiBuilder::new().max_rect(launcher_rect), |ui| {
-        ui.set_clip_rect(launcher_rect);
+        ui.set_clip_rect(launcher_rect.expand(BAR_HOVER_OUTLINE_PAD));
         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
             paint_launcher_buttons(ui, settings, cmd);
         });
     });
     ui.scope_builder(UiBuilder::new().max_rect(hotseat_rect), |ui| {
-        ui.set_clip_rect(hotseat_rect);
+        ui.set_clip_rect(hotseat_rect.expand(BAR_HOVER_OUTLINE_PAD));
         paint_slot_strip(
             ui,
             shown,
@@ -7383,7 +7447,7 @@ fn paint_bar_horizontal(
         );
     });
     ui.scope_builder(UiBuilder::new().max_rect(cluster_rect), |ui| {
-        ui.set_clip_rect(cluster_rect);
+        ui.set_clip_rect(cluster_rect.expand(BAR_HOVER_OUTLINE_PAD));
         ui.horizontal_centered(|ui| {
             paint_status_cluster(
                 ui,
@@ -7713,13 +7777,13 @@ fn paint_bar_vertical(
     };
 
     ui.scope_builder(UiBuilder::new().max_rect(launcher_rect), |ui| {
-        ui.set_clip_rect(launcher_rect);
+        ui.set_clip_rect(launcher_rect.expand(BAR_HOVER_OUTLINE_PAD));
         ui.with_layout(Layout::top_down(Align::Center), |ui| {
             paint_launcher_buttons(ui, settings, cmd);
         });
     });
     ui.scope_builder(UiBuilder::new().max_rect(hotseat_rect), |ui| {
-        ui.set_clip_rect(hotseat_rect);
+        ui.set_clip_rect(hotseat_rect.expand(BAR_HOVER_OUTLINE_PAD));
         paint_slot_strip(
             ui,
             shown,
@@ -7735,7 +7799,7 @@ fn paint_bar_vertical(
         );
     });
     ui.scope_builder(UiBuilder::new().max_rect(cluster_rect), |ui| {
-        ui.set_clip_rect(cluster_rect);
+        ui.set_clip_rect(cluster_rect.expand(BAR_HOVER_OUTLINE_PAD));
         ui.set_max_width(cluster_rect.width());
         ui.spacing_mut().item_spacing = Vec2::new(2.0, 4.0);
         ui.with_layout(Layout::top_down(Align::Center), |ui| {
@@ -10787,87 +10851,200 @@ fn save_run_history(list: &[String]) {
     }
 }
 
-/// Alt+Tab — a row of window tiles for the current desk; the selected one has a strong stroke.
+/// Alt+Tab — the current desk's windows as a grid of tiles centred on the overlay; the
+/// tiles shrink as their number grows. `previews` gets `(hwnd, rect)` of every tile's
+/// preview area: DWM draws the live thumbnail there, over what is painted here.
 fn paint_switcher_panel(
     ui: &mut egui::Ui,
     entries: &[switcher::SwitcherEntry],
     selected: usize,
+    previews: &mut Vec<(isize, Rect)>,
 ) -> BarCmd {
     let mut cmd = BarCmd::None;
-    ui.set_min_size(Vec2::new(
-        SWITCHER_WIDTH_DIP - f32::from(chrome::PAD_PANEL) * 2.0,
-        SWITCHER_HEIGHT_DIP - f32::from(chrome::PAD_PANEL) * 2.0,
-    ));
-    ui.label(
-        RichText::new(entries.get(selected).map_or("", |e| e.title.as_str()))
-            .color(chrome::text())
-            .size(15.0),
-    );
-    ui.add_space(8.0);
-    egui::ScrollArea::horizontal()
-        .id_salt("liteshell-switcher")
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                for (i, entry) in entries.iter().enumerate() {
-                    if paint_window_tile(ui, entry, i == selected, Vec2::new(120.0, 110.0)) {
-                        cmd = BarCmd::SwitcherPick(i);
-                    }
-                }
-            });
-        });
+    previews.clear();
+    let area = ui.available_rect_before_wrap();
+    ui.allocate_rect(area, Sense::hover());
+    let gap = switcher::GRID_GAP_DIP;
+    let (cols, rows, tile) = switcher::fit_grid(entries.len(), (area.width(), area.height()));
+    let cols = cols.max(1);
+    let tile = Vec2::new(tile.0, tile.1);
+    let grid_h = rows as f32 * tile.y + gap * rows.saturating_sub(1) as f32;
+    let top = (area.center().y - grid_h / 2.0).max(area.top());
+    for (i, entry) in entries.iter().enumerate() {
+        let row = i / cols;
+        // A short last row is centred like the full ones.
+        let in_row = if row + 1 == rows {
+            entries.len() - row * cols
+        } else {
+            cols
+        };
+        let row_w = in_row as f32 * tile.x + gap * in_row.saturating_sub(1) as f32;
+        let rect = Rect::from_min_size(
+            Pos2::new(
+                area.center().x - row_w / 2.0 + (i % cols) as f32 * (tile.x + gap),
+                top + row as f32 * (tile.y + gap),
+            ),
+            tile,
+        );
+        let (clicked, preview) = paint_switcher_tile(ui, rect, i, entry, i == selected);
+        if clicked {
+            cmd = BarCmd::SwitcherPick(i);
+        }
+        // More windows than the overlay holds: no thumbnail outside it.
+        if area.contains_rect(preview) {
+            previews.push((entry.hwnd, preview));
+        }
+    }
     cmd
 }
 
-/// Win+Tab — one column per desk: the header switches desk, a tile activates its window.
+/// One switcher tile at `rect`: `(clicked, preview area)`. The title sits under the preview.
+fn paint_switcher_tile(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    index: usize,
+    entry: &switcher::SwitcherEntry,
+    selected: bool,
+) -> (bool, Rect) {
+    const PAD: f32 = 6.0;
+    let response = ui.interact(
+        rect,
+        ui.id().with(("liteshell-switcher-tile", index)),
+        Sense::click(),
+    );
+    let fill = if selected || response.hovered() {
+        chrome::elevated()
+    } else {
+        chrome::panel()
+    };
+    let stroke = if selected {
+        egui::Stroke::new(2.5_f32, chrome::COLOR_SELECTED)
+    } else {
+        egui::Stroke::new(1.0_f32, chrome::muted())
+    };
+    let painter = ui.painter();
+    painter.rect(
+        rect,
+        chrome::pill_rounding(),
+        fill,
+        stroke,
+        egui::StrokeKind::Inside,
+    );
+    let preview = Rect::from_min_max(
+        rect.min + Vec2::splat(PAD),
+        Pos2::new(rect.right() - PAD, rect.bottom() - switcher::TILE_TITLE_DIP),
+    );
+    // Shows only when DWM has no thumbnail for the window.
+    let exe = std::path::Path::new(&entry.exe)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    let exe = truncated_galley(painter, exe, 13.0, chrome::muted(), preview.width());
+    painter.galley(preview.center() - exe.size() / 2.0, exe, chrome::muted());
+    let title = truncated_galley(
+        painter,
+        &entry.title,
+        13.0,
+        chrome::text(),
+        rect.width() - PAD * 2.0,
+    );
+    let strip = Rect::from_min_max(Pos2::new(rect.left(), preview.bottom()), rect.max);
+    painter.galley(strip.center() - title.size() / 2.0, title, chrome::text());
+    (response.clicked(), preview)
+}
+
+/// `text` on one line, cut with an ellipsis at `width`.
+fn truncated_galley(
+    painter: &egui::Painter,
+    text: &str,
+    size: f32,
+    color: Color32,
+    width: f32,
+) -> Arc<egui::Galley> {
+    let mut job = LayoutJob::simple_singleline(text.to_owned(), FontId::proportional(size), color);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(width.max(0.0));
+    painter.layout_job(job)
+}
+
+/// Win+Tab — a floating window with one column per desk: the header or the empty part of
+/// a column switches to the desk, a tile activates its window.
 fn paint_desks_overview(
     ui: &mut egui::Ui,
     desks: &[Vec<switcher::SwitcherEntry>],
     current: usize,
 ) -> BarCmd {
+    const GAP: f32 = 8.0;
     let mut cmd = BarCmd::None;
-    ui.set_min_size(Vec2::new(
-        DESKS_OVERVIEW_WIDTH_DIP - f32::from(chrome::PAD_PANEL) * 2.0,
-        DESKS_OVERVIEW_HEIGHT_DIP - f32::from(chrome::PAD_PANEL) * 2.0,
-    ));
-    let col_w = (ui.available_width() / desks.len().max(1) as f32 - 8.0).max(120.0);
-    ui.horizontal_top(|ui| {
-        for (desk, entries) in desks.iter().enumerate() {
-            ui.allocate_ui_with_layout(
-                Vec2::new(col_w, ui.available_height()),
-                egui::Layout::top_down(egui::Align::Min),
-                |ui| {
-                    let head = RichText::new(format!("{} {}", loc::t("Стіл", "Desk"), desk + 1))
-                        .color(chrome::text())
-                        .size(15.0)
-                        .strong();
-                    let mut button = egui::Button::new(head)
-                        .fill(chrome::elevated())
-                        .min_size(Vec2::new(col_w, 30.0));
-                    if desk == current {
-                        button = button.stroke(egui::Stroke::new(2.0, chrome::COLOR_SELECTED));
-                    }
-                    if ui.add(button).clicked() {
-                        cmd = BarCmd::DesksSwitch(desk);
-                    }
-                    ui.add_space(6.0);
-                    egui::ScrollArea::vertical()
-                        .id_salt(("liteshell-desk", desk))
-                        .show(ui, |ui| {
-                            for entry in entries {
-                                if paint_window_tile(ui, entry, false, Vec2::new(col_w - 8.0, 44.0))
-                                {
-                                    cmd = BarCmd::DesksActivate {
-                                        desk,
-                                        hwnd: entry.hwnd,
-                                    };
-                                }
-                                ui.add_space(4.0);
-                            }
-                        });
-                },
+    ui.set_width(ui.available_width());
+    match floating_header(ui, loc::t("Робочі столи", "Desks")) {
+        FloatingHeader::Close => cmd = BarCmd::DesksClose,
+        FloatingHeader::Drag => cmd = BarCmd::DesksDrag,
+        FloatingHeader::None => {}
+    }
+    let body_h = floating_body_height(ui, DESKS_OVERVIEW_HEIGHT_DIP);
+    let (body, _) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), body_h), Sense::hover());
+    let count = desks.len().max(1) as f32;
+    let col_w = ((body.width() - GAP * (count - 1.0)) / count).max(120.0);
+    for (desk, entries) in desks.iter().enumerate() {
+        let column = Rect::from_min_size(
+            Pos2::new(body.left() + desk as f32 * (col_w + GAP), body.top()),
+            Vec2::new(col_w, body.height()),
+        );
+        // Under the header and the tiles: they take their own clicks, the rest of the
+        // column is the desk's.
+        let background = ui.interact(
+            column,
+            ui.id().with(("liteshell-desk-column", desk)),
+            Sense::click(),
+        );
+        if background.hovered() {
+            ui.painter().rect_filled(
+                column,
+                chrome::pill_rounding(),
+                chrome::elevated().gamma_multiply(0.5),
             );
         }
-    });
+        if background.clicked() {
+            cmd = BarCmd::DesksSwitch(desk);
+        }
+        ui.scope_builder(
+            UiBuilder::new()
+                .max_rect(column)
+                .layout(Layout::top_down(Align::Min)),
+            |ui| {
+                ui.set_clip_rect(column.intersect(ui.clip_rect()));
+                let head = RichText::new(format!("{} {}", loc::t("Стіл", "Desk"), desk + 1))
+                    .color(chrome::text())
+                    .size(15.0)
+                    .strong();
+                let mut button = egui::Button::new(head)
+                    .fill(chrome::elevated())
+                    .min_size(Vec2::new(col_w, 30.0));
+                if desk == current {
+                    button = button.stroke(egui::Stroke::new(2.0, chrome::COLOR_SELECTED));
+                }
+                if ui.add(button).clicked() {
+                    cmd = BarCmd::DesksSwitch(desk);
+                }
+                ui.add_space(6.0);
+                egui::ScrollArea::vertical()
+                    .id_salt(("liteshell-desk", desk))
+                    .show(ui, |ui| {
+                        for entry in entries {
+                            let size = Vec2::new(ui.available_width(), 44.0);
+                            if paint_window_tile(ui, entry, false, size) {
+                                cmd = BarCmd::DesksActivate {
+                                    desk,
+                                    hwnd: entry.hwnd,
+                                };
+                            }
+                            ui.add_space(4.0);
+                        }
+                    });
+            },
+        );
+    }
     cmd
 }
 
@@ -10901,20 +11078,13 @@ fn paint_window_tile(
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("");
-    painter.text(
-        rect.left_top() + Vec2::new(8.0, 6.0),
-        egui::Align2::LEFT_TOP,
-        exe,
-        egui::FontId::proportional(11.0),
-        chrome::muted(),
-    );
-    let max_chars = if size.x > 200.0 { 40 } else { 14 };
-    let title: String = entry.title.chars().take(max_chars).collect();
-    painter.text(
-        rect.left_bottom() + Vec2::new(8.0, -6.0),
-        egui::Align2::LEFT_BOTTOM,
+    let text_w = rect.width() - 16.0;
+    let exe = truncated_galley(painter, exe, 11.0, chrome::muted(), text_w);
+    painter.galley(rect.left_top() + Vec2::new(8.0, 6.0), exe, chrome::muted());
+    let title = truncated_galley(painter, &entry.title, 13.0, chrome::text(), text_w);
+    painter.galley(
+        rect.left_bottom() + Vec2::new(8.0, -6.0 - title.size().y),
         title,
-        egui::FontId::proportional(13.0),
         chrome::text(),
     );
     response.clicked()
