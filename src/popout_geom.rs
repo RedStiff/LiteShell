@@ -86,6 +86,8 @@ pub struct PopoutSizes {
     pub files_size: Option<[f32; 2]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub personalize_size: Option<[f32; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpl_size: Option<[f32; 2]>,
 }
 
 /// Size to open a window with: the saved one inside `limits` (`min_w, min_h, max_w, max_h`),
@@ -217,6 +219,7 @@ mod tests {
         let sizes = PopoutSizes {
             files_size: None,
             personalize_size: Some([640.0, 900.0]),
+            cpl_size: None,
         };
         let json = serde_json::to_string(&sizes).unwrap();
         assert!(!json.contains("files_size"));

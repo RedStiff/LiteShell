@@ -27,7 +27,7 @@
 
 ### Положення (`edge`) + якір popout
 
-| Edge | Бар | Start / Settings / CPL | Wi-Fi / Vol / BT / overflow |
+| Edge | Бар | Start / Settings | Wi-Fi / Vol / BT / overflow |
 |---|---|---|---|
 | `bottom` | низ, 48 DIP висота | над баром, ліво | над баром, право |
 | `top` | верх, 48 DIP | під баром, ліво | під баром, право |
@@ -52,51 +52,42 @@
 
 ## Шар C — хаб Control Panel
 
-Не клонувати діалоги. Категорії → `control.exe /name <canonical>`. Власні сторінки лише Taskbar/мережа/звук LiteShell.
+Не клонувати діалоги. Модель — `cpl::CplAction`: рядок хабу або сторінка LiteShell, або класичний Win32-аплет (`*.cpl`, `*.msc`, shell-папка). `control.exe /name Microsoft.*` не використовується: у sole-shell більшість таких імен лише редіректять у `ms-settings:` і нічого не відкривають.
 
-| Canonical | Категорія | Статус |
+**Вікно** — Free (як Files / Персоналізація), не flyout бару: `LiteShellControlPanel`, `make_resizable_popout`, центрується при показі, тягнеться за заголовок, ✕ або Esc закриває; розмір — `cpl_size` у `popouts.json` (межі 360×320 … 1200×1600 DIP, типово 480×640). Не входить у `DISMISSIBLE_POPOUTS` і `hide_other_popouts` — клік повз або інший flyout його не ховає. `BarCmd::OpenControlPanel` → `open_control_panel` (показати або підняти, без toggle); меню «Налаштування оболонки» при цьому закривається.
+
+`paint_cpl_panel`: `floating_header` + категорії / рядки з `cpl::categories()` / `cpl::items()` (локалізовані `title()` / `category()`); клік → `BarCmd::LaunchCplAction(item.action())` → `run_cpl_action`: Персоналізація → `open_personalize(Look)`, Дисплей → `open_display`, Панель завдань → `open_personalize(Taskbar)`, `ShowUnavailable` → `shell_ops::info_owned` (власник — вікно хабу).
+
+`cpl::dispatch(action)`: Classic запускає сам через `shell_ops::open_classic` (кожен `*.cpl` — лише як `%SystemRoot%\System32\rundll32.exe shell32.dll,Control_RunDLL <applet>[,<params>]`, бо голий ShellExecute `.cpl` на Win11 редіректить у Settings; виняток — аплети-сторінки `powercfg` / `ncpa` / `appwiz` / `firewall`: `Control_RunDLL` у sole-shell для них нічого не відкриває, тож вони йдуть у тонкий Explorer на `shell:::{CLSID}` сторінки (`cpl_folder_page`); запуск логується; для тонкого Explorer — `desktop::after_thin_explorer_launch`); сторінки LiteShell повертає як `NeedsUi(CplUiRequest::…)` — `cpl` не викликає `ui`. Якщо класичний запуск не вдався — `NeedsUi(ShowUnavailable { title, body })`. Вікно хабу статичне: тік годинника й repaint інших поверхонь його не перемальовують (`request_live_popouts`).
+
+| Рядок (UA / EN) | Категорія | Дія |
 |---|---|---|
-| Microsoft.PowerOptions | Hardware | launch |
-| Microsoft.DevicesAndPrinters | Hardware | launch |
-| Microsoft.DeviceManager | Hardware | launch |
-| Microsoft.Sound | Hardware | launch (звук ще popout) |
-| Microsoft.Keyboard | Hardware | launch |
-| Microsoft.Mouse | Hardware | launch |
-| Microsoft.Display | Appearance | launch |
-| Microsoft.Personalization | Appearance | launch |
-| Microsoft.Fonts | Appearance | launch |
-| Microsoft.Taskbar | Appearance | native settings HWND |
-| Microsoft.NetworkAndSharingCenter | Network | launch |
-| Microsoft.InternetOptions | Network | launch |
-| Microsoft.WindowsFirewall | Network | launch |
-| Microsoft.DateAndTime | Clock | launch |
-| Microsoft.RegionAndLanguage | Clock | launch |
-| Microsoft.UserAccounts | Accounts | launch |
-| Microsoft.CredentialManager | Accounts | launch |
-| Microsoft.ProgramsAndFeatures | Programs | launch |
-| Microsoft.DefaultPrograms | Programs | launch |
-| Microsoft.AutoPlay | Programs | launch |
-| Microsoft.BitLockerDriveEncryption | System | launch |
-| Microsoft.System | System | launch |
-| Microsoft.AdministrativeTools | System | launch |
-| Microsoft.BackupAndRestore | System | launch |
-| Microsoft.Recovery | System | launch |
-| Microsoft.Troubleshooting | System | launch |
-| Microsoft.EaseOfAccessCenter | Ease | launch |
-| Microsoft.SpeechRecognition | Ease | launch |
-| Microsoft.WindowsUpdate | Update | launch |
-| Microsoft.WindowsDefender | Security | launch |
-| Microsoft.ActionCenter | Security | launch |
-| Microsoft.StorageSpaces | System | launch |
-| Microsoft.SyncCenter | Network | launch |
-| Microsoft.ColorManagement | Appearance | launch |
-| Microsoft.FolderOptions | Programs | launch |
-| Microsoft.IndexingOptions | Programs | launch |
-| Microsoft.NotificationAreaIcons | Appearance | launch |
-| Microsoft.Taskbar | Appearance | launch (+ native LiteShell Settings) |
-| Microsoft.WorkFolders | Network | launch |
+| Звук / Sound | Обладнання / Hardware | `mmsys.cpl` |
+| Електроживлення / Power Options | Обладнання | `powercfg.cpl` |
+| Клавіатура / Keyboard | Обладнання | `main.cpl,@1` |
+| Миша / Mouse | Обладнання | `main.cpl` |
+| Диспетчер пристроїв / Device Manager | Обладнання | `devmgmt.msc` |
+| Пристрої та принтери / Devices and Printers | Обладнання | `shell:PrintersFolder` (тонкий Explorer) |
+| Персоналізація / Personalization | Оформлення / Appearance | LiteShell: `OpenPersonalize` |
+| Дисплей / Display | Оформлення | LiteShell: `OpenDisplay` |
+| Панель завдань / Taskbar | Оформлення | LiteShell: `OpenTaskbarSettings` (Персоналізація → вкладка «Панель завдань») |
+| Шрифти / Fonts | Оформлення | `shell:Fonts` (тонкий Explorer) |
+| Керування кольором / Color Management | Оформлення | `colorcpl.exe` |
+| Мережеві підключення / Network Connections | Мережа / Network | `ncpa.cpl` |
+| Властивості браузера / Internet Options | Мережа | `inetcpl.cpl` |
+| Брандмауер Windows / Windows Firewall | Мережа | `firewall.cpl`, запасний `wf.msc` |
+| Дата й час / Date and Time | Годинник і регіон / Clock and Region | `timedate.cpl` |
+| Регіон / Region | Годинник і регіон | `intl.cpl` |
+| Облікові записи користувачів / User Accounts | Облікові записи / Accounts | `netplwiz.exe` |
+| Диспетчер облікових даних / Credential Manager | Облікові записи | `rundll32.exe keymgr.dll,KRShowKeyMgr` |
+| Програми та компоненти / Programs and Features | Програми / Programs | `appwiz.cpl` |
+| Програми за замовчуванням / Default Programs | Програми | `appwiz.cpl,,3`, запасний `computerdefaults.exe` |
+| Система / System | Система / System | `msinfo32.exe` |
+| Перегляд подій / Event Viewer | Система | `eventvwr.msc` |
+| Служби / Services | Система | `services.msc` |
+| Керування комп'ютером / Computer Management | Система | `compmgmt.msc` |
 
-Запуск: `control.exe /name Microsoft.PowerOptions` (див. Learn). Не `SC_TASKLIST`.
+Прибрано зі списку (лише редірект у Settings): Folder Options, Indexing Options, Sync Center, Work Folders, BitLocker, Backup and Restore, Recovery, Troubleshooting, Storage Spaces, Ease of Access, Speech Recognition, Windows Update, Windows Security, Security and Maintenance, Notification Area Icons, AutoPlay. «Адміністрування» (`shell:Administrative Tools` відкривав Explorer) замінено окремими консолями.
 
 ## Поза скоупом (шар A)
 

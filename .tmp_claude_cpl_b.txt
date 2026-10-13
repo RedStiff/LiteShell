@@ -1,0 +1,19 @@
+You are in d:\Projects\LiteShell (sole-shell, UA). No commit. Ship code. End PDB_EXIT=0|1.
+
+## OWN FILES ONLY
+- src/shell_ops.rs
+- src/taskbar.rs ONLY if you need a tiny open_cmd helper already almost there
+Do NOT edit ui.rs, cpl.rs, personalization.rs.
+
+## Task A — chrome info dialog
+Add `info_owned(owner, message, title)` — same frameless LiteShell chrome as `confirm_owned` / `prompt_text_owned`, but a single OK button (Enter/Esc dismiss). Use for “cannot open in sole-shell” instead of MessageBoxW.
+
+Replace every `MessageBoxW` in shell_ops.rs (settings fail, packaged app fail, etc.) with `info_owned(None, …)` using existing UA/EN loc::wide strings (convert to &str via loc::t/owned as appropriate).
+
+## Task B — classic launch helper (if missing)
+If useful for CPL later, add something like:
+`pub fn open_classic(file: &str, params: Option<&str>, thin_explorer: bool) -> bool`
+wrapping `taskbar::open_cmd_checked` + `desktop::after_thin_explorer_launch` when thin.
+Keep thin-explorer cleanup. Do not change personalization/display open paths behavior except MessageBox→info.
+
+`cargo check` + relevant tests. No release activate.

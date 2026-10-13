@@ -31,7 +31,7 @@
 4. Flyout, TOPMOST, hide/show, focus, EventLoopProxy — `egui-winit-menu`.
 5. Кольори/радіуси/шрифт панелі — `shell-chrome` + `src/chrome.rs`. Макет Chrome OS Flex, позначка Пуск, дата — [ui-appearance.md](./ui-appearance.md).
 6. Піни / tray / Wi-Fi / BT / volume — `shell-chrome` + `src/pins.rs`, `src/tray.rs`, `src/status.rs`, `src/audio.rs`.
-7. Edge бару, SPI_SETWORKAREA, хаб CPL — [control-surface.md](./control-surface.md) + `src/settings.rs`, `src/work_area.rs`, `src/cpl.rs`.
+7. Edge бару, SPI_SETWORKAREA, хаб CPL (Free-вікно `LiteShellControlPanel`, `cpl_size` у `popouts.json`, `CplAction` → `run_cpl_action`) — [control-surface.md](./control-surface.md) + `src/settings.rs`, `src/work_area.rs`, `src/cpl.rs`, `src/ui.rs` (`open_control_panel`, `paint_cpl_panel`).
 8. Заміна `explorer.exe` / Winlogon Shell / slim-хости — [liteshell-plan.md](./liteshell-plan.md) фази B0–B5; B0 baseline/panic — [shell-replace-b0.md](./shell-replace-b0.md); #34 NIM — B2 після B1.
 9. `fallback-net10-winforms` — лише якщо Rust об’єктивно блокує COM/hook/DPI; не як паралельний стек.
 

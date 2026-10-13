@@ -38,11 +38,15 @@ pub fn label(item: &WinXItem) -> &'static str {
 pub fn launch(id: &str) {
     match id {
         "apps" => taskbar::open_uri("ms-settings:appsfeatures"),
-        "powercfg" => taskbar::open_uri("powercfg.cpl"),
+        "powercfg" => {
+            crate::shell_ops::open_classic("powercfg.cpl", None, false);
+        }
         "eventvwr" => taskbar::open_uri("eventvwr.msc"),
         "system" => crate::shell_ops::open_system_settings(),
         "devmgmt" => taskbar::open_uri("devmgmt.msc"),
-        "ncpa" => taskbar::open_uri("ncpa.cpl"),
+        "ncpa" => {
+            crate::shell_ops::open_classic("ncpa.cpl", None, false);
+        }
         "diskmgmt" => taskbar::open_uri("diskmgmt.msc"),
         "compmgmt" => taskbar::open_uri("compmgmt.msc"),
         "terminal" => {

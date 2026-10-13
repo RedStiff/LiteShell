@@ -54,7 +54,8 @@ static INSTANCE_MUTEX: OnceLock<isize> = OnceLock::new();
 
 fn main() {
     if !acquire_single_instance() {
-        return;
+        // A second host must not relaunch us every 2 s (busy cursor, log spam).
+        std::process::exit(shell_swap::EXIT_ALREADY_RUNNING);
     }
 
     logutil::init();

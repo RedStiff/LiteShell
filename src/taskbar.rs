@@ -459,18 +459,6 @@ pub fn expand_env_path(raw: &str) -> String {
     expand_env(raw)
 }
 
-pub fn open_control(canonical: &str) {
-    let params = format!("/name {canonical}");
-    let _ = shell_execute(
-        "open",
-        "control.exe",
-        Some(&params),
-        "control.exe",
-        SW_SHOWNORMAL.0,
-        false,
-    );
-}
-
 pub fn open_cmd(file: &str, params: &str) {
     let _ = shell_execute("open", file, Some(params), "open cmd", SW_SHOWNORMAL.0, false);
 }

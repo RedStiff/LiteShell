@@ -1,0 +1,26 @@
+CLAUDE_SESSION=63173e7f-1184-4cce-b40e-c44cee8e2145
+CLAUDE_NAME=LiteShell color picker
+`ChooseColorW` is gone: ┬л╨Ж╨╜╤И╨╕╨╣тАж┬╗ / ┬л╨Ж╨╜╤И╨╕╨╣ ╨║╨╛╨╗╤Ц╤АтАж┬╗ now opens an in-app picker inside the Personalize window. `cargo check` passes and the two new unit tests (hex parsing, palette grid) pass; the picker itself has not been run on screen, since the shell was not rebuilt or activated.
+
+**What the picker does**
+- It takes over the Personalize window in place of its pages, the same way the wallpaper picker does, with the title naming the target (background / panel / accent).
+- It shows a before/after preview, a 12├Ч6 palette (grey ramp plus five hue rows) that sizes to the window width, a ┬л╨Э╨╡╤Й╨╛╨┤╨░╨▓╨╜╤Ц┬╗ row kept for the session, R/G/B sliders and a hex field (`#RRGGBB` or `#RGB`).
+- ┬лOK┬╗ or Enter applies the colour; ┬л╨б╨║╨░╤Б╤Г╨▓╨░╤В╨╕┬╗ or Esc returns to the pages without closing the window.
+- The colour is applied only on OK, as with the old dialog тАФ there is no live preview on the desktop or bar while dragging.
+
+**Changes**
+- `src/personalization.rs`: `pick_color` and the `ChooseColorW` imports are removed; `ColorPicker`, `ColorPickerCmd`, `paint_color_picker`, `hex_of`, `parse_hex` and `palette` are added.
+- `src/ui.rs` (Personalize flow only):
+  - `picker_open: bool` became `color_picker: Option<(ColorTarget, ColorPicker)>`.
+  - `open_color_picker` now just sets that state, with no worker thread.
+  - `UserEvent::ColorPicked` is removed; its body moved to `apply_picked_color`.
+  - The popout Esc handling and `paint_personalize_panel` each got one small hook.
+- The ┬л╨Р╨║╤Ж╨╡╨╜╤В Windows┬╗ selection path is untouched, and nothing in the Control Panel code was edited.
+- The `Win32_UI_Controls_Dialogs` feature is still listed in `Cargo.toml`; nothing in `src` uses it now, so it can be dropped.
+
+The remaining `cargo check` warnings are all in `src/cpl.rs` and `src/taskbar.rs` (the other agent's area).
+
+**Smoke note:** Personalize тЖТ ┬л╨Ж╨╜╤И╨╕╨╣тАж┬╗ (panel, edge accent, or ┬л╨Ж╨╜╤И╨╕╨╣ ╨║╨╛╨╗╤Ц╤АтАж┬╗ for the background) тЖТ the picker appears in the window, no system colour dialog; OK applies, Esc goes back.
+
+PDB_EXIT=0
+CLAUDE_EXIT=0

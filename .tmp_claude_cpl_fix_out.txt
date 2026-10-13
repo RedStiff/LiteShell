@@ -1,0 +1,24 @@
+CLAUDE_SESSION=7856a184-9940-443d-b816-ea7cdeddcb47
+CLAUDE_NAME=LiteShell CPL fix applets
+Shipped and activated, but the smoke is not fully green: Default Programs still opens nothing, and I could not click the hub or watch the Control Panel window myself.
+
+**What I checked:** 225 tests pass, the release build is live under a single `wscript` host, and I ran each applet's command line directly and looked for the window it opens.
+
+## 1. Applets
+- **Open as classic dialogs via `rundll32 тАж Control_RunDLL`:** Sound, Keyboard (`main.cpl,@1`), Mouse, Internet Options, Date/Time, Region. Credential Manager is unchanged apart from the full `rundll32` path.
+- **Rerouted, because your prescribed command opens nothing here:** Power, Network Connections, Programs and Features and Firewall give no window via `Control_RunDLL` under sole-shell. They now open their classic Control Panel page in a thin Explorer window (`shell:::{CLSID}`), which did show a window for all four.
+- **Default Programs is still dead:** `appwiz.cpl,,3` and `computerdefaults.exe` (wired as you specified) both show no window on 26200, and so do `control /name` and the CLSID page. The fallback only fires if the launch itself fails, so the row silently does nothing. I'd remove the row; say if you want that.
+
+All routing lives in `shell_ops::open_classic`, which logs what it launched. The Win+X Power and Network entries and the Settings fallbacks go through it too. The old log confirms the original failure: bare `.cpl` returned "no association" (0x80070483).
+
+## 2. ╨Р╨┤╨╝╤Ц╨╜╤Ц╤Б╤В╤А╤Г╨▓╨░╨╜╨╜╤П
+The row is gone. In its place are Event Viewer (`eventvwr.msc`), Services (`services.msc`) and Computer Management (`compmgmt.msc`); all three opened MMC windows.
+
+## 3. Spinner and repaint
+- **Spinner cause:** two `wscript` hosts were running. The duplicate relaunched `liteshell.exe` every 2 s, which exited as "another instance is already running", flashing the busy cursor. A duplicate now exits with code 43 and its host quits; I started a second host to confirm (it exited, one log line, no loop).
+- **Repaint:** the hub was redrawn on every clock tick and whenever any other surface (e.g. the bar) asked for a repaint. It now repaints only for its own input. There was no spinner widget or animation in `paint_cpl_panel`, and fit is already skipped for resizable windows.
+
+I added the duplicate-host case to `docs/dev-shell-activate.md` and updated `docs/control-surface.md`. Nothing is committed.
+
+PDB_EXIT=1
+CLAUDE_EXIT=0

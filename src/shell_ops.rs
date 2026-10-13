@@ -21,8 +21,9 @@ use windows::Win32::System::Com::{
     COINIT_APARTMENTTHREADED,
 };
 use windows::Win32::Graphics::Gdi::{
-    CreateFontIndirectW, CreateSolidBrush, DeleteObject, GetMonitorInfoW, MonitorFromPoint,
-    SetBkColor, SetBkMode, SetTextColor, DEFAULT_CHARSET, HBRUSH, HDC, HGDIOBJ, LOGFONTW,
+    CreateFontIndirectW, CreateSolidBrush, DeleteObject, DrawTextW, GetDC, GetMonitorInfoW,
+    MonitorFromPoint, ReleaseDC, SelectObject, SetBkColor, SetBkMode, SetTextColor, DEFAULT_CHARSET,
+    DT_CALCRECT, DT_EDITCONTROL, DT_NOPREFIX, DT_WORDBREAK, HBRUSH, HDC, HGDIOBJ, LOGFONTW,
     MONITORINFO, MONITOR_DEFAULTTOPRIMARY, TRANSPARENT,
 };
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForSystem};
@@ -39,10 +40,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreatePopupMenu, CreateWindowExW, DefWindowProcW, DeleteMenu, DestroyMenu, DestroyWindow,
     DispatchMessageW, GetCursorPos, GetDlgItem, GetMenuItemCount, GetMenuItemID, GetMenuStringW,
     GetMessageW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, IsDialogMessageW, IsWindow,
-    LoadCursorW, MessageBoxW, PostQuitMessage, RegisterClassW, SendMessageW, SetForegroundWindow,
+    LoadCursorW, PostQuitMessage, RegisterClassW, SendMessageW, SetForegroundWindow,
     SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, BS_DEFPUSHBUTTON, BS_PUSHBUTTON,
-    CS_DBLCLKS, ES_AUTOHSCROLL, HMENU, IDC_ARROW, MB_ICONINFORMATION,
-    MB_OK, MB_SETFOREGROUND, MF_BYPOSITION, MSG, SWP_NOACTIVATE, SWP_NOSIZE,
+    CS_DBLCLKS, ES_AUTOHSCROLL, HMENU, IDC_ARROW, MF_BYPOSITION, MSG, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE,
     SWP_NOZORDER, SW_SHOW, SW_SHOWNORMAL, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
     WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLOREDIT,
     WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM, WM_INITMENUPOPUP, WM_MEASUREITEM, WM_MENUCHAR,
@@ -297,12 +298,79 @@ fn classic_fallback(page: &str) -> Option<(&'static str, Option<&'static str>, b
     })
 }
 
+const RUNDLL32: &str = r"%SystemRoot%\System32\rundll32.exe";
+
+/// Applets that are Control Panel folder pages, not dialogs. `Control_RunDLL` only asks the
+/// shell's Explorer to browse to them, and sole-shell runs none — nothing opens (checked on
+/// 26200). Each gets its own thin `explorer.exe` window on the page instead.
+fn cpl_folder_page(file: &str) -> Option<&'static str> {
+    const PAGES: [(&str, &str); 4] = [
+        ("powercfg.cpl", "shell:::{025A5937-A6BE-4686-A844-36FE4BEC8B6D}"),
+        ("ncpa.cpl", "shell:::{7007ACC7-3202-11D1-AAD2-00805FC1270E}"),
+        ("appwiz.cpl", "shell:::{7B81BE6A-CE2B-4676-A29E-EB907A5126C5}"),
+        ("firewall.cpl", "shell:::{4026492F-2F69-46B8-B9BF-5654FC07E423}"),
+    ];
+    PAGES
+        .iter()
+        .find(|(applet, _)| applet.eq_ignore_ascii_case(file))
+        .map(|(_, page)| *page)
+}
+
+/// What actually runs for a classic route: `(file, params, via thin explorer)`. A bare
+/// `*.cpl` ShellExecute goes through `control.exe`, which on Windows 11 redirects many
+/// applets to Settings (nothing opens in sole-shell, only the busy cursor) — so a dialog
+/// applet runs as `rundll32.exe shell32.dll,Control_RunDLL <applet>[,<params>]` and a
+/// folder-page one ([`cpl_folder_page`]) in a thin Explorer window.
+fn classic_command(
+    file: &str,
+    params: Option<&str>,
+    thin_explorer: bool,
+) -> (String, Option<String>, bool) {
+    let is_cpl = file
+        .len()
+        .checked_sub(4)
+        .and_then(|at| file.get(at..))
+        .is_some_and(|ext| ext.eq_ignore_ascii_case(".cpl"));
+    if is_cpl {
+        if let (None, Some(page)) = (params, cpl_folder_page(file)) {
+            return ("explorer.exe".to_string(), Some(page.to_string()), true);
+        }
+        let applet = match params {
+            Some(params) => format!("shell32.dll,Control_RunDLL {file},{params}"),
+            None => format!("shell32.dll,Control_RunDLL {file}"),
+        };
+        return (RUNDLL32.to_string(), Some(applet), false);
+    }
+    let file = if file.eq_ignore_ascii_case("rundll32.exe") { RUNDLL32 } else { file };
+    (file.to_string(), params.map(str::to_string), thin_explorer)
+}
+
+/// Launch a classic Win32 stand-in (`.cpl`, `.msc`, `explorer.exe shell:::{…}`). With
+/// `thin_explorer` the launch goes through a thin `explorer.exe` that needs the sole-shell
+/// cleanup afterwards. `false` = ShellExecute refused it.
+pub fn open_classic(file: &str, params: Option<&str>, thin_explorer: bool) -> bool {
+    let (run, args, thin_explorer) = classic_command(file, params, thin_explorer);
+    let run = taskbar::expand_env_path(&run);
+    if !taskbar::open_cmd_checked(&run, args.as_deref()) {
+        logutil::info(&format!("shell_ops: classic {file} — launch failed ({run})"));
+        return false;
+    }
+    logutil::info(&format!(
+        "shell_ops: classic {file} launched: {run} {}",
+        args.as_deref().unwrap_or("")
+    ));
+    if thin_explorer {
+        crate::desktop::after_thin_explorer_launch();
+    }
+    true
+}
+
 /// Open a Settings page; a step counts only on real success:
 /// 1. `IApplicationActivationManager` (protocol, then `page=` args) — HRESULT + non-zero PID,
 ///    time-boxed because it blocks 45 s when the immersive shell is absent;
 /// 2. `SystemSettings.exe` — PID still alive after [`SETTINGS_EXE_SETTLE`];
 /// 3. `ms-settings:` ShellExecute — only while activation answers (else ~45 s → 0x80070483);
-/// 4. classic Win32 stand-in, else a message box (nothing can show that page).
+/// 4. classic Win32 stand-in, else an info dialog (nothing can show that page).
 fn open_settings_uri(label: &str, uri: &str) -> bool {
     let page = settings_page(uri);
     // False once activation timed out: the `ms-settings:` ShellExecute rides the same
@@ -341,10 +409,7 @@ fn open_settings_uri(label: &str, uri: &str) -> bool {
         return true;
     }
     if let Some((file, params, thin_explorer)) = classic_fallback(&page) {
-        if taskbar::open_cmd_checked(file, params) {
-            if thin_explorer {
-                crate::desktop::after_thin_explorer_launch();
-            }
+        if open_classic(file, params, thin_explorer) {
             logutil::info(&format!(
                 "shell_ops: {label} via classic {file} {}",
                 params.unwrap_or("")
@@ -353,19 +418,11 @@ fn open_settings_uri(label: &str, uri: &str) -> bool {
         }
     }
     logutil::info(&format!("shell_ops: {label} — all launchers failed"));
-    let text = loc::wide(
+    let text = loc::t(
         "Не вдалося відкрити «Параметри Windows»: у режимі sole-shell застосунки Microsoft Store не активуються, а класичного відповідника цієї сторінки немає.",
         "Windows Settings could not be opened: packaged apps cannot be activated in sole-shell mode and this page has no classic equivalent.",
     );
-    let title = loc::wide("LiteShell", "LiteShell");
-    unsafe {
-        MessageBoxW(
-            None,
-            PCWSTR(text.as_ptr()),
-            PCWSTR(title.as_ptr()),
-            MB_OK | MB_ICONINFORMATION,
-        );
-    }
+    info_owned(None, text, "LiteShell");
     false
 }
 
@@ -494,7 +551,7 @@ fn packaged_app_exe(uri: &str, aumid: &str) -> Result<(PathBuf, bool), String> {
 /// 2. full-trust app (`Windows.FullTrustApplication` / `win32App`): start the package
 ///    executable directly — needs no immersive shell;
 /// 3. UWP app: `ActivateApplication`, time-boxed like Settings (dead in sole-shell);
-/// 4. message box — a UWP app cannot show a window without the immersive shell.
+/// 4. info dialog — a UWP app cannot show a window without the immersive shell.
 fn open_packaged_app(uri: &str, aumid: &str) -> bool {
     if taskbar::open_uri_raw(uri) {
         logutil::info(&format!("shell_ops: app {aumid} via ShellExecute"));
@@ -565,16 +622,7 @@ fn open_packaged_app(uri: &str, aumid: &str) -> bool {
             ),
         )
     };
-    let text = wide_null(&text);
-    let title = loc::wide("LiteShell", "LiteShell");
-    unsafe {
-        MessageBoxW(
-            None,
-            PCWSTR(text.as_ptr()),
-            PCWSTR(title.as_ptr()),
-            MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND,
-        );
-    }
+    info_owned(None, &text, "LiteShell");
     false
 }
 
@@ -1199,6 +1247,19 @@ const PROMPT_CAPTION_H: i32 = 40;
 const PROMPT_W: i32 = 360;
 const PROMPT_H: i32 = 112;
 const PROMPT_MARGIN: i32 = 12;
+/// Height of the wrapping question / message label; an info message may grow up to the max.
+const PROMPT_LABEL_H: i32 = 54;
+const PROMPT_LABEL_MAX_H: i32 = 360;
+
+#[derive(Clone, Copy)]
+enum PromptKind<'a> {
+    /// Text field preset with this value + OK / Скасувати.
+    Text(&'a str),
+    /// Question + Так / Ні.
+    Confirm,
+    /// Message + OK.
+    Info,
+}
 
 struct PromptState {
     active: bool,
@@ -1232,24 +1293,35 @@ pub fn prompt_text_owned(
     title: &str,
     default: &str,
 ) -> Option<String> {
-    run_prompt(owner, prompt, title, Some(default)).filter(|text| !text.is_empty())
+    run_prompt(owner, prompt, title, PromptKind::Text(default)).filter(|text| !text.is_empty())
 }
 
 /// Modal «Так / Ні» question in the same chrome as the rename prompt — instead of a
 /// Win32 `MessageBoxW`. Enter = Так (the default button), Esc = Ні.
 pub fn confirm_owned(owner: Option<HWND>, question: &str, title: &str) -> bool {
-    run_prompt(owner, question, title, None).is_some()
+    run_prompt(owner, question, title, PromptKind::Confirm).is_some()
 }
 
-/// The prompt window: with `default` a text field + OK / Скасувати, without it a
-/// question + Так / Ні. `Some` = accepted (the field text, empty for a question).
+/// Modal message in the same chrome — instead of a Win32 `MessageBoxW`. A single OK
+/// button; Enter / Esc dismiss. The window grows with the message.
+pub fn info_owned(owner: Option<HWND>, message: &str, title: &str) {
+    run_prompt(owner, message, title, PromptKind::Info);
+}
+
+/// The prompt window, see [`PromptKind`]. `Some` = accepted (the field text, empty for
+/// a question or a message).
 fn run_prompt(
     owner: Option<HWND>,
     prompt: &str,
     title: &str,
-    default: Option<&str>,
+    kind: PromptKind,
 ) -> Option<String> {
     let owner = owner.filter(|h| !h.0.is_null());
+    let default = match kind {
+        PromptKind::Text(default) => Some(default),
+        PromptKind::Confirm | PromptKind::Info => None,
+    };
+    let info = matches!(kind, PromptKind::Info);
     let busy = PROMPT.with(|state| {
         let mut state = state.borrow_mut();
         if state.active {
@@ -1285,7 +1357,7 @@ fn run_prompt(
         // Frameless popup — chrome title is a child STATIC (N1).
         let style = WS_POPUP | WS_BORDER;
         let ex_style = WS_EX_CONTROLPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW;
-        let client_h = PROMPT_H + PROMPT_CAPTION_H;
+        let mut client_h = PROMPT_H + PROMPT_CAPTION_H;
         let mut frame = RECT {
             left: 0,
             top: 0,
@@ -1368,10 +1440,50 @@ fn run_prompt(
         );
         let body_top = PROMPT_CAPTION_H;
         // A question has the room of the missing text field and wraps (a name has no spaces).
-        let (label_style, label_h) = match default {
+        let (label_style, mut label_h) = match default {
             Some(_) => (0, 18),
-            None => (SS_EDITCONTROL | SS_NOPREFIX, 54),
+            None => (SS_EDITCONTROL | SS_NOPREFIX, PROMPT_LABEL_H),
         };
+        if info {
+            // A message is longer than a question: measure it and grow the window to fit.
+            let hdc = GetDC(Some(hwnd));
+            let old = SelectObject(hdc, HGDIOBJ(font.0));
+            let mut text = wide_null(prompt);
+            text.pop();
+            let mut rect = RECT {
+                left: 0,
+                top: 0,
+                right: s(width),
+                bottom: 0,
+            };
+            let px = DrawTextW(
+                hdc,
+                &mut text,
+                &mut rect,
+                DT_CALCRECT | DT_WORDBREAK | DT_EDITCONTROL | DT_NOPREFIX,
+            );
+            SelectObject(hdc, old);
+            ReleaseDC(Some(hwnd), hdc);
+            let needed = (px * 96 + dpi - 1) / dpi + 2;
+            label_h = needed.clamp(PROMPT_LABEL_H, PROMPT_LABEL_MAX_H);
+            client_h += label_h - PROMPT_LABEL_H;
+            let mut frame = RECT {
+                left: 0,
+                top: 0,
+                right: s(PROMPT_W),
+                bottom: s(client_h),
+            };
+            let _ = AdjustWindowRectExForDpi(&mut frame, style, false, ex_style, dpi as u32);
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                frame.right - frame.left,
+                frame.bottom - frame.top,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
         child(
             w!("STATIC"),
             &wide_null(prompt),
@@ -1398,9 +1510,10 @@ fn run_prompt(
             SendMessageW(edit, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(stem as isize)));
             edit
         });
-        let (accept, reject) = match default {
-            Some(_) => (loc::wide("OK", "OK"), loc::wide("Скасувати", "Cancel")),
-            None => (loc::wide("Так", "Yes"), loc::wide("Ні", "No")),
+        let (accept, reject) = match kind {
+            PromptKind::Text(_) => (loc::wide("OK", "OK"), Some(loc::wide("Скасувати", "Cancel"))),
+            PromptKind::Confirm => (loc::wide("Так", "Yes"), Some(loc::wide("Ні", "No"))),
+            PromptKind::Info => (loc::wide("OK", "OK"), None),
         };
         let button_y = client_h - PROMPT_MARGIN - 28;
         let button_x = |slot: i32| PROMPT_W - PROMPT_MARGIN - 100 - (1 - slot) * 108;
@@ -1410,16 +1523,19 @@ fn run_prompt(
             tab | BS_DEFPUSHBUTTON as u32,
             none,
             PROMPT_ID_OK,
-            (button_x(0), button_y, 100, 28),
+            // A lone OK takes the right-hand slot.
+            (button_x(if reject.is_some() { 0 } else { 1 }), button_y, 100, 28),
         );
-        child(
-            w!("BUTTON"),
-            &reject,
-            tab | BS_PUSHBUTTON as u32,
-            none,
-            PROMPT_ID_CANCEL,
-            (button_x(1), button_y, 100, 28),
-        );
+        if let Some(reject) = &reject {
+            child(
+                w!("BUTTON"),
+                reject,
+                tab | BS_PUSHBUTTON as u32,
+                none,
+                PROMPT_ID_CANCEL,
+                (button_x(1), button_y, 100, 28),
+            );
+        }
 
         center_on_cursor_monitor(hwnd);
         if let Some(owner) = owner {
@@ -1567,6 +1683,55 @@ fn center_on_cursor_monitor(hwnd: HWND) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cpl_applets_run_through_rundll32() {
+        for applet in ["mmsys.cpl", "main.cpl", "inetcpl.cpl", "timedate.cpl", "intl.cpl"] {
+            assert_eq!(
+                classic_command(applet, None, false),
+                (
+                    RUNDLL32.to_string(),
+                    Some(format!("shell32.dll,Control_RunDLL {applet}")),
+                    false
+                )
+            );
+        }
+        assert_eq!(
+            classic_command("MAIN.CPL", Some("@1"), false).1.as_deref(),
+            Some("shell32.dll,Control_RunDLL MAIN.CPL,@1")
+        );
+        assert_eq!(
+            classic_command("appwiz.cpl", Some(",3"), false),
+            (
+                RUNDLL32.to_string(),
+                Some("shell32.dll,Control_RunDLL appwiz.cpl,,3".to_string()),
+                false
+            )
+        );
+        assert_eq!(
+            classic_command("rundll32.exe", Some("keymgr.dll,KRShowKeyMgr"), false),
+            (RUNDLL32.to_string(), Some("keymgr.dll,KRShowKeyMgr".to_string()), false)
+        );
+        assert_eq!(
+            classic_command("services.msc", None, false),
+            ("services.msc".to_string(), None, false)
+        );
+        assert_eq!(
+            classic_command("explorer.exe", Some("shell:Fonts"), true),
+            ("explorer.exe".to_string(), Some("shell:Fonts".to_string()), true)
+        );
+    }
+
+    #[test]
+    fn folder_page_applets_open_in_thin_explorer() {
+        for applet in ["powercfg.cpl", "ncpa.cpl", "appwiz.cpl", "Firewall.cpl"] {
+            let (run, args, thin) = classic_command(applet, None, false);
+            assert_eq!(run, "explorer.exe", "{applet}");
+            assert!(args.is_some_and(|page| page.starts_with("shell:::{")), "{applet}");
+            assert!(thin, "{applet}");
+        }
+        assert_eq!(cpl_folder_page("mmsys.cpl"), None);
+    }
 
     #[test]
     fn elide_name_keeps_short_and_tail() {

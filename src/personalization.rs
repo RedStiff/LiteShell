@@ -5,26 +5,25 @@
 //! Explorer shows the same after a restore.
 //! The UI is the chrome-styled «Персоналізація» popout in `ui.rs`; this module only reads,
 //! applies, feeds the in-app wallpaper picker (M3: places, folder listing, thumbnails) and
-//! runs the system colour picker.
+//! holds the in-app colour picker («Інший…») — no system `ChooseColor` dialog.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
+use egui::{Align, Button, Color32, Frame, Key, Layout, Margin, RichText, Sense, Slider, Stroke, Vec2};
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{COLORREF, ERROR_SUCCESS, HWND};
+use windows::Win32::Foundation::{COLORREF, ERROR_SUCCESS};
 use windows::Win32::Graphics::Gdi::{GetSysColor, SetSysColors, COLOR_BACKGROUND};
 use windows::Win32::System::Registry::{
     RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ,
 };
 use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
-use windows::Win32::UI::Controls::Dialogs::{
-    ChooseColorW, CC_ANYCOLOR, CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW,
-};
 use windows::Win32::UI::Shell::{FOLDERID_Desktop, FOLDERID_Downloads, FOLDERID_Pictures};
 use windows::Win32::UI::WindowsAndMessaging::{
     SystemParametersInfoW, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SPI_SETDESKWALLPAPER,
 };
 
+use crate::chrome;
 use crate::files::FileEntry;
 use crate::known_folders;
 use crate::loc;
@@ -215,8 +214,8 @@ type Opener = Box<dyn Fn() + Send + Sync>;
 
 /// Set by the UI: shows the Personalize popout.
 static OPENER: OnceLock<Opener> = OnceLock::new();
-/// «Custom colors» row of the colour dialog, kept for the session.
-static CUSTOM_COLORS: Mutex<[COLORREF; 16]> = Mutex::new([COLORREF(0x00FF_FFFF); 16]);
+/// «Нещодавні» row of the colour picker, newest first, kept for the session.
+static RECENT_COLORS: Mutex<Vec<[u8; 3]>> = Mutex::new(Vec::new());
 
 /// How `open` reaches the egui loop (an `EventLoopProxy` send).
 pub fn set_opener(opener: impl Fn() + Send + Sync + 'static) {
@@ -356,22 +355,278 @@ pub fn cover_uv(tw: f32, th: f32, dw: f32, dh: f32) -> (f32, f32, f32, f32) {
     }
 }
 
-/// System colour dialog, starting at `color`. Modal on the calling thread.
-pub fn pick_color(owner: Option<HWND>, color: COLORREF) -> Option<COLORREF> {
-    let mut custom = CUSTOM_COLORS.lock().map(|colors| *colors).unwrap_or([color; 16]);
-    let mut dialog = CHOOSECOLORW {
-        lStructSize: std::mem::size_of::<CHOOSECOLORW>() as u32,
-        hwndOwner: owner.unwrap_or_default(),
-        rgbResult: color,
-        lpCustColors: custom.as_mut_ptr(),
-        Flags: CC_RGBINIT | CC_FULLOPEN | CC_ANYCOLOR,
-        ..Default::default()
-    };
-    let picked = unsafe { ChooseColorW(&mut dialog) }.as_bool();
-    if let Ok(mut colors) = CUSTOM_COLORS.lock() {
-        *colors = custom;
+/// Columns of the picker palette: twelve hues, 30° apart.
+const PALETTE_COLUMNS: usize = 12;
+/// Rows under the grey ramp, light to dark — `(saturation, value)`.
+const PALETTE_TONES: [(f32, f32); 5] = [
+    (0.30, 1.00),
+    (0.55, 1.00),
+    (0.80, 0.95),
+    (0.90, 0.70),
+    (0.90, 0.45),
+];
+/// «Нещодавні» keeps this many colours.
+const RECENT_LIMIT: usize = PALETTE_COLUMNS;
+
+/// In-app colour picker of Personalize, shown in the window in place of its pages: the
+/// colour it started from, the one being edited and the text of the hex field.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ColorPicker {
+    start: [u8; 3],
+    rgb: [u8; 3],
+    hex: String,
+}
+
+impl ColorPicker {
+    pub fn new(start: [u8; 3]) -> Self {
+        Self {
+            start,
+            rgb: start,
+            hex: hex_of(start),
+        }
     }
-    picked.then_some(dialog.rgbResult)
+}
+
+/// What `paint_color_picker` asks of its owner.
+pub enum ColorPickerCmd {
+    /// Palette / sliders / hex moved — keep this state for the next frame.
+    Edit(ColorPicker),
+    /// «OK» (Enter).
+    Accept([u8; 3]),
+    /// «Скасувати» (Esc).
+    Cancel,
+}
+
+/// `#RRGGBB`.
+pub fn hex_of(rgb: [u8; 3]) -> String {
+    format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2])
+}
+
+/// `RRGGBB` or `RGB`, with or without `#`.
+pub fn parse_hex(text: &str) -> Option<[u8; 3]> {
+    let digits = text.trim().trim_start_matches('#');
+    if !digits.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let value = u32::from_str_radix(digits, 16).ok()?;
+    match digits.len() {
+        6 => Some([(value >> 16) as u8, (value >> 8) as u8, value as u8]),
+        3 => Some([
+            ((value >> 8) & 0xF) as u8 * 17,
+            ((value >> 4) & 0xF) as u8 * 17,
+            (value & 0xF) as u8 * 17,
+        ]),
+        _ => None,
+    }
+}
+
+/// Picker palette, row by row (`PALETTE_COLUMNS` wide): a grey ramp, then the hue rows.
+pub fn palette() -> Vec<[u8; 3]> {
+    let mut colors = Vec::with_capacity(PALETTE_COLUMNS * (PALETTE_TONES.len() + 1));
+    for column in 0..PALETTE_COLUMNS {
+        let level = (column * 255 / (PALETTE_COLUMNS - 1)) as u8;
+        colors.push([level; 3]);
+    }
+    for (saturation, value) in PALETTE_TONES {
+        for column in 0..PALETTE_COLUMNS {
+            let hue = column as f32 / PALETTE_COLUMNS as f32;
+            colors.push(egui::ecolor::Hsva::new(hue, saturation, value, 1.0).to_srgb());
+        }
+    }
+    colors
+}
+
+fn remember_color(rgb: [u8; 3]) {
+    if let Ok(mut recent) = RECENT_COLORS.lock() {
+        recent.retain(|&color| color != rgb);
+        recent.insert(0, rgb);
+        recent.truncate(RECENT_LIMIT);
+    }
+}
+
+/// The colour picker, under the header of the Personalize window: before / after preview,
+/// palette, recent colours, RGB sliders and a hex field, then «Скасувати» / «OK».
+pub fn paint_color_picker(ui: &mut egui::Ui, picker: &ColorPicker) -> Option<ColorPickerCmd> {
+    /// The two buttons under the cards.
+    const FOOTER_DIP: f32 = 48.0;
+    const GAP_DIP: f32 = 4.0;
+    let mut next = picker.clone();
+    let mut cmd = None;
+    egui::ScrollArea::vertical()
+        .id_salt("liteshell-color-picker")
+        .max_height((ui.available_height() - FOOTER_DIP).max(120.0))
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            picker_card(ui, |ui| {
+                ui.horizontal(|ui| {
+                    for (label, rgb) in [
+                        (loc::t("Було", "Before"), next.start),
+                        (loc::t("Стане", "After"), next.rgb),
+                    ] {
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new(label).color(chrome::muted()).size(12.0));
+                            let (rect, _) =
+                                ui.allocate_exact_size(Vec2::new(96.0, 44.0), Sense::hover());
+                            ui.painter().rect_filled(rect, 8.0, chrome::color_from_rgb(rgb));
+                            ui.painter().rect_stroke(
+                                rect,
+                                8.0,
+                                chrome::separator_stroke(),
+                                egui::StrokeKind::Inside,
+                            );
+                        });
+                    }
+                });
+            });
+            ui.add_space(GAP_DIP);
+            picker_card(ui, |ui| {
+                ui.spacing_mut().item_spacing = Vec2::splat(GAP_DIP);
+                let columns = PALETTE_COLUMNS as f32;
+                let size = ((ui.available_width() - GAP_DIP * (columns - 1.0)) / columns)
+                    .floor()
+                    .clamp(16.0, 36.0);
+                for row in palette().chunks(PALETTE_COLUMNS) {
+                    ui.horizontal(|ui| {
+                        for &rgb in row {
+                            if picker_swatch(ui, rgb, size, next.rgb == rgb).clicked() {
+                                next.rgb = rgb;
+                            }
+                        }
+                    });
+                }
+                let recent = RECENT_COLORS.lock().map(|colors| colors.clone()).unwrap_or_default();
+                if !recent.is_empty() {
+                    ui.label(
+                        RichText::new(loc::t("Нещодавні", "Recent"))
+                            .color(chrome::muted())
+                            .size(12.0),
+                    );
+                    ui.horizontal(|ui| {
+                        for rgb in recent {
+                            if picker_swatch(ui, rgb, size, next.rgb == rgb).clicked() {
+                                next.rgb = rgb;
+                            }
+                        }
+                    });
+                }
+            });
+            ui.add_space(GAP_DIP);
+            picker_card(ui, |ui| {
+                /// Channel letter before a slider, its value after it.
+                const SIDE_DIP: f32 = 34.0;
+                for (label, channel) in ["R", "G", "B"].into_iter().zip(next.rgb.iter_mut()) {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().slider_width =
+                            (ui.available_width() - SIDE_DIP * 2.0).max(80.0);
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(SIDE_DIP - 8.0, 20.0),
+                            Layout::left_to_right(Align::Center),
+                            |ui| ui.colored_label(chrome::text(), label),
+                        );
+                        ui.add(
+                            Slider::new(channel, 0..=255)
+                                .show_value(false)
+                                .trailing_fill(true),
+                        );
+                        ui.colored_label(chrome::muted(), channel.to_string());
+                    });
+                }
+                // Palette or sliders moved the colour — the hex field follows.
+                if next.rgb != picker.rgb {
+                    next.hex = hex_of(next.rgb);
+                }
+                ui.add_space(GAP_DIP);
+                ui.horizontal(|ui| {
+                    ui.colored_label(chrome::text(), "HEX");
+                    let field = ui.add(
+                        egui::TextEdit::singleline(&mut next.hex)
+                            .desired_width(96.0)
+                            .char_limit(7),
+                    );
+                    if field.changed() {
+                        if let Some(rgb) = parse_hex(&next.hex) {
+                            next.rgb = rgb;
+                        }
+                    }
+                    if parse_hex(&next.hex).is_none() {
+                        ui.colored_label(chrome::muted(), "#RRGGBB");
+                    }
+                });
+            });
+        });
+    ui.add_space(GAP_DIP);
+    ui.horizontal(|ui| {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if ui
+                .add(
+                    Button::new(RichText::new("OK").color(chrome::panel()))
+                        .fill(chrome::selected())
+                        .corner_radius(chrome::pill_rounding())
+                        .min_size(Vec2::new(104.0, 30.0)),
+                )
+                .clicked()
+            {
+                cmd = Some(ColorPickerCmd::Accept(next.rgb));
+            }
+            if ui
+                .add(
+                    Button::new(RichText::new(loc::t("Скасувати", "Cancel")).color(chrome::text()))
+                        .fill(chrome::elevated())
+                        .corner_radius(chrome::pill_rounding())
+                        .min_size(Vec2::new(104.0, 30.0)),
+                )
+                .clicked()
+            {
+                cmd = Some(ColorPickerCmd::Cancel);
+            }
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                ui.colored_label(chrome::muted(), hex_of(next.rgb));
+            });
+        });
+    });
+    if cmd.is_none() {
+        if ui.input(|i| i.key_pressed(Key::Escape)) {
+            cmd = Some(ColorPickerCmd::Cancel);
+        } else if ui.input(|i| i.key_pressed(Key::Enter)) {
+            cmd = Some(ColorPickerCmd::Accept(next.rgb));
+        }
+    }
+    if let Some(ColorPickerCmd::Accept(rgb)) = cmd {
+        remember_color(rgb);
+    }
+    cmd.or_else(|| (next != *picker).then_some(ColorPickerCmd::Edit(next)))
+}
+
+/// Elevated rounded block of the colour picker; widgets inside sit on the shelf-dark fill.
+fn picker_card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    Frame::new()
+        .fill(chrome::elevated())
+        .corner_radius(chrome::row_rounding())
+        .inner_margin(Margin::same(12))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let widgets = &mut ui.visuals_mut().widgets;
+            widgets.inactive.bg_fill = chrome::panel();
+            widgets.inactive.weak_bg_fill = chrome::panel();
+            add(ui);
+        });
+}
+
+fn picker_swatch(ui: &mut egui::Ui, rgb: [u8; 3], size: f32, current: bool) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
+    let inner = rect.shrink(2.0);
+    ui.painter().rect_filled(inner, 6.0, Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
+    let ring = if current {
+        Some(Stroke::new(2.0_f32, chrome::accent()))
+    } else if response.hovered() {
+        Some(Stroke::new(1.0_f32, chrome::text()))
+    } else {
+        None
+    };
+    if let Some(ring) = ring {
+        ui.painter().rect_stroke(inner, 6.0, ring, egui::StrokeKind::Outside);
+    }
+    response.on_hover_text(hex_of(rgb))
 }
 
 fn reg_read(subkey: PCWSTR, name: PCWSTR) -> Option<String> {
@@ -423,6 +678,25 @@ fn from_wide(text: &[u16]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hex_round_trip_and_short_form() {
+        assert_eq!(parse_hex("#1A73E8"), Some([0x1a, 0x73, 0xe8]));
+        assert_eq!(parse_hex(" 1a73e8 "), Some([0x1a, 0x73, 0xe8]));
+        assert_eq!(parse_hex("#fa0"), Some([0xff, 0xaa, 0x00]));
+        assert_eq!(hex_of([0x1a, 0x73, 0xe8]), "#1A73E8");
+        for bad in ["", "#", "#12", "#12345", "#1234567", "+1a73e", "zzzzzz"] {
+            assert_eq!(parse_hex(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn palette_is_a_full_grid_with_a_grey_ramp() {
+        let colors = palette();
+        assert_eq!(colors.len(), PALETTE_COLUMNS * (PALETTE_TONES.len() + 1));
+        assert_eq!(colors[0], [0, 0, 0]);
+        assert_eq!(colors[PALETTE_COLUMNS - 1], [255, 255, 255]);
+    }
 
     #[test]
     fn wallpaper_files_by_extension() {

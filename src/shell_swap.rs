@@ -23,6 +23,8 @@ const HOST_FILE_NAME: &str = "liteshell-shell-host.vbs";
 
 /// Host loop stops and restores Explorer when LiteShell exits with this code.
 pub const EXIT_RESTORE_EXPLORER: i32 = 42;
+/// Another LiteShell owns the session: a duplicate host quits instead of looping.
+pub const EXIT_ALREADY_RUNNING: i32 = 43;
 
 static PENDING_EXIT: AtomicI32 = AtomicI32::new(0);
 /// Throttle for taskkill while LiteShell is registered Shell but Progman lingered.
@@ -214,6 +216,7 @@ Do
   If Not fso.FileExists(exe) Then Exit Do
   ec = sh.Run("""" & exe & """", 1, True)
   If ec = {exit_code} Then Exit Do
+  If ec = {exit_duplicate} Then WScript.Quit
   WScript.Sleep 2000
 Loop
 If fso.FileExists(restore) Then
@@ -225,7 +228,8 @@ Else
 End If
 "#,
         exe = vbs_quote(&exe.to_string_lossy()),
-        exit_code = EXIT_RESTORE_EXPLORER
+        exit_code = EXIT_RESTORE_EXPLORER,
+        exit_duplicate = EXIT_ALREADY_RUNNING
     )
 }
 
@@ -385,6 +389,7 @@ mod tests {
         let body = host_script_body(Path::new(r"C:\LiteShell\bin\liteshell.exe"));
         assert!(body.contains(r#"exe = "C:\LiteShell\bin\liteshell.exe""#));
         assert!(body.contains("If ec = 42 Then Exit Do"));
+        assert!(body.contains("If ec = 43 Then WScript.Quit"));
         assert!(body.contains("restore-explorer-shell.ps1"));
         assert!(body.contains(r#""explorer.exe", "REG_SZ""#));
         assert!(!body.contains("@echo"));

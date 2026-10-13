@@ -18,6 +18,7 @@ Copy-Item (Join-Path $PSScriptRoot "restore-explorer-shell.ps1") $restore -Force
 # Keep in sync with shell_swap::host_script_body. LiteShell is a GUI exe (style 1, no console);
 # only powershell runs hidden (style 0).
 $exitRestore = 42
+$exitDuplicate = 43
 $body = @"
 ' LiteShell B1 host: relaunch on crash; exit code $exitRestore restores Explorer.
 Option Explicit
@@ -30,6 +31,7 @@ Do
   If Not fso.FileExists(exe) Then Exit Do
   ec = sh.Run("""" & exe & """", 1, True)
   If ec = $exitRestore Then Exit Do
+  If ec = $exitDuplicate Then WScript.Quit
   WScript.Sleep 2000
 Loop
 If fso.FileExists(restore) Then

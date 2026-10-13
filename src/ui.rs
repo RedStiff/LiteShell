@@ -116,7 +116,7 @@ const PERSONALIZE_HEIGHT_DIP: f32 = 820.0;
 const DISPLAY_WIDTH_DIP: f32 = 440.0;
 const DISPLAY_HEIGHT_DIP: f32 = 660.0;
 const CPL_WIDTH_DIP: f32 = 480.0;
-const CPL_HEIGHT_DIP: f32 = 560.0;
+const CPL_HEIGHT_DIP: f32 = 640.0;
 const WINX_WIDTH_DIP: f32 = 300.0;
 const WINX_HEIGHT_DIP: f32 = 560.0;
 const DEFAULT_DPI: u32 = 96;
@@ -130,8 +130,8 @@ const LAUNCH_DISMISS_MS: u64 = 200;
 const FLYOUT_POLL_MS: u64 = 150;
 /// N7 safety net: full re-sweep of window borders this often.
 const ACCENT_SWEEP: Duration = Duration::from_secs(3);
-/// Flyouts a click elsewhere closes; the floating windows (Files, Personalize, Display)
-/// and the CPL hub stay until an explicit close.
+/// Flyouts a click elsewhere closes; the floating windows (Files, Personalize, Display,
+/// Control Panel) stay until an explicit close.
 const DISMISSIBLE_POPOUTS: [PopoutId; 11] = [
     PopoutId::Start,
     PopoutId::Wifi,
@@ -163,7 +163,8 @@ pub enum UserEvent {
     OpenExplorer,
     ToggleQuickSettings,
     ToggleCalendar,
-    RequestRedraw,
+    /// A repaint was asked for — by the egui context of that window, when it names one.
+    RequestRedraw(Option<WindowId>),
     StartIconReady {
         key: String,
         rgba: Vec<u8>,
@@ -189,8 +190,6 @@ pub enum UserEvent {
     },
     /// M2 — the system move / size loop of a floating window ended.
     FloatingSettled,
-    /// The colour dialog closed (`None` = cancelled).
-    ColorPicked(ColorTarget, Option<[u8; 3]>),
     /// `personalization::apply_settings` finished on its worker thread.
     PersonalizeApplied(Result<(), String>),
     /// I2 — desktop «Параметри екрана» / `ms-settings:display`.
@@ -325,8 +324,8 @@ struct PersonalizeState {
     fit: WallpaperFit,
     color: [u8; 3],
     status: String,
-    /// The system colour dialog is open on its worker thread.
-    picker_open: bool,
+    /// «Інший…» — the in-app colour picker, shown in place of the pages.
+    color_picker: Option<(ColorTarget, personalization::ColorPicker)>,
     tab: PersonalizeTab,
 }
 
@@ -337,7 +336,7 @@ enum PersonalizeTab {
     Taskbar,
 }
 
-/// What the system colour dialog of Personalize is choosing.
+/// What the colour picker of Personalize is choosing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ColorTarget {
     /// Desktop solid background.
@@ -357,6 +356,7 @@ enum PersonalizeCmd {
     Fit(WallpaperFit),
     Color([u8; 3]),
     ChooseColor(ColorTarget),
+    ColorPicker(personalization::ColorPickerCmd),
     View(crate::desktop::ViewSettings),
     /// M3 — wallpaper picker: open a folder / mark a picture / apply it / back to the pages.
     PickerGoto(PathBuf),
@@ -380,9 +380,13 @@ struct WallpaperPicker {
     generation: Arc<AtomicU64>,
 }
 
-/// Files and Personalize are sized by the user (M2); Display stays fitted to its content.
+/// Files, Personalize and the Control Panel are sized by the user (M2); Display stays
+/// fitted to its content.
 fn user_resizable(id: PopoutId) -> bool {
-    matches!(id, PopoutId::Files | PopoutId::Personalize)
+    matches!(
+        id,
+        PopoutId::Files | PopoutId::Personalize | PopoutId::ControlPanel
+    )
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -488,12 +492,15 @@ enum BarCmd {
     FilesShellMenu(Option<std::path::PathBuf>),
     OpenWinX,
     OpenControlPanel,
+    CplClose,
+    CplDrag,
     Personalize(PersonalizeCmd),
     Display(DisplayCmd),
     SetLiteShellShell,
     RestoreExplorerShell,
     SetEdge(BarEdge),
-    LaunchCpl(&'static str),
+    /// A Control Panel hub row was clicked.
+    LaunchCplAction(cpl::CplAction),
     WinXLaunch(&'static str),
     RefreshBluetooth,
     ConnectBluetooth { address: String },
@@ -531,7 +538,7 @@ pub fn run(groups: Vec<StartGroup>) {
     }));
     let attention_proxy = proxy.clone();
     crate::attention::set_redraw(Arc::new(move || {
-        let _ = attention_proxy.send_event(UserEvent::RequestRedraw);
+        let _ = attention_proxy.send_event(UserEvent::RequestRedraw(None));
     }));
     let personalize_proxy = proxy.clone();
     personalization::set_opener(move || {
@@ -609,11 +616,12 @@ impl GlowSurface {
         });
         let egui_glow = egui_glow::EguiGlow::new(event_loop, Arc::clone(&gl), None, None, true);
         chrome::apply(&egui_glow.egui_ctx);
+        let source = gl_window.window().id();
         egui_glow
             .egui_ctx
             .set_request_repaint_callback(move |info| {
                 if info.delay.is_zero() {
-                    let _ = proxy.send_event(UserEvent::RequestRedraw);
+                    let _ = proxy.send_event(UserEvent::RequestRedraw(Some(source)));
                 }
             });
         Ok(Self {
@@ -939,7 +947,7 @@ impl ShellApp {
                 fit: WallpaperFit::Fill,
                 color: [0, 0, 0],
                 status: String::new(),
-                picker_open: false,
+                color_picker: None,
                 tab: PersonalizeTab::Look,
             },
             wallpaper_picker: None,
@@ -1111,12 +1119,12 @@ impl ShellApp {
             SETTINGS_HEIGHT_DIP,
             PopoutAnchor::StatusRight,
         );
-        self.cpl_win = self.make_popout(
+        self.cpl_win = self.make_resizable_popout(
             event_loop,
             "LiteShellControlPanel",
-            CPL_WIDTH_DIP,
-            CPL_HEIGHT_DIP,
-            PopoutAnchor::StatusRight,
+            PopoutId::ControlPanel,
+            self.popout_sizes.cpl_size,
+            (CPL_WIDTH_DIP, CPL_HEIGHT_DIP),
         );
         self.winx = self.make_popout(
             event_loop,
@@ -1563,6 +1571,7 @@ impl ShellApp {
             PopoutId::Files,
             PopoutId::Personalize,
             PopoutId::Display,
+            PopoutId::ControlPanel,
         ] {
             if let Some(pop) = self.popout(id) {
                 if let Some(hwnd) = pop.surface.hwnd() {
@@ -1618,7 +1627,7 @@ impl ShellApp {
     }
 
     fn should_hide_popout(&self, id: PopoutId) -> bool {
-        // CPL hub and the floating windows (Files, Personalize, Display) stay until an
+        // The floating windows (Files, Personalize, Display, Control Panel) stay until an
         // explicit close; bar context (Settings) and other flyouts dismiss.
         if matches!(
             id,
@@ -1647,7 +1656,8 @@ impl ShellApp {
         true
     }
 
-    /// Flyouts only — the floating windows (Files, Personalize, Display) close explicitly.
+    /// Flyouts only — the floating windows (Files, Personalize, Display, Control Panel)
+    /// close explicitly.
     fn hide_other_popouts(&mut self, keep: PopoutId, event_loop: &ActiveEventLoop) {
         for id in [
             PopoutId::Start,
@@ -1657,7 +1667,6 @@ impl ShellApp {
             PopoutId::Overflow,
             PopoutId::TaskMenu,
             PopoutId::Settings,
-            PopoutId::ControlPanel,
             PopoutId::WinX,
             PopoutId::Calendar,
             PopoutId::Language,
@@ -1874,6 +1883,7 @@ impl ShellApp {
             return;
         }
         self.close_wallpaper_picker();
+        self.personalize_state.color_picker = None;
         let wallpaper = crate::desktop::wallpaper_path();
         let state = &mut self.personalize_state;
         state.solid = wallpaper.is_none();
@@ -1904,6 +1914,7 @@ impl ShellApp {
     fn apply_personalize_cmd(&mut self, event_loop: &ActiveEventLoop, cmd: PersonalizeCmd) {
         match cmd {
             PersonalizeCmd::Close => {
+                self.personalize_state.color_picker = None;
                 self.hide_popout(PopoutId::Personalize, event_loop);
                 return;
             }
@@ -1926,6 +1937,19 @@ impl ShellApp {
             }
             PersonalizeCmd::Browse => self.open_wallpaper_picker(),
             PersonalizeCmd::ChooseColor(target) => self.open_color_picker(target),
+            PersonalizeCmd::ColorPicker(personalization::ColorPickerCmd::Edit(picker)) => {
+                if let Some((_, open)) = self.personalize_state.color_picker.as_mut() {
+                    *open = picker;
+                }
+            }
+            PersonalizeCmd::ColorPicker(personalization::ColorPickerCmd::Accept(color)) => {
+                if let Some((target, _)) = self.personalize_state.color_picker.take() {
+                    self.apply_picked_color(event_loop, target, color);
+                }
+            }
+            PersonalizeCmd::ColorPicker(personalization::ColorPickerCmd::Cancel) => {
+                self.personalize_state.color_picker = None;
+            }
             PersonalizeCmd::View(view) => crate::desktop::apply_view_settings(view),
             PersonalizeCmd::PickerGoto(dir) => self.wallpaper_picker_goto(dir),
             PersonalizeCmd::PickerSelect(path) => {
@@ -1975,31 +1999,49 @@ impl ShellApp {
         });
     }
 
-    /// System colour dialog owned by the popout, on its own thread so the bar keeps running;
-    /// the result comes back as a `UserEvent`.
+    /// «Інший…» — the in-app colour picker takes over the Personalize window (no system
+    /// colour dialog), starting at the colour the target has now.
     fn open_color_picker(&mut self, target: ColorTarget) {
-        if self.personalize_state.picker_open {
+        if self.personalize_state.color_picker.is_some() {
             return;
         }
-        self.personalize_state.picker_open = true;
-        let owner = self
-            .popout(PopoutId::Personalize)
-            .and_then(PopoutWin::hwnd)
-            .map(|hwnd| hwnd.0 as isize);
-        let current = personalization::colorref_of(match target {
+        let current = match target {
             ColorTarget::Background => self.personalize_state.color,
             ColorTarget::Panel => self.settings.panel_rgb.unwrap_or_else(|| {
                 let panel = chrome::panel();
                 [panel.r(), panel.g(), panel.b()]
             }),
             ColorTarget::EdgeAccent => self.settings.edge_accent_rgb,
-        });
-        let proxy = self.proxy.clone();
-        std::thread::spawn(move || {
-            let owner = owner.map(|raw| HWND(raw as *mut c_void));
-            let picked = personalization::pick_color(owner, current).map(personalization::rgb_of);
-            let _ = proxy.send_event(UserEvent::ColorPicked(target, picked));
-        });
+        };
+        logutil::info(&format!("ui personalize: colour picker for {target:?}"));
+        self.personalize_state.color_picker =
+            Some((target, personalization::ColorPicker::new(current)));
+    }
+
+    /// «OK» of the colour picker.
+    fn apply_picked_color(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        target: ColorTarget,
+        color: [u8; 3],
+    ) {
+        match target {
+            ColorTarget::Background => {
+                self.personalize_state.color = color;
+                self.apply_personalize_background();
+            }
+            ColorTarget::Panel => {
+                let mut next = self.settings.clone();
+                next.panel_rgb = Some(color);
+                self.apply_bar_cmd(event_loop, BarCmd::ReplaceSettings(next));
+            }
+            ColorTarget::EdgeAccent => {
+                let mut next = self.settings.clone();
+                next.edge_accent_rgb = color;
+                next.edge_accent_enabled |= !next.window_accent_enabled;
+                self.apply_bar_cmd(event_loop, BarCmd::ReplaceSettings(next));
+            }
+        }
     }
 
     /// M3: «Огляд…» — the in-app picker takes over the Personalize window (no system
@@ -2135,6 +2177,7 @@ impl ShellApp {
         match id {
             PopoutId::Files => self.popout_sizes.files_size = saved,
             PopoutId::Personalize => self.popout_sizes.personalize_size = saved,
+            PopoutId::ControlPanel => self.popout_sizes.cpl_size = saved,
             _ => return,
         }
         self.popout_sizes_dirty = true;
@@ -2205,6 +2248,42 @@ impl ShellApp {
         pop.placed = true;
         // Another monitor may have another scale.
         let _ = self.lock_popout_geom(id);
+    }
+
+    /// Control Panel hub: a floating window like Personalize — show it, or raise it.
+    fn open_control_panel(&mut self, event_loop: &ActiveEventLoop) {
+        if self.bar.is_none() {
+            logutil::info("control panel ignored: windows not created yet");
+            return;
+        }
+        logutil::info("ui control panel window");
+        if self.popout_visible(PopoutId::ControlPanel) {
+            self.activate_popout_foreground(PopoutId::ControlPanel);
+        } else {
+            self.show_popout(PopoutId::ControlPanel, event_loop);
+        }
+    }
+
+    /// A hub row: classic applets start in `cpl::dispatch`, LiteShell pages open here.
+    fn run_cpl_action(&mut self, event_loop: &ActiveEventLoop, action: cpl::CplAction) {
+        let request = match cpl::dispatch(action) {
+            cpl::CplDispatchResult::Launched => return,
+            cpl::CplDispatchResult::NeedsUi(request) => request,
+        };
+        match request {
+            cpl::CplUiRequest::OpenPersonalize => {
+                self.open_personalize(event_loop, PersonalizeTab::Look);
+            }
+            cpl::CplUiRequest::OpenDisplay => self.open_display(event_loop),
+            cpl::CplUiRequest::OpenTaskbarSettings => {
+                self.open_personalize(event_loop, PersonalizeTab::Taskbar);
+            }
+            cpl::CplUiRequest::ShowUnavailable { title, body } => {
+                logutil::info(&format!("ui control panel unavailable: {action:?}"));
+                let owner = self.popout(PopoutId::ControlPanel).and_then(PopoutWin::hwnd);
+                crate::shell_ops::info_owned(owner, body, title);
+            }
+        }
     }
 
     /// I2: show the Display window with what the displays run right now.
@@ -2511,7 +2590,6 @@ impl ShellApp {
             PopoutId::Overflow,
             PopoutId::TaskMenu,
             PopoutId::Settings,
-            PopoutId::ControlPanel,
             PopoutId::WinX,
             PopoutId::Calendar,
             PopoutId::Language,
@@ -2559,7 +2637,6 @@ impl ShellApp {
             PopoutId::Overflow,
             PopoutId::TaskMenu,
             PopoutId::Settings,
-            PopoutId::ControlPanel,
             PopoutId::WinX,
             PopoutId::Calendar,
             PopoutId::Language,
@@ -2950,7 +3027,7 @@ impl ShellApp {
         logutil::info(&format!("ui hide {:?}", id));
     }
 
-    /// Every flyout; the floating windows (Files, Personalize, Display) stay.
+    /// Every flyout; the floating windows (Files, Personalize, Display, Control Panel) stay.
     fn hide_all_popouts(&mut self, event_loop: &ActiveEventLoop) {
         for id in [
             PopoutId::Start,
@@ -2960,7 +3037,6 @@ impl ShellApp {
             PopoutId::Overflow,
             PopoutId::TaskMenu,
             PopoutId::Settings,
-            PopoutId::ControlPanel,
             PopoutId::WinX,
             PopoutId::Calendar,
             PopoutId::Language,
@@ -3083,7 +3159,6 @@ impl ShellApp {
                 SETTINGS_WIDTH_DIP,
                 SETTINGS_HEIGHT_DIP,
             ),
-            PopoutId::ControlPanel => (320.0, 180.0, CPL_WIDTH_DIP, CPL_HEIGHT_DIP),
             PopoutId::WinX => (240.0, 120.0, WINX_WIDTH_DIP, WINX_HEIGHT_DIP),
             PopoutId::Calendar => (
                 CALENDAR_WIDTH_DIP,
@@ -3106,6 +3181,7 @@ impl ShellApp {
             // User-resizable (M2): the bounds of the drag and of a saved size.
             PopoutId::Files => (420.0, 320.0, 1600.0, 1600.0),
             PopoutId::Personalize => (440.0, 360.0, 1400.0, 1600.0),
+            PopoutId::ControlPanel => (360.0, 320.0, 1200.0, 1600.0),
             PopoutId::Display => (
                 DISPLAY_WIDTH_DIP,
                 240.0,
@@ -3592,7 +3668,6 @@ impl ShellApp {
             PopoutId::Overflow,
             PopoutId::TaskMenu,
             PopoutId::Settings,
-            PopoutId::ControlPanel,
             PopoutId::WinX,
             PopoutId::Calendar,
             PopoutId::Language,
@@ -4149,8 +4224,10 @@ impl ShellApp {
             if let Err(err) = pop.surface.run_and_swap(|ctx| {
                 let files_escape_up =
                     id == PopoutId::Files && files_cwd.is_some() && ctx.input(|i| i.key_pressed(Key::Escape));
-                // Esc leaves the wallpaper picker, not the window.
-                let picker_escape = picker.is_some() && ctx.input(|i| i.key_pressed(Key::Escape));
+                // Esc leaves the wallpaper / colour picker, not the window.
+                let picker_open = picker.is_some()
+                    || (id == PopoutId::Personalize && personalize.color_picker.is_some());
+                let picker_escape = picker_open && ctx.input(|i| i.key_pressed(Key::Escape));
                 if ctx.input(|i| i.key_pressed(Key::Escape)) && !files_escape_up && !picker_escape {
                     hide = true;
                 }
@@ -4561,7 +4638,6 @@ impl ShellApp {
             PopoutId::Overflow,
             PopoutId::TaskMenu,
             PopoutId::Settings,
-            PopoutId::ControlPanel,
             PopoutId::WinX,
             PopoutId::Calendar,
             PopoutId::Language,
@@ -5009,7 +5085,12 @@ impl ShellApp {
                 }
             }
             BarCmd::OpenWinX => self.show_popout(PopoutId::WinX, event_loop),
-            BarCmd::OpenControlPanel => self.toggle_popout(PopoutId::ControlPanel, event_loop),
+            BarCmd::OpenControlPanel => {
+                self.hide_popout(PopoutId::Settings, event_loop);
+                self.open_control_panel(event_loop);
+            }
+            BarCmd::CplClose => self.hide_popout(PopoutId::ControlPanel, event_loop),
+            BarCmd::CplDrag => self.start_popout_drag(PopoutId::ControlPanel),
             BarCmd::SetLiteShellShell => {
                 match crate::shell_swap::set_liteshell_shell() {
                     Ok(host) => {
@@ -5039,7 +5120,7 @@ impl ShellApp {
                 }
                 self.request_personalize_redraw();
             }
-            BarCmd::LaunchCpl(name) => cpl::launch(name),
+            BarCmd::LaunchCplAction(action) => self.run_cpl_action(event_loop, action),
             BarCmd::WinXLaunch(id) => {
                 winx::launch(id);
                 self.hide_popout(PopoutId::WinX, event_loop);
@@ -5228,6 +5309,18 @@ impl ShellApp {
     }
 
     fn request_visible_popouts(&self) {
+        self.request_popouts(|_, _| true);
+    }
+
+    /// Clock ticks and repaints another surface asked for. The Control Panel hub shows
+    /// nothing live, so it repaints only for itself — idle while the mouse is still.
+    fn request_live_popouts(&self, source: Option<WindowId>) {
+        self.request_popouts(|id, pop| {
+            id != PopoutId::ControlPanel || source == Some(pop.window_id())
+        });
+    }
+
+    fn request_popouts(&self, wanted: impl Fn(PopoutId, &PopoutWin) -> bool) {
         for id in [
             PopoutId::Start,
             PopoutId::Wifi,
@@ -5246,7 +5339,7 @@ impl ShellApp {
             PopoutId::Display,
         ] {
             if let Some(pop) = self.popout(id) {
-                if pop.visible {
+                if pop.visible && wanted(id, pop) {
                     pop.surface.window().request_redraw();
                 }
             }
@@ -5511,9 +5604,9 @@ impl ApplicationHandler<UserEvent> for ShellApp {
                 self.activate_task_number(event_loop, index, mods);
             }
             UserEvent::TaskNavigate(nav) => self.on_task_nav(event_loop, nav),
-            UserEvent::RequestRedraw => {
+            UserEvent::RequestRedraw(source) => {
                 self.request_bar_redraw();
-                self.request_visible_popouts();
+                self.request_live_popouts(source);
             }
             UserEvent::StartIconReady { key, rgba, px } => {
                 self.apply_start_icon(key, rgba, px);
@@ -5530,28 +5623,6 @@ impl ApplicationHandler<UserEvent> for ShellApp {
             UserEvent::FloatingSettled => {
                 self.save_popout_sizes();
                 self.request_visible_popouts();
-            }
-            UserEvent::ColorPicked(target, picked) => {
-                self.personalize_state.picker_open = false;
-                match (target, picked) {
-                    (ColorTarget::Background, Some(color)) => {
-                        self.personalize_state.color = color;
-                        self.apply_personalize_background();
-                    }
-                    (ColorTarget::Panel, Some(color)) => {
-                        let mut next = self.settings.clone();
-                        next.panel_rgb = Some(color);
-                        self.apply_bar_cmd(event_loop, BarCmd::ReplaceSettings(next));
-                    }
-                    (ColorTarget::EdgeAccent, Some(color)) => {
-                        let mut next = self.settings.clone();
-                        next.edge_accent_rgb = color;
-                        next.edge_accent_enabled |= !next.window_accent_enabled;
-                        self.apply_bar_cmd(event_loop, BarCmd::ReplaceSettings(next));
-                    }
-                    (_, None) => {}
-                }
-                self.request_personalize_redraw();
             }
             UserEvent::PersonalizeApplied(result) => {
                 if let Err(err) = result {
@@ -5598,7 +5669,7 @@ impl ApplicationHandler<UserEvent> for ShellApp {
             self.tick_display_confirm();
             self.tick_auto_hide();
             self.request_bar_redraw();
-            self.request_visible_popouts();
+            self.request_live_popouts(None);
             event_loop.set_control_flow(self.wait_flow());
         }
     }
@@ -10074,33 +10145,43 @@ fn paint_bar_settings_cards(ui: &mut egui::Ui, settings: &Settings) -> BarCmd {
     cmd
 }
 
+/// Control Panel hub — floating window: LiteShell pages and classic applets by category.
 fn paint_cpl_panel(ui: &mut egui::Ui) -> BarCmd {
     let mut cmd = BarCmd::None;
-    ui.colored_label(chrome::text(), loc::t("Панель керування", "Control Panel"));
-    ui.colored_label(
-        chrome::muted(),
-        loc::t(
-            "Відкриває аплети Windows через control.exe /name (канонічні імена Microsoft).",
-            "Opens Windows applets via control.exe /name (Microsoft Learn canonical names).",
-        ),
+    ui.set_width(ui.available_width());
+    match floating_header(ui, loc::t("Панель керування", "Control Panel")) {
+        FloatingHeader::Close => cmd = BarCmd::CplClose,
+        FloatingHeader::Drag => cmd = BarCmd::CplDrag,
+        FloatingHeader::None => {}
+    }
+    ui.label(
+        RichText::new(loc::t(
+            "Сторінки LiteShell і класичні аплети Windows.",
+            "LiteShell pages and classic Windows applets.",
+        ))
+        .color(chrome::muted())
+        .size(12.0),
     );
+    // The list takes what the window leaves — the user sizes it (M2).
     egui::ScrollArea::vertical()
-        .max_height(420.0)
-        .auto_shrink([false, true])
+        .id_salt("liteshell-cpl")
+        .max_height(ui.available_height())
+        .auto_shrink([false, false])
         .show(ui, |ui| {
             for category in cpl::categories() {
-                ui.colored_label(chrome::muted(), category);
-                for item in cpl::ITEMS.iter().filter(|i| i.category == category) {
+                personalize_caption(ui, category);
+                for item in cpl::items().iter().filter(|i| i.category() == category) {
                     if ui
                         .add(
-                            Button::new(item.title)
+                            Button::new(item.title())
                                 .fill(chrome::elevated())
+                                .corner_radius(chrome::row_rounding())
                                 .sense(Sense::click())
-                                .min_size(Vec2::new(ui.available_width(), 28.0)),
+                                .min_size(Vec2::new(ui.available_width(), 30.0)),
                         )
                         .clicked()
                     {
-                        cmd = BarCmd::LaunchCpl(item.canonical);
+                        cmd = BarCmd::LaunchCplAction(item.action());
                     }
                 }
             }
@@ -10494,9 +10575,12 @@ fn paint_personalize_panel(
     let mut cmd: Option<PersonalizeCmd> = None;
     let mut next = view;
     ui.set_width(ui.available_width());
-    let title = match picker {
-        Some(_) => loc::t("Вибір шпалер", "Choose a wallpaper"),
-        None => loc::t("Персоналізація", "Personalization"),
+    let title = match (picker, &state.color_picker) {
+        (Some(_), _) => loc::t("Вибір шпалер", "Choose a wallpaper"),
+        (None, Some((ColorTarget::Background, _))) => loc::t("Колір фону", "Background color"),
+        (None, Some((ColorTarget::Panel, _))) => loc::t("Колір панелі", "Panel color"),
+        (None, Some((ColorTarget::EdgeAccent, _))) => loc::t("Колір підсвітки", "Accent color"),
+        (None, None) => loc::t("Персоналізація", "Personalization"),
     };
     match floating_header(ui, title) {
         FloatingHeader::Close => cmd = Some(PersonalizeCmd::Close),
@@ -10506,6 +10590,11 @@ fn paint_personalize_panel(
     if let Some(picker) = picker {
         let picked = paint_wallpaper_picker(ui, picker);
         // Header clicks first.
+        return cmd.or(picked).map_or(BarCmd::None, BarCmd::Personalize);
+    }
+    if let Some((_, color_picker)) = &state.color_picker {
+        let picked = personalization::paint_color_picker(ui, color_picker)
+            .map(PersonalizeCmd::ColorPicker);
         return cmd.or(picked).map_or(BarCmd::None, BarCmd::Personalize);
     }
     ui.horizontal(|ui| {
@@ -10550,7 +10639,7 @@ fn paint_personalize_panel(
                 ui.horizontal(|ui| {
                     if ui
                         .add_enabled(
-                            !state.picker_open,
+                            state.color_picker.is_none(),
                             Button::new(loc::t("Огляд…", "Browse…"))
                                 .fill(chrome::panel())
                                 .corner_radius(chrome::pill_rounding()),
@@ -10617,7 +10706,7 @@ fn paint_personalize_panel(
                     personalize_swatch(ui, state.color, true);
                     if ui
                         .add_enabled(
-                            !state.picker_open,
+                            state.color_picker.is_none(),
                             Button::new(loc::t("Інший колір…", "Other color…"))
                                 .fill(chrome::panel())
                                 .corner_radius(chrome::pill_rounding()),
@@ -10778,7 +10867,7 @@ fn paint_personalize_panel(
                     }
                     if ui
                         .add_enabled(
-                            !state.picker_open,
+                            state.color_picker.is_none(),
                             Button::new(loc::t("Інший…", "Other…"))
                                 .fill(chrome::panel())
                                 .corner_radius(chrome::pill_rounding()),
@@ -10846,7 +10935,7 @@ fn paint_personalize_panel(
                     );
                     if ui
                         .add_enabled(
-                            !state.picker_open,
+                            state.color_picker.is_none(),
                             Button::new(loc::t("Інший…", "Other…"))
                                 .fill(chrome::panel())
                                 .corner_radius(chrome::pill_rounding()),
