@@ -8,8 +8,9 @@ use windows::core::w;
 use windows::Win32::Foundation::{GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
-    KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, VIRTUAL_KEY, VK_F24, VK_LCONTROL, VK_LWIN, VK_TAB,
+    GetAsyncKeyState, MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE,
+    KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, VIRTUAL_KEY, VK_F24,
+    VK_LCONTROL, VK_LMENU, VK_LWIN, VK_MENU, VK_RMENU, VK_TAB,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, CallNextHookEx, CreateWindowExW, DefWindowProcW, DispatchMessageW,
@@ -34,6 +35,7 @@ const WM_CHORD: u32 = WM_USER + 2;
 const WM_CHORD_WIN_UP: u32 = WM_USER + 3;
 const WM_ALLOW_FG: u32 = WM_USER + 4;
 const WM_LOG: u32 = WM_USER + 5;
+const WM_ALT_MASK: u32 = WM_USER + 6;
 
 const LOG_WIN_DOWN_SWALLOW: usize = 1;
 const LOG_WIN_UP_SOLO: usize = 2;
@@ -184,6 +186,7 @@ unsafe extern "system" fn host_wndproc(
             WM_ALLOW_FG => {
                 let _ = AllowSetForegroundWindow(ASFW_ANY);
             }
+            WM_ALT_MASK => inject_alt_menu_mask(),
             WM_LOG => write_hook_log(wparam.0, lparam.0 as u32),
             _ => return DefWindowProcW(hwnd, msg, wparam, lparam),
         }
@@ -233,8 +236,19 @@ fn handle_physical_key(info: &KBDLLHOOKSTRUCT, msg: u32) -> bool {
     let vk = info.vkCode as u16;
     let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
     let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
-    let outcome = MACHINE.with(|m| m.borrow_mut().on_key(vk, is_down, is_up, false));
-    for cmd in &outcome.cmds {
+    let is_alt = vk == VK_MENU.0 || vk == VK_LMENU.0 || vk == VK_RMENU.0;
+    let (lost, outcome) = MACHINE.with(|m| {
+        let mut m = m.borrow_mut();
+        // Alt is never swallowed, so the OS state is the truth: a key-up the hook missed
+        // (secure desktop, lock screen) must not leave every Tab an Alt+Tab.
+        let lost = if !is_alt && m.alt_held() && !os_alt_down() {
+            m.alt_lost()
+        } else {
+            Vec::new()
+        };
+        (lost, m.on_key(vk, is_down, is_up, false))
+    });
+    for cmd in lost.iter().chain(&outcome.cmds) {
         apply_host_cmd(cmd);
     }
     if vk == VK_LWIN.0 {
@@ -300,6 +314,7 @@ fn apply_host_cmd(cmd: &HostCmd) {
                 backward: *backward,
             });
         }
+        HostCmd::AltMenuMask => post_host(WM_ALT_MASK, 0, 0),
         HostCmd::AltTabCommit => wake_ui(HotkeyWake::AltTabCommit),
         HostCmd::AltTabCancel => wake_ui(HotkeyWake::AltTabCancel),
         HostCmd::OpenDesksOverview => {
@@ -382,6 +397,36 @@ fn inject_start_cancel_mask() {
     ];
     unsafe {
         SendInput(&events, size_of::<INPUT>() as i32);
+    }
+}
+
+/// One tap of the menu-mask key, Alt held: the app no longer takes the coming Alt-up for
+/// a lone Alt press (which opens its menu bar). No modifier is touched.
+fn inject_alt_menu_mask() {
+    let e8_scan = scan_or(VK_START_CANCEL, SCAN_MENU_MASK);
+    let events = [
+        key_input(VK_START_CANCEL, e8_scan, false),
+        key_input(VK_START_CANCEL, e8_scan, true),
+    ];
+    unsafe {
+        SendInput(&events, size_of::<INPUT>() as i32);
+    }
+}
+
+fn os_alt_down() -> bool {
+    unsafe { GetAsyncKeyState(i32::from(VK_MENU.0)) < 0 }
+}
+
+/// Call right before `SetForegroundWindow` on another app's window: the Alt-up that commits
+/// Alt+Tab goes to the foreground app, so this process is not the one with the last input.
+/// An empty mouse input makes it so again; it moves nothing and presses nothing.
+pub fn unlock_foreground() {
+    let input = INPUT {
+        r#type: INPUT_MOUSE,
+        ..Default::default()
+    };
+    unsafe {
+        SendInput(&[input], size_of::<INPUT>() as i32);
     }
 }
 

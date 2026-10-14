@@ -2809,17 +2809,33 @@ impl ShellApp {
         self.task_nav = None;
         // The hover preview of a bar tile would sit over the overlay.
         self.clear_thumb_preview();
+        let started = Instant::now();
         let entries = switcher::entries_current_desk(&self.our_hwnds());
         if entries.is_empty() {
             return;
         }
+        let listed = started.elapsed();
         self.switcher_index = switcher::step_index(entries.len(), 0, backward);
         self.switcher_entries = entries;
         self.switcher_open = true;
+        // The first frame is the tiles alone: `sync_switcher_thumbs` registers no DWM
+        // thumbnail while the overlay is parked, so the reveal does not wait for them.
         self.present_popout(PopoutId::Switcher, false, event_loop);
         if !self.popout_visible(PopoutId::Switcher) {
             self.switcher_open = false;
+            return;
         }
+        // On screen now: the next frame adds the live previews, with the index of any
+        // step that queued up meanwhile.
+        if let Some(pop) = self.popout(PopoutId::Switcher) {
+            pop.surface.window().request_redraw();
+        }
+        logutil::info(&format!(
+            "ui switcher shown in {} ms (list {} ms) windows={}",
+            started.elapsed().as_millis(),
+            listed.as_millis(),
+            self.switcher_entries.len()
+        ));
     }
 
     /// Live DWM previews into the tiles the switcher just painted.
@@ -2827,6 +2843,10 @@ impl ShellApp {
         let Some(pop) = self.popout(PopoutId::Switcher).filter(|pop| pop.visible) else {
             return;
         };
+        // Parked for the first paint: the previews come with the first on-screen frame.
+        if pop.surface.hold_offscreen {
+            return;
+        }
         let Some(hwnd) = pop.surface.hwnd() else {
             return;
         };
@@ -2856,6 +2876,7 @@ impl ShellApp {
         self.clear_thumb_preview();
         self.hide_popout(PopoutId::Switcher, event_loop);
         if let Some(hwnd) = target {
+            hotkey::unlock_foreground();
             taskbar::activate(hwnd, false);
         }
     }

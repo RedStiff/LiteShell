@@ -1,5 +1,9 @@
 //! Pure Left-Win state machine. No HWND, no SendInput — safe to unit-test.
 //! Virtual-key 0x5B is VK_LWIN (winuser.h).
+//!
+//! Swallow discipline: Left Win is swallowed end to end (the OS never sees it down), so
+//! nothing has to be released afterwards. Shift / Ctrl / Alt are never swallowed, neither
+//! down nor up — a swallowed key-up of a modifier the OS saw go down leaves it stuck.
 
 pub const VK_LWIN: u16 = 0x5B;
 const VK_0: u16 = 0x30;
@@ -117,6 +121,9 @@ pub enum HostCmd {
     DeskDelta { delta: i32 },
     /// Alt+Tab / Alt+Shift+Tab — open or step the window switcher.
     AltTabStep { backward: bool },
+    /// First Tab of an Alt+Tab session: tap the menu-mask key while Alt is down, so the
+    /// Alt key-up that ends the session does not open the menu bar of the app.
+    AltMenuMask,
     /// Alt released while the switcher is open — activate selection.
     AltTabCommit,
     /// Esc while switcher open — dismiss without activating.
@@ -170,6 +177,8 @@ pub struct WinKeyMachine {
     run_vk: Option<u16>,
     /// Alt+Tab switcher session is live (Tab steps until Alt up / Esc).
     alt_tab: bool,
+    /// Tab swallowed with Alt or Win, so its repeat and key-up stay swallowed.
+    tab_down: bool,
 }
 
 impl WinKeyMachine {
@@ -206,6 +215,21 @@ impl WinKeyMachine {
     pub fn mark_chord_replayed(&mut self) {
         self.win_replayed = true;
         self.chord_queued = false;
+    }
+
+    /// The OS reports Alt released while a bit is still set here: its key-up never reached
+    /// the hook (secure desktop, lock screen). Drops the bits and a live Alt+Tab session.
+    pub fn alt_lost(&mut self) -> Vec<HostCmd> {
+        self.alt_bits = 0;
+        if std::mem::take(&mut self.alt_tab) {
+            vec![HostCmd::AltTabCancel]
+        } else {
+            Vec::new()
+        }
+    }
+
+    pub fn alt_held(&self) -> bool {
+        self.alt_bits != 0
     }
 
     /// `injected` must already include LLKHF_INJECTED / LOWER_IL / extraInfo magic.
@@ -285,14 +309,15 @@ impl WinKeyMachine {
                 }
             } else if is_up {
                 self.clear_mod_bit(kind, bit);
-                // Alt released while Alt+Tab switcher is open → commit.
+                // Alt released while Alt+Tab switcher is open → commit. The key-up still
+                // goes to the OS: it saw the key-down, and would keep Alt held without it.
                 if matches!(kind, ModKind::Alt)
                     && self.alt_bits == 0
                     && self.alt_tab
                 {
                     self.alt_tab = false;
                     return KeyOutcome {
-                        swallow: true,
+                        swallow: false,
                         cmds: vec![HostCmd::AltTabCommit],
                     };
                 }
@@ -303,18 +328,34 @@ impl WinKeyMachine {
             };
         }
 
+        if vk == VK_TAB && is_up && self.tab_down {
+            self.tab_down = false;
+            return KeyOutcome {
+                swallow: true,
+                cmds: Vec::new(),
+            };
+        }
+
         // Alt+Tab / Alt+Shift+Tab — own switcher (swallow so OS Alt+Tab does not flash).
+        // A held Tab keeps stepping, as in the system switcher.
         if vk == VK_TAB
             && is_down
             && self.alt_bits != 0
             && self.lwin_held == false
             && self.ctrl_bits == 0
         {
+            let first = !self.alt_tab;
             self.alt_tab = true;
+            self.tab_down = true;
             let backward = self.shift_bits != 0;
+            let mut cmds = Vec::new();
+            if first {
+                cmds.push(HostCmd::AltMenuMask);
+            }
+            cmds.push(HostCmd::AltTabStep { backward });
             return KeyOutcome {
                 swallow: true,
-                cmds: vec![HostCmd::AltTabStep { backward }],
+                cmds,
             };
         }
 
@@ -336,9 +377,28 @@ impl WinKeyMachine {
             && self.shift_bits == 0
         {
             self.saw_combo = true;
+            // The overview is a toggle: a held Tab must not flip it on every repeat.
+            let repeat = self.tab_down;
+            self.tab_down = true;
             return KeyOutcome {
                 swallow: true,
-                cmds: vec![HostCmd::OpenDesksOverview],
+                cmds: if repeat {
+                    Vec::new()
+                } else {
+                    vec![HostCmd::OpenDesksOverview]
+                },
+            };
+        }
+
+        // Tab still held after its chord ended (Alt released first): no stray Tab repeats
+        // into the window that was just activated.
+        if vk == VK_TAB && is_down && self.tab_down {
+            if self.lwin_held {
+                self.saw_combo = true;
+            }
+            return KeyOutcome {
+                swallow: true,
+                cmds: Vec::new(),
             };
         }
 
@@ -957,4 +1017,187 @@ mod tests {
         assert!(!win_up.cmds.contains(&HostCmd::ToggleMenu));
     }
 
+    /// Keys the OS saw go down and not up again: `swallow` hides an event from it.
+    #[derive(Default)]
+    struct OsKeys(Vec<u16>);
+
+    impl OsKeys {
+        fn feed(&mut self, m: &mut WinKeyMachine, vk: u16, is_down: bool) -> KeyOutcome {
+            let o = m.on_key(vk, is_down, !is_down, false);
+            if !o.swallow {
+                self.0.retain(|held| *held != vk);
+                if is_down {
+                    self.0.push(vk);
+                }
+            }
+            o
+        }
+    }
+
+    #[test]
+    fn alt_tab_commit_passes_alt_up_to_the_os() {
+        let mut m = WinKeyMachine::new();
+        let mut os = OsKeys::default();
+        let alt = os.feed(&mut m, VK_LMENU, true);
+        assert!(!alt.swallow);
+        assert!(alt.cmds.is_empty());
+
+        let tab = os.feed(&mut m, VK_TAB, true);
+        assert!(tab.swallow, "Tab never reaches the system switcher");
+        assert_eq!(
+            tab.cmds,
+            vec![HostCmd::AltMenuMask, HostCmd::AltTabStep { backward: false }]
+        );
+        assert!(os.feed(&mut m, VK_TAB, false).swallow);
+
+        let alt_up = os.feed(&mut m, VK_LMENU, false);
+        assert!(!alt_up.swallow, "a swallowed Alt-up leaves Alt stuck in the OS");
+        assert_eq!(alt_up.cmds, vec![HostCmd::AltTabCommit]);
+        assert!(!m.alt_tab);
+        assert!(!m.alt_held());
+        assert!(os.0.is_empty(), "OS still holds {:?}", os.0);
+
+        // A second Alt-up (the generic VK after the left one) commits nothing.
+        let again = os.feed(&mut m, VK_MENU, false);
+        assert!(!again.swallow);
+        assert!(again.cmds.is_empty());
+        // Plain Tab is the application's again.
+        let plain = os.feed(&mut m, VK_TAB, true);
+        assert!(!plain.swallow);
+        assert!(plain.cmds.is_empty());
+    }
+
+    #[test]
+    fn alt_tab_steps_on_every_tab_and_masks_once() {
+        let mut m = WinKeyMachine::new();
+        down(&mut m, VK_LMENU, false);
+        assert!(down(&mut m, VK_TAB, false).cmds.contains(&HostCmd::AltMenuMask));
+        // Auto-repeat and a second press both step, without another mask.
+        assert_eq!(
+            down(&mut m, VK_TAB, false).cmds,
+            vec![HostCmd::AltTabStep { backward: false }]
+        );
+        up(&mut m, VK_TAB, false);
+        down(&mut m, VK_LSHIFT, false);
+        assert_eq!(
+            down(&mut m, VK_TAB, false).cmds,
+            vec![HostCmd::AltTabStep { backward: true }]
+        );
+        // Shift released inside the session is not the commit.
+        let shift_up = up(&mut m, VK_LSHIFT, false);
+        assert!(!shift_up.swallow);
+        assert!(shift_up.cmds.is_empty());
+        assert!(m.alt_tab);
+    }
+
+    #[test]
+    fn alt_tab_commits_only_when_both_alts_are_up() {
+        let mut m = WinKeyMachine::new();
+        down(&mut m, VK_LMENU, false);
+        down(&mut m, VK_RMENU, false);
+        down(&mut m, VK_TAB, false);
+        let first = up(&mut m, VK_LMENU, false);
+        assert!(!first.swallow);
+        assert!(first.cmds.is_empty());
+        assert!(m.alt_tab);
+        let last = up(&mut m, VK_RMENU, false);
+        assert!(!last.swallow);
+        assert_eq!(last.cmds, vec![HostCmd::AltTabCommit]);
+        assert!(!m.alt_tab);
+    }
+
+    #[test]
+    fn alt_tab_escape_cancels_and_alt_up_still_reaches_the_os() {
+        let mut m = WinKeyMachine::new();
+        let mut os = OsKeys::default();
+        os.feed(&mut m, VK_LMENU, true);
+        os.feed(&mut m, VK_TAB, true);
+        os.feed(&mut m, VK_TAB, false);
+        let esc = os.feed(&mut m, VK_ESCAPE, true);
+        assert!(esc.swallow);
+        assert_eq!(esc.cmds, vec![HostCmd::AltTabCancel]);
+        assert!(!m.alt_tab);
+
+        let alt_up = os.feed(&mut m, VK_LMENU, false);
+        assert!(!alt_up.swallow);
+        assert!(alt_up.cmds.is_empty(), "a cancelled session commits nothing");
+        assert!(os.0.is_empty(), "OS still holds {:?}", os.0);
+        // Esc outside a session is the application's.
+        assert!(!down(&mut m, VK_ESCAPE, false).swallow);
+    }
+
+    #[test]
+    fn tab_held_past_alt_up_does_not_type_into_the_new_window() {
+        let mut m = WinKeyMachine::new();
+        down(&mut m, VK_LMENU, false);
+        down(&mut m, VK_TAB, false);
+        assert_eq!(up(&mut m, VK_LMENU, false).cmds, vec![HostCmd::AltTabCommit]);
+        let repeat = down(&mut m, VK_TAB, false);
+        assert!(repeat.swallow);
+        assert!(repeat.cmds.is_empty());
+        assert!(up(&mut m, VK_TAB, false).swallow);
+        assert!(!down(&mut m, VK_TAB, false).swallow);
+    }
+
+    #[test]
+    fn alt_lost_ends_the_session_when_the_key_up_was_missed() {
+        let mut m = WinKeyMachine::new();
+        down(&mut m, VK_LMENU, false);
+        down(&mut m, VK_TAB, false);
+        up(&mut m, VK_TAB, false);
+        assert_eq!(m.alt_lost(), vec![HostCmd::AltTabCancel]);
+        assert!(!m.alt_tab);
+        assert!(!m.alt_held());
+        let tab = down(&mut m, VK_TAB, false);
+        assert!(!tab.swallow, "Tab is not an Alt+Tab step once Alt is gone");
+        assert!(tab.cmds.is_empty());
+        assert!(m.alt_lost().is_empty());
+    }
+
+    #[test]
+    fn win_tab_opens_overview_once_and_leaves_nothing_held() {
+        let mut m = WinKeyMachine::new();
+        let mut os = OsKeys::default();
+        let win = os.feed(&mut m, VK_LWIN, true);
+        assert!(win.swallow);
+        let tab = os.feed(&mut m, VK_TAB, true);
+        assert!(tab.swallow);
+        assert_eq!(tab.cmds, vec![HostCmd::OpenDesksOverview]);
+        assert!(!tab.would_inject_lwin());
+        // Auto-repeat of a held Tab must not toggle the overview shut again.
+        let repeat = os.feed(&mut m, VK_TAB, true);
+        assert!(repeat.swallow);
+        assert!(repeat.cmds.is_empty());
+        assert!(os.feed(&mut m, VK_TAB, false).swallow);
+
+        let win_up = os.feed(&mut m, VK_LWIN, false);
+        assert!(win_up.swallow);
+        assert!(win_up.cmds.is_empty(), "no Start toggle, no LWin replay to undo");
+        assert!(!m.lwin_held);
+        assert!(!m.win_replayed);
+        assert!(!m.chord_queued);
+        assert!(!m.tab_down);
+        assert!(os.0.is_empty(), "OS still holds {:?}", os.0);
+
+        // The next Win+Tab toggles again; a solo Win is still Start.
+        down(&mut m, VK_LWIN, false);
+        assert_eq!(down(&mut m, VK_TAB, false).cmds, vec![HostCmd::OpenDesksOverview]);
+        up(&mut m, VK_TAB, false);
+        up(&mut m, VK_LWIN, false);
+        down(&mut m, VK_LWIN, false);
+        assert!(up(&mut m, VK_LWIN, false).cmds.contains(&HostCmd::ToggleMenu));
+    }
+
+    #[test]
+    fn win_up_before_tab_up_still_ends_clean() {
+        let mut m = WinKeyMachine::new();
+        down(&mut m, VK_LWIN, false);
+        down(&mut m, VK_TAB, false);
+        let win_up = up(&mut m, VK_LWIN, false);
+        assert!(win_up.swallow);
+        assert!(win_up.cmds.is_empty());
+        assert!(!m.lwin_held);
+        assert!(up(&mut m, VK_TAB, false).swallow);
+        assert!(!m.tab_down);
+    }
 }
