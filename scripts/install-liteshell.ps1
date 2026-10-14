@@ -8,7 +8,8 @@
 
 [CmdletBinding(SupportsShouldProcess = $true)]
 param(
-    # Folder with liteshell.exe (default: target\release, else the folder of this script).
+    # Folder with liteshell.exe (default: <script>\bin of a release package, else target\release,
+    # else the folder of this script).
     [string]$Source,
     # App root. LiteShell itself always keeps settings/layout/host in %LOCALAPPDATA%\LiteShell.
     [string]$Root = (Join-Path $env:LOCALAPPDATA "LiteShell"),
@@ -25,6 +26,7 @@ $dllName = "liteshell_tray_hook.dll"
 
 if (-not $Source) {
     $candidates = @(
+        (Join-Path $PSScriptRoot "bin"),
         (Join-Path (Split-Path $PSScriptRoot -Parent) "target\release"),
         $PSScriptRoot,
         (Split-Path $PSScriptRoot -Parent)
@@ -89,6 +91,8 @@ function Install-File([string]$From, [string]$To) {
         Copy-Item -Path $From -Destination $To -Force
         Write-Host "  (in use: previous copy kept as $(Split-Path $aside -Leaf) until next install)"
     }
+    # Copied from a downloaded zip: drop Mark-of-the-Web so SmartScreen does not block launch.
+    if (-not $WhatIfPreference) { Unblock-File -Path $To -ErrorAction SilentlyContinue }
     if (-not $WhatIfPreference) { Write-Host "Installed $To" }
 }
 

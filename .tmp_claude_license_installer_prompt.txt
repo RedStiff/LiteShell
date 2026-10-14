@@ -1,0 +1,29 @@
+LiteShell (Windows sole-shell). Do not commit. Short UA summary when done.
+
+## Goal
+1) Add a LICENSE file (Ukrainian + English short sections OK) with:
+   - Copyright notice for the author (use repo/git user or "LiteShell author" / RedStiff if that matches git — check git log -1 --format='%an <%ae>').
+   - Non-commercial use only without prior written consent of the author.
+   - Prohibition of use on computers owned/operated by organizations (companies, NGOs, government, schools, etc.) without the author's explicit written consent.
+   - Personal / evaluation / non-commercial research use allowed.
+   - Software is provided AS IS, no warranty.
+   - Statement that AI tools were used in creating this software.
+   - Statement that use of this software expresses the user's absolute support for Ukraine in its fight against Russian aggression. (Clear, non-ambiguous; Ukrainian + English.)
+2) Point README at LICENSE (one short License section).
+3) Create a **release installer package** for trying on another machine:
+   - Script `scripts/package-release.ps1` that:
+     - runs `cargo build --release` (or accepts -SkipBuild if exe fresh)
+     - creates `dist/LiteShell-<version-or-date>/` with:
+       - `bin/liteshell.exe`, `bin/liteshell_tray_hook.dll` (from target\release)
+       - `LICENSE`, `README.md` (or short INSTALL.md)
+       - `install-liteshell.ps1`, `uninstall-liteshell.ps1`, `set-liteshell-shell.ps1`, `restore-explorer-shell.ps1` (from scripts/, paths adjusted so -Source defaults to package bin)
+       - optional `Install.cmd` one-click that runs install-liteshell.ps1 with Bypass
+     - zips to `dist/LiteShell-<stamp>.zip`
+   - Ensure install script still works when run from the unzipped package (Source = package\bin).
+   - Do NOT require admin; per-user %LOCALAPPDATA%\LiteShell as today.
+4) Run the packaging script so the zip exists under `dist\`.
+5) Print the full path to the zip at the end.
+
+Out of scope: code signing, MSI/Inno unless already trivial; no mass service disables.
+
+If install scripts need tiny path tweaks for packaged layout, do them carefully.

@@ -149,6 +149,9 @@ const ACCENT_SWEEP: Duration = Duration::from_secs(120);
 /// B5.4: re-hide ShellHost / Copilot top-level windows that came back (process
 /// restarted, Win+A / Copilot hotkey). Independent of bar geometry; SW_HIDE only.
 const SHELLHOST_REHIDE: Duration = Duration::from_secs(15);
+/// After `SHELLHOST_IDLE_CYCLES` sweeps in a row hid nothing, sweep this rarely instead.
+const SHELLHOST_REHIDE_IDLE: Duration = Duration::from_secs(60);
+const SHELLHOST_IDLE_CYCLES: u8 = 4;
 /// `desktop::tick`: panic.flag poll, F3 ARW_HIDE reassert, F4 hook + pending parks.
 /// `desktop::sync` itself only runs on bar-geometry changes (quiet reconcile).
 const DESKTOP_TICK: Duration = Duration::from_secs(2);
@@ -901,6 +904,11 @@ struct ShellApp {
     accent_sweep_at: Instant,
     /// Last B5.4 ShellHost soft-hide sweep (`SHELLHOST_REHIDE`).
     shellhost_rehide_at: Instant,
+    /// Consecutive ShellHost sweeps that hid nothing (backs the sweep off to
+    /// `SHELLHOST_REHIDE_IDLE`).
+    shellhost_idle_sweeps: u8,
+    /// Bar HWNDs seen not visible at the last `DESKTOP_TICK` (hide / show logging).
+    bar_hidden_seen: Vec<isize>,
     /// Last `desktop::tick` (`DESKTOP_TICK`).
     desktop_tick_at: Instant,
     /// Foreground window at the previous flyout poll; `None` = no flyout was open.
@@ -1053,6 +1061,8 @@ impl ShellApp {
             fg_poll_at: Instant::now(),
             accent_sweep_at: Instant::now(),
             shellhost_rehide_at: Instant::now(),
+            shellhost_idle_sweeps: 0,
+            bar_hidden_seen: Vec::new(),
             desktop_tick_at: Instant::now(),
             flyout_poll_fg: None,
             flyout_mouse_down: false,
@@ -1945,6 +1955,41 @@ impl ShellApp {
     /// - flyouts close when the user clicks another app or the foreground moves to one.
     ///   Focus loss and the shell hook miss the app that kept the foreground all along
     ///   (the flyout never got it), so a click there is read off the mouse itself.
+    /// P1 diagnostics + safety net: the bar is never meant to be hidden (auto-hide slides
+    /// it off-screen, still visible). Log any hide / show and bring a hidden bar back.
+    fn watch_bar_visibility(&mut self) {
+        let mut bars: Vec<HWND> = Vec::new();
+        if let Some(hwnd) = self.bar.as_ref().and_then(GlowSurface::hwnd) {
+            bars.push(hwnd);
+        }
+        bars.extend(self.extra_bars.iter().filter_map(|bar| bar.hwnd()));
+        let mut hidden_now = Vec::new();
+        for hwnd in bars {
+            let raw = hwnd.0 as isize;
+            let visible =
+                unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd).as_bool() };
+            let was_hidden = self.bar_hidden_seen.contains(&raw);
+            if !visible {
+                hidden_now.push(raw);
+                if !was_hidden {
+                    logutil::info(&format!(
+                        "ui bar: hwnd={raw} found hidden (desk={}) — re-showing",
+                        crate::desks::current()
+                    ));
+                }
+                unsafe {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
+                        hwnd,
+                        windows::Win32::UI::WindowsAndMessaging::SW_SHOWNA,
+                    );
+                }
+            } else if was_hidden {
+                logutil::info(&format!("ui bar: hwnd={raw} visible again"));
+            }
+        }
+        self.bar_hidden_seen = hidden_now;
+    }
+
     fn tick_foreground(&mut self, event_loop: &ActiveEventLoop) {
         if self.fg_poll_at.elapsed() < Duration::from_millis(FLYOUT_POLL_MS) {
             return;
@@ -1966,13 +2011,22 @@ impl ShellApp {
         if self.desktop_tick_at.elapsed() >= DESKTOP_TICK {
             self.desktop_tick_at = Instant::now();
             crate::desktop::tick();
+            self.watch_bar_visibility();
         }
-        if self.shellhost_rehide_at.elapsed() >= SHELLHOST_REHIDE {
+        let rehide_every = if self.shellhost_idle_sweeps >= SHELLHOST_IDLE_CYCLES {
+            SHELLHOST_REHIDE_IDLE
+        } else {
+            SHELLHOST_REHIDE
+        };
+        if self.shellhost_rehide_at.elapsed() >= rehide_every {
             self.shellhost_rehide_at = Instant::now();
             if self.settings.declutter_shell_hosts {
                 let n = crate::slim_hosts::rehide_shellhost_surfaces();
                 if n > 0 {
+                    self.shellhost_idle_sweeps = 0;
                     logutil::info(&format!("slim_hosts: re-hid {n} ShellHost window(s)"));
+                } else {
+                    self.shellhost_idle_sweeps = self.shellhost_idle_sweeps.saturating_add(1);
                 }
             }
         }
@@ -11023,8 +11077,11 @@ fn paint_desks_overview(
         FloatingHeader::None => {}
     }
     let body_h = floating_body_height(ui, DESKS_OVERVIEW_HEIGHT_DIP);
-    let (body, _) =
+    let (outer, _) =
         ui.allocate_exact_size(Vec2::new(ui.available_width(), body_h), Sense::hover());
+    // Columns sit inset by the hover pad so the header button's expansion + stroke and the
+    // column fill stay inside the popout client (the window edge clips anything past it).
+    let body = outer.shrink(BAR_HOVER_OUTLINE_PAD);
     let count = desks.len().max(1) as f32;
     let col_w = ((body.width() - GAP * (count - 1.0)) / count).max(120.0);
     for (desk, entries) in desks.iter().enumerate() {
@@ -11056,6 +11113,7 @@ fn paint_desks_overview(
             |ui| {
                 // Room for the header button's hover expansion + stroke (same pad as the
                 // bar bands); GAP between columns is wider, so neighbours never overlap.
+                // `outer` = `body` + the pad, so the expanded clip stays inside the client.
                 ui.set_clip_rect(column.expand(BAR_HOVER_OUTLINE_PAD).intersect(ui.clip_rect()));
                 let head = RichText::new(format!("{} {}", loc::t("Стіл", "Desk"), desk + 1))
                     .color(chrome::text())

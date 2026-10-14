@@ -297,6 +297,12 @@ pub fn list_tasks(skip: &[isize]) -> Vec<TaskEntry> {
     collect(skip, Slot::Task)
 }
 
+/// Like `list_tasks`, plus windows LiteShell SW_HIDE'd because they live on another desk
+/// (Win+Tab overview). Bar / Alt+Tab keep using `list_tasks`.
+pub fn list_tasks_all_desks(skip: &[isize]) -> Vec<TaskEntry> {
+    collect(skip, Slot::TaskAllDesks)
+}
+
 pub fn window_monitor_rect(hwnd_raw: isize) -> Option<RECT> {
     if hwnd_raw == 0 {
         return None;
@@ -658,6 +664,8 @@ pub fn bar_rect_edge(monitor: RECT, scale: f32, extra_top_dip: f32, edge: BarEdg
 #[derive(Clone, Copy)]
 enum Slot {
     Task,
+    /// `Task` + desk-hidden windows (`desks::is_desk_hidden`).
+    TaskAllDesks,
     Overflow,
 }
 
@@ -722,14 +730,18 @@ fn classify_window(hwnd: HWND, skip: &[isize], slot: Slot) -> Option<TaskEntry> 
         let iconic = IsIconic(hwnd).as_bool();
         let cloaked = is_cloaked(hwnd);
 
-        let is_task = visible
-            && !cloaked
-            && !(tool && !app)
-            && !(owned && !app);
+        let shaped_task = !cloaked && !(tool && !app) && !(owned && !app);
+        let is_task = visible && shaped_task;
 
         match slot {
             Slot::Task => {
                 if !is_task {
+                    return None;
+                }
+            }
+            Slot::TaskAllDesks => {
+                let desk_hidden = !visible && crate::desks::is_desk_hidden(raw);
+                if !(shaped_task && (visible || desk_hidden)) {
                     return None;
                 }
             }
@@ -754,6 +766,28 @@ fn classify_window(hwnd: HWND, skip: &[isize], slot: Slot) -> Option<TaskEntry> 
             iconic,
         })
     }
+}
+
+/// LiteShell's own surfaces (bar, desktop, popouts, hook / tray hosts) by title or class.
+pub fn is_liteshell_name(title: &str, class: &str) -> bool {
+    title.starts_with("LiteShell") || class.starts_with("LiteShell")
+}
+
+/// Hard guard for every `SW_HIDE` / park / desk-hide path: never touch a window of this
+/// process or one named like a LiteShell surface (bar flicker / vanish, P1).
+pub fn is_liteshell_window(hwnd_raw: isize) -> bool {
+    if hwnd_raw == 0 {
+        return false;
+    }
+    let hwnd = HWND(hwnd_raw as *mut std::ffi::c_void);
+    let mut pid = 0u32;
+    unsafe {
+        let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    if pid != 0 && pid == std::process::id() {
+        return true;
+    }
+    is_liteshell_name(&window_title(hwnd), &window_class(hwnd))
 }
 
 fn is_cloaked(hwnd: HWND) -> bool {
@@ -810,6 +844,16 @@ pub fn prune_hwnd_order(map: &mut HashMap<isize, u64>, live: &[isize]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn liteshell_surfaces_are_recognised_by_name() {
+        assert!(is_liteshell_name("LiteShellBar", ""));
+        assert!(is_liteshell_name("LiteShellBar 2", "Window Class"));
+        assert!(is_liteshell_name("", "LiteShellDesktop"));
+        assert!(is_liteshell_name("LiteShellDesksOverview", ""));
+        assert!(!is_liteshell_name("Copilot", "Windows.UI.Core.CoreWindow"));
+        assert!(!is_liteshell_name("", "Shell_TrayWnd"));
+    }
 
     #[test]
     fn sticky_order_survives_zorder_shuffle() {

@@ -1,11 +1,16 @@
 # B1: register LiteShell as HKCU Winlogon Shell via the silent wscript host (liteshell-shell-host.vbs).
 # powershell -NoProfile -ExecutionPolicy Bypass -File "...\set-liteshell-shell.ps1"
-#   ... -Exe <path>   host launches this binary (install-liteshell.ps1 -RegisterShell); default target\release.
+#   ... -Exe <path>   host launches this binary (install-liteshell.ps1 -RegisterShell);
+#                     default <script>\bin (release package), else target\release.
 
 param([string]$Exe)
 
 $ErrorActionPreference = "Stop"
-$exe = if ($Exe) { $Exe } else { Join-Path (Split-Path $PSScriptRoot -Parent) "target\release\liteshell.exe" }
+$exe = if ($Exe) { $Exe } else {
+    # Release package layout: <package>\bin\liteshell.exe next to this script.
+    $packaged = Join-Path $PSScriptRoot "bin\liteshell.exe"
+    if (Test-Path $packaged) { $packaged } else { Join-Path (Split-Path $PSScriptRoot -Parent) "target\release\liteshell.exe" }
+}
 if (-not (Test-Path $exe)) {
     throw "Release binary missing: $exe. Build with: cargo build --release"
 }

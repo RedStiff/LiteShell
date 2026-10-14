@@ -360,6 +360,10 @@ unsafe extern "system" fn enum_shellhost(hwnd: HWND, lparam: LPARAM) -> windows:
     if hwnd.0.is_null() || !unsafe { IsWindowVisible(hwnd).as_bool() } {
         return TRUE;
     }
+    // Hard guard (P1): never a LiteShell bar / desktop / popout, whatever the basename.
+    if crate::taskbar::is_liteshell_window(hwnd.0 as isize) {
+        return TRUE;
+    }
     let exe = process_basename(hwnd);
     if !exe.eq_ignore_ascii_case("shellhost.exe") && !exe.eq_ignore_ascii_case("copilot.exe") {
         return TRUE;

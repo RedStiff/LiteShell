@@ -131,7 +131,8 @@ pub fn with_current_pins_mut(f: impl FnOnce(&mut Vec<Pin>)) {
 
 /// Assign a newly seen window to the current desk (idempotent if already mapped).
 pub fn note_window(hwnd: isize) {
-    if hwnd == 0 {
+    // Never tag LiteShell's own bar / desktop / popouts — `switch_to` would SW_HIDE them.
+    if hwnd == 0 || crate::taskbar::is_liteshell_window(hwnd) {
         return;
     }
     let desk = current();
@@ -165,6 +166,11 @@ fn apply_visibility(hwnd: isize, show: bool, hidden: &mut HashMap<isize, bool>) 
             hidden.remove(&hwnd);
             return;
         }
+        // Hard guard (P1): a LiteShell surface tagged by mistake is never desk-hidden.
+        if !show && crate::taskbar::is_liteshell_window(hwnd) {
+            hidden.remove(&hwnd);
+            return;
+        }
         if show {
             if hidden.remove(&hwnd).is_some() || !IsWindowVisible(h).as_bool() {
                 let _ = ShowWindow(h, SW_SHOWNA);
@@ -190,6 +196,12 @@ pub fn switch_to(desk: usize) {
     guard.current = desk;
     let map = guard.hwnd_desk.clone();
     for (hwnd, d) in map {
+        if crate::taskbar::is_liteshell_window(hwnd) {
+            logutil::info(&format!("desks: dropped LiteShell hwnd={hwnd} from desk map"));
+            guard.hwnd_desk.remove(&hwnd);
+            guard.hidden.remove(&hwnd);
+            continue;
+        }
         let show = d == desk;
         apply_visibility(hwnd, show, &mut guard.hidden);
     }
@@ -214,6 +226,14 @@ pub fn visible_on_current(hwnd: isize) -> bool {
         // Untagged: treat as current (will be noted on next activation).
         None => true,
     }
+}
+
+/// True while `switch_to` keeps this window SW_HIDE'd because it lives on another desk.
+pub fn is_desk_hidden(hwnd: isize) -> bool {
+    state()
+        .lock()
+        .map(|g| g.hidden.contains_key(&hwnd))
+        .unwrap_or(false)
 }
 
 pub fn forget(hwnd: isize) {

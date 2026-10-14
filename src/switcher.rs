@@ -32,15 +32,33 @@ pub fn entries_current_desk(skip: &[isize]) -> Vec<SwitcherEntry> {
         .collect()
 }
 
-/// Per-desk window lists for the overview (length = DESK_COUNT).
+/// Per-desk window lists for the overview (length = DESK_COUNT). Includes windows that
+/// `desks::switch_to` SW_HIDE'd on the other desks; untagged ones join the current desk.
 pub fn entries_all_desks(skip: &[isize]) -> [Vec<SwitcherEntry>; DESK_COUNT] {
+    let entries: Vec<SwitcherEntry> = taskbar::list_tasks_all_desks(skip)
+        .iter()
+        .map(|t| {
+            desks::note_window(t.hwnd);
+            SwitcherEntry::from(t)
+        })
+        .collect();
+    bucket_by_desk(entries, desks::desk_of, desks::current())
+}
+
+/// Split `entries` into desk columns: `desk_of` → its desk, unknown / out of range →
+/// `current`. Keeps the input order within each column.
+pub fn bucket_by_desk(
+    entries: Vec<SwitcherEntry>,
+    desk_of: impl Fn(isize) -> Option<usize>,
+    current: usize,
+) -> [Vec<SwitcherEntry>; DESK_COUNT] {
     let mut out: [Vec<SwitcherEntry>; DESK_COUNT] = Default::default();
-    for t in taskbar::list_tasks(skip) {
-        desks::note_window(t.hwnd);
-        let desk = desks::desk_of(t.hwnd).unwrap_or_else(desks::current);
-        if desk < DESK_COUNT {
-            out[desk].push(SwitcherEntry::from(&t));
-        }
+    let current = current.min(DESK_COUNT - 1);
+    for entry in entries {
+        let desk = desk_of(entry.hwnd)
+            .filter(|d| *d < DESK_COUNT)
+            .unwrap_or(current);
+        out[desk].push(entry);
     }
     out
 }
@@ -115,6 +133,29 @@ mod tests {
         assert_eq!(w, TILE_MIN_DIP);
         assert_eq!(cols, 14);
         assert_eq!(rows, 36);
+    }
+
+    #[test]
+    fn overview_buckets_every_desk() {
+        let e = |hwnd: isize| SwitcherEntry {
+            hwnd,
+            title: format!("w{hwnd}"),
+            exe: String::new(),
+        };
+        let desk_of = |hwnd: isize| match hwnd {
+            1 => Some(0),
+            2 => Some(2),
+            3 => Some(3),
+            4 => Some(9),
+            _ => None,
+        };
+        let cols = bucket_by_desk(vec![e(1), e(2), e(3), e(4), e(5), e(6)], desk_of, 1);
+        let ids = |i: usize| cols[i].iter().map(|x| x.hwnd).collect::<Vec<_>>();
+        assert_eq!(ids(0), vec![1]);
+        // Untagged + out-of-range land on the current desk, in input order.
+        assert_eq!(ids(1), vec![4, 5, 6]);
+        assert_eq!(ids(2), vec![2]);
+        assert_eq!(ids(3), vec![3]);
     }
 
     #[test]

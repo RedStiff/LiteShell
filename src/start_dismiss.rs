@@ -186,6 +186,10 @@ fn classify_start_window(hwnd: HWND, skip: &[isize]) -> Option<StartHwnd> {
 }
 
 fn dismiss_hwnd(target: &StartHwnd) {
+    // Hard guard (P1): never close / hide a LiteShell surface.
+    if crate::taskbar::is_liteshell_window(target.hwnd as isize) {
+        return;
+    }
     let hwnd = HWND(target.hwnd as *mut std::ffi::c_void);
     logutil::info(&format!(
         "native start hwnd found hwnd={:?} class={} exe={} — closing",

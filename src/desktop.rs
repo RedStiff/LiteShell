@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicIsize, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -25,7 +25,9 @@ use windows::Win32::Graphics::Gdi::{
     DT_WORDBREAK, HALFTONE, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, LOGFONTW, PAINTSTRUCT,
     SRCCOPY, TEXTMETRICW, TRANSPARENT,
 };
-use windows::Win32::System::Com::{CoCreateInstance, IPersistFile, CLSCTX_INPROC_SERVER};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoTaskMemFree, IPersistFile, CLSCTX_INPROC_SERVER,
+};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
 };
@@ -83,6 +85,15 @@ const PARK_RETRY_TIMER: usize = 2;
 const PARK_RETRY_MS: u32 = 100;
 /// Posted to the desktop window: `PENDING_ICON_PX` holds a new size.
 const WM_APP_ICON_SIZE: u32 = WM_APP + 1;
+/// `SHChangeNotifyRegister` callback (Desktop folder + Recycle Bin), `SHCNRF_NewDelivery`.
+const WM_APP_SHELL_NOTIFY: u32 = WM_APP + 2;
+/// Posted by `tick`'s fallback fingerprint: arm the coalesced live refresh.
+const WM_APP_LIVE_REFRESH: u32 = WM_APP + 3;
+/// Coalesces bursts of shell notifications (a copy of 50 files) into one refresh.
+const LIVE_REFRESH_TIMER: usize = 3;
+const LIVE_REFRESH_MS: u32 = 150;
+/// `tick` queries the Recycle Bin (`SHQueryRecycleBinW`) every this many ticks.
+const RECYCLE_POLL_TICKS: u32 = 3;
 const PAD_PX: i32 = 16;
 /// Icon inset from the cell top, and the gap between icon and label.
 const ICON_TOP_PX: i32 = 4;
@@ -201,6 +212,18 @@ static WHEEL_ACCUM: AtomicI32 = AtomicI32::new(0);
 /// Icon size asked for but not applied yet (0 = none) — see `request_icon_size`.
 static PENDING_ICON_PX: AtomicI32 = AtomicI32::new(0);
 static ICON_RESIZE_ARMED: AtomicBool = AtomicBool::new(false);
+/// `SHChangeNotifyRegister` ids (empty = not registered) and the PIDLs they watch (kept
+/// alive until deregistration, freed with `CoTaskMemFree`).
+static SHELL_NOTIFY_IDS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+static SHELL_NOTIFY_PIDLS: Mutex<Vec<isize>> = Mutex::new(Vec::new());
+/// `LIVE_REFRESH_TIMER` is running (throttle: a stream of events refreshes every
+/// `LIVE_REFRESH_MS`, not once at its very end).
+static LIVE_REFRESH_ARMED: AtomicBool = AtomicBool::new(false);
+/// `tick` fallback: Desktop folder listing fingerprint (0 = not taken yet), Recycle Bin
+/// item count (-1 = unknown) and the tick counter pacing the bin query.
+static LIVE_FS_FP: AtomicU32 = AtomicU32::new(0);
+static LIVE_RECYCLE_ITEMS: AtomicI64 = AtomicI64::new(-1);
+static LIVE_TICKS: AtomicU32 = AtomicU32::new(0);
 /// How a desktop click closes the bar flyouts (an `EventLoopProxy` send set by the UI).
 static FLYOUT_DISMISSER: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
 
@@ -288,6 +311,10 @@ struct DesktopState {
     desk: usize,
     /// Saved positions per desk; the `desk` slot is stale (live copy is `positions`).
     desk_stash: Vec<HashMap<String, (i32, i32)>>,
+    /// Per-desk membership of Desktop-folder items (`member_key`s). One FOLDERID_Desktop
+    /// folder for all desks; an item shows only on the desks listing it. Namespace icons
+    /// (This PC, Recycle Bin, …) are not members — they show on every desk.
+    members: Vec<HashSet<String>>,
     /// Layout area in client coords (excludes taskbar / work-area chrome).
     work_client: RECT,
     selected: HashSet<PathBuf>,
@@ -325,6 +352,9 @@ struct LayoutFile {
     positions: HashMap<String, [i32; 2]>,
     /// Positions of desks 1…3 (index 0 = desk 1); missing = empty layouts.
     other_desks: Vec<HashMap<String, [i32; 2]>>,
+    /// Desktop items per desk (`member_key`s, index = desk). Missing (pre-membership file)
+    /// = empty: every existing item is then unclaimed and joins the current desk.
+    desk_members: Vec<Vec<String>>,
     auto_arrange: bool,
     align_to_grid: bool,
     /// Icon px, 16…256 (32 / 48 / 96 are Explorer's Bags `IconSize`); missing / 0 = Medium.
@@ -345,6 +375,7 @@ impl Default for LayoutFile {
         Self {
             positions: HashMap::new(),
             other_desks: Vec::new(),
+            desk_members: Vec::new(),
             auto_arrange: false,
             align_to_grid: false,
             icon_size: 0,
@@ -388,6 +419,14 @@ fn state() -> &'static Mutex<DesktopState> {
             })
             .collect();
         let positions = std::mem::take(&mut desk_stash[desk]);
+        let members: Vec<HashSet<String>> = (0..crate::desks::DESK_COUNT)
+            .map(|i| {
+                file.desk_members
+                    .get(i)
+                    .map(|keys| keys.iter().cloned().collect())
+                    .unwrap_or_default()
+            })
+            .collect();
         Mutex::new(DesktopState {
             items: Vec::new(),
             wallpaper: None,
@@ -399,6 +438,7 @@ fn state() -> &'static Mutex<DesktopState> {
             positions,
             desk,
             desk_stash,
+            members,
             work_client: RECT {
                 left: PAD_PX,
                 top: PAD_PX,
@@ -514,10 +554,20 @@ pub fn desktop_folder() -> Option<PathBuf> {
     crate::known_folders::known_folder(&FOLDERID_Desktop)
 }
 
+/// What the current desk shows: namespace icons (every desk) + the Desktop-folder items
+/// that are members of this desk (P4). Unclaimed folder items join the current desk.
 pub fn list_items() -> Vec<DesktopItem> {
+    let mut out = namespace_items();
+    if let Some(files) = scan_desktop_files() {
+        out.extend(filter_for_current_desk(files));
+    }
+    out
+}
+
+/// Namespace icons first (Explorer parity) — not under the Desktop KF path. Which ones
+/// show is the user's choice (H4).
+fn namespace_items() -> Vec<DesktopItem> {
     let mut out = Vec::new();
-    // Namespace icons first (Explorer parity) — not under the Desktop KF path. Which ones
-    // show is the user's choice (H4).
     let (this_pc, recycle_bin, user_files, network) = state()
         .lock()
         .map(|g| (g.show_this_pc, g.show_recycle_bin, g.show_user_files, g.show_network))
@@ -540,12 +590,14 @@ pub fn list_items() -> Vec<DesktopItem> {
             .unwrap_or_else(|_| loc::t("Файли користувача", "User's Files").to_string()),
     );
     namespace(network, SHELL_NETWORK, loc::t("Мережа", "Network").to_string());
-    let Some(root) = desktop_folder() else {
-        return out;
-    };
-    let Ok(entries) = std::fs::read_dir(&root) else {
-        return out;
-    };
+    out
+}
+
+/// Every visible item of the Desktop folder, folders first; `None` = folder unreadable
+/// (membership is then left alone — nothing is pruned on a transient failure).
+fn scan_desktop_files() -> Option<Vec<DesktopItem>> {
+    let root = desktop_folder()?;
+    let entries = std::fs::read_dir(&root).ok()?;
     let mut files = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
@@ -565,8 +617,63 @@ pub fn list_items() -> Vec<DesktopItem> {
             .cmp(&a.is_dir)
             .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
     });
-    out.extend(files);
-    out
+    Some(files)
+}
+
+/// Membership key of a Desktop-folder path (NTFS names are case-insensitive).
+fn member_key(path: &Path) -> String {
+    path.to_string_lossy().to_lowercase()
+}
+
+/// Bring `members` in line with the folder listing `live`: forget keys that no longer
+/// exist, give every unclaimed key to `desk` (new file / paste / drop / an app saving to
+/// the Desktop; on the first run with membership: everything). `true` = changed.
+fn sync_membership(members: &mut [HashSet<String>], live: &[String], desk: usize) -> bool {
+    let live_set: HashSet<&str> = live.iter().map(String::as_str).collect();
+    let mut changed = false;
+    for set in members.iter_mut() {
+        let before = set.len();
+        set.retain(|key| live_set.contains(key.as_str()));
+        changed |= set.len() != before;
+    }
+    if desk < members.len() {
+        for key in live {
+            if !members.iter().any(|set| set.contains(key)) {
+                members[desk].insert(key.clone());
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+/// Keep the folder items that belong to the desktop surface's current desk.
+fn filter_for_current_desk(files: Vec<DesktopItem>) -> Vec<DesktopItem> {
+    let keys: Vec<String> = files.iter().map(|item| member_key(&item.path)).collect();
+    let Ok(mut guard) = state().lock() else {
+        return files;
+    };
+    let desk = guard.desk.min(guard.members.len().saturating_sub(1));
+    if sync_membership(&mut guard.members, &keys, desk) {
+        persist_layout(&guard);
+    }
+    let Some(current) = guard.members.get(desk) else {
+        return files;
+    };
+    files
+        .into_iter()
+        .zip(keys)
+        .filter(|(_, key)| current.contains(key))
+        .map(|(item, _)| item)
+        .collect()
+}
+
+/// Drop `path` from every desk's membership (deleted / recycled by LiteShell).
+fn forget_membership(guard: &mut DesktopState, path: &Path) {
+    let key = member_key(path);
+    for set in guard.members.iter_mut() {
+        set.remove(&key);
+    }
 }
 
 /// Explorer parity: no dot-files, no `desktop.ini`, nothing Hidden / System
@@ -693,6 +800,176 @@ pub fn tick() {
         install_minimize_hook();
     }
     retry_pending_parks();
+    live_fallback_check();
+}
+
+/// P5: Desktop folder + Recycle Bin change notifications → coalesced `refresh_content`.
+/// Registered with the surface; the callback is `WM_APP_SHELL_NOTIFY` on its thread.
+fn register_shell_notify(hwnd: HWND) {
+    use windows::Win32::UI::Shell::{
+        FOLDERID_RecycleBinFolder, SHChangeNotifyEntry, SHChangeNotifyRegister,
+        SHGetKnownFolderIDList, SHCNE_ATTRIBUTES, SHCNE_CREATE, SHCNE_DELETE, SHCNE_MKDIR,
+        SHCNE_RENAMEFOLDER, SHCNE_RENAMEITEM, SHCNE_RMDIR, SHCNE_UPDATEDIR, SHCNE_UPDATEIMAGE,
+        SHCNE_UPDATEITEM, SHCNRF_InterruptLevel, SHCNRF_NewDelivery, SHCNRF_ShellLevel,
+    };
+    let Ok(mut ids) = SHELL_NOTIFY_IDS.lock() else {
+        return;
+    };
+    if !ids.is_empty() {
+        return;
+    }
+    let events = (SHCNE_CREATE
+        | SHCNE_DELETE
+        | SHCNE_MKDIR
+        | SHCNE_RMDIR
+        | SHCNE_RENAMEITEM
+        | SHCNE_RENAMEFOLDER
+        | SHCNE_UPDATEDIR
+        | SHCNE_UPDATEITEM
+        | SHCNE_UPDATEIMAGE
+        | SHCNE_ATTRIBUTES)
+        .0 as i32;
+    // Desktop is a file-system folder (interrupt level catches other apps' writes); the
+    // Recycle Bin is virtual — shell level only.
+    let watches = [
+        (&FOLDERID_Desktop, SHCNRF_ShellLevel | SHCNRF_InterruptLevel | SHCNRF_NewDelivery),
+        (&FOLDERID_RecycleBinFolder, SHCNRF_ShellLevel | SHCNRF_NewDelivery),
+    ];
+    let mut pidls = SHELL_NOTIFY_PIDLS.lock().ok();
+    for (folder, sources) in watches {
+        let Ok(pidl) = (unsafe { SHGetKnownFolderIDList(folder, 0, None) }) else {
+            continue;
+        };
+        if pidl.is_null() {
+            continue;
+        }
+        let entry = SHChangeNotifyEntry {
+            pidl,
+            fRecursive: false.into(),
+        };
+        let id = unsafe {
+            SHChangeNotifyRegister(hwnd, sources, events, WM_APP_SHELL_NOTIFY, 1, &entry)
+        };
+        if id == 0 {
+            unsafe { CoTaskMemFree(Some(pidl as *const core::ffi::c_void)) };
+            continue;
+        }
+        ids.push(id);
+        if let Some(pidls) = pidls.as_mut() {
+            pidls.push(pidl as isize);
+        }
+    }
+    logutil::info(&format!("desktop P5: shell change notify registered={}", ids.len()));
+}
+
+fn deregister_shell_notify() {
+    use windows::Win32::UI::Shell::SHChangeNotifyDeregister;
+    if let Ok(mut ids) = SHELL_NOTIFY_IDS.lock() {
+        for id in ids.drain(..) {
+            unsafe {
+                let _ = SHChangeNotifyDeregister(id);
+            }
+        }
+    }
+    if let Ok(mut pidls) = SHELL_NOTIFY_PIDLS.lock() {
+        for pidl in pidls.drain(..) {
+            unsafe { CoTaskMemFree(Some(pidl as *const core::ffi::c_void)) };
+        }
+    }
+    LIVE_REFRESH_ARMED.store(false, Ordering::SeqCst);
+}
+
+/// `SHCNRF_NewDelivery`: the notification memory is freed by Lock + Unlock. Which event
+/// it was does not matter — any of them re-lists the desktop and the bin icon.
+fn on_shell_notify(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) {
+    use windows::Win32::UI::Shell::Common::ITEMIDLIST;
+    use windows::Win32::UI::Shell::{SHChangeNotification_Lock, SHChangeNotification_Unlock};
+    let mut pidls: *mut *mut ITEMIDLIST = std::ptr::null_mut();
+    let mut event = 0i32;
+    unsafe {
+        let lock = SHChangeNotification_Lock(
+            HANDLE(wparam.0 as *mut core::ffi::c_void),
+            lparam.0 as u32,
+            Some(&mut pidls),
+            Some(&mut event),
+        );
+        if !lock.is_invalid() {
+            let _ = SHChangeNotification_Unlock(lock);
+        }
+    }
+    arm_live_refresh(hwnd);
+}
+
+/// Start the coalescing timer unless it already runs.
+fn arm_live_refresh(hwnd: HWND) {
+    if LIVE_REFRESH_ARMED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    if unsafe { SetTimer(Some(hwnd), LIVE_REFRESH_TIMER, LIVE_REFRESH_MS, None) } == 0 {
+        LIVE_REFRESH_ARMED.store(false, Ordering::SeqCst);
+        live_refresh_now();
+    }
+}
+
+fn on_live_refresh_timer(hwnd: HWND) {
+    unsafe {
+        let _ = KillTimer(Some(hwnd), LIVE_REFRESH_TIMER);
+    }
+    LIVE_REFRESH_ARMED.store(false, Ordering::SeqCst);
+    live_refresh_now();
+}
+
+/// Re-list (membership included) and repaint; the Recycle Bin icon is re-extracted so
+/// empty / full follows copy, restore and Empty Recycle Bin without a manual Refresh.
+fn live_refresh_now() {
+    if let Ok(mut guard) = state().lock() {
+        guard.icon_bgra.remove(Path::new(SHELL_RECYCLE_BIN));
+    }
+    refresh_content(true);
+    if let Some(fp) = fs_fingerprint() {
+        LIVE_FS_FP.store(fp, Ordering::Relaxed);
+    }
+}
+
+/// Fingerprint of the raw Desktop folder listing (all desks); never 0.
+fn fs_fingerprint() -> Option<u32> {
+    scan_desktop_files().map(|files| items_fingerprint(&files, None).max(1))
+}
+
+fn recycle_bin_items() -> Option<i64> {
+    use windows::Win32::UI::Shell::{SHQueryRecycleBinW, SHQUERYRBINFO};
+    let mut info = SHQUERYRBINFO {
+        cbSize: std::mem::size_of::<SHQUERYRBINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe { SHQueryRecycleBinW(PCWSTR::null(), &mut info) }
+        .ok()
+        .map(|_| info.i64NumItems)
+}
+
+/// P5 safety net for a missed notification: the folder listing every tick, the bin item
+/// count every `RECYCLE_POLL_TICKS`. A change posts `WM_APP_LIVE_REFRESH` to the surface.
+fn live_fallback_check() {
+    let Some(h) = hwnd() else {
+        return;
+    };
+    let mut stale = false;
+    if let Some(fp) = fs_fingerprint() {
+        let prev = LIVE_FS_FP.swap(fp, Ordering::Relaxed);
+        stale |= prev != 0 && prev != fp;
+    }
+    if LIVE_TICKS.fetch_add(1, Ordering::Relaxed) % RECYCLE_POLL_TICKS == 0 {
+        if let Some(n) = recycle_bin_items() {
+            let prev = LIVE_RECYCLE_ITEMS.swap(n, Ordering::Relaxed);
+            stale |= prev >= 0 && prev != n;
+        }
+    }
+    if stale {
+        logutil::info("desktop P5: tick fallback saw a desktop / bin change — refreshing");
+        unsafe {
+            let _ = PostMessageW(Some(h), WM_APP_LIVE_REFRESH, WPARAM(0), LPARAM(0));
+        }
+    }
 }
 
 fn claim_shell_window(hwnd: HWND) {
@@ -811,6 +1088,7 @@ fn ensure_surface() {
                 update_work_client(hwnd);
                 set_minimized_hidden(true);
                 install_minimize_hook();
+                register_shell_notify(hwnd);
                 sweep_minimized("startup");
                 // Minimizes queued before the surface existed (bar minimize during boot).
                 if retry_pending_parks() {
@@ -935,6 +1213,10 @@ pub fn park_or_queue(target: HWND, why: &str) {
 }
 
 fn park_now(target: HWND) -> bool {
+    // Hard guard (P1): the sweep enumerates every top-level window — never move ours.
+    if taskbar::is_liteshell_window(target.0 as isize) {
+        return false;
+    }
     unsafe {
         if !IsWindow(Some(target)).as_bool()
             || !IsIconic(target).as_bool()
@@ -2059,6 +2341,15 @@ fn persist_layout(guard: &DesktopState) {
     let file = LayoutFile {
         positions: desk_map(0),
         other_desks: (1..guard.desk_stash.len()).map(desk_map).collect(),
+        desk_members: guard
+            .members
+            .iter()
+            .map(|set| {
+                let mut keys: Vec<String> = set.iter().cloned().collect();
+                keys.sort();
+                keys
+            })
+            .collect(),
         auto_arrange: guard.auto_arrange,
         align_to_grid: guard.align_to_grid,
         icon_size: guard.metrics.icon,
@@ -2165,6 +2456,18 @@ unsafe extern "system" fn desktop_wndproc(
         }
         WM_TIMER if wparam.0 == PARK_RETRY_TIMER => {
             on_park_retry_timer(hwnd);
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == LIVE_REFRESH_TIMER => {
+            on_live_refresh_timer(hwnd);
+            LRESULT(0)
+        }
+        WM_APP_SHELL_NOTIFY => {
+            on_shell_notify(hwnd, wparam, lparam);
+            LRESULT(0)
+        }
+        WM_APP_LIVE_REFRESH => {
+            arm_live_refresh(hwnd);
             LRESULT(0)
         }
         WM_DROPFILES => {
@@ -2279,6 +2582,7 @@ unsafe extern "system" fn desktop_wndproc(
         }
         WM_DESTROY => {
             drop_paint_cache();
+            deregister_shell_notify();
             if DESKTOP_HWND.load(Ordering::Relaxed) == hwnd.0 as isize {
                 DESKTOP_HWND.store(0, Ordering::Relaxed);
             }
@@ -4067,6 +4371,7 @@ fn delete_items(owner: HWND, paths: &[PathBuf], permanent: bool, confirm: bool) 
             for path in paths {
                 guard.positions.remove(&path.to_string_lossy().to_string());
                 guard.selected.remove(path);
+                forget_membership(&mut guard, path);
             }
             persist_layout(&guard);
         }
@@ -4109,10 +4414,22 @@ fn rename_candidate(selected: &HashSet<PathBuf>, focused: Option<&PathBuf>) -> O
 /// The icon keeps its place and selection under the new path.
 fn rekey_renamed(path: &Path, dest: &Path) {
     if let Ok(mut guard) = state().lock() {
+        // The renamed item stays on the desk(s) it was on.
+        let (old_key, new_key) = (member_key(path), member_key(dest));
+        let mut rekeyed = false;
+        for set in guard.members.iter_mut() {
+            if set.remove(&old_key) {
+                set.insert(new_key.clone());
+                rekeyed = true;
+            }
+        }
         if let Some(pos) = guard.positions.remove(&path.to_string_lossy().to_string()) {
             guard
                 .positions
                 .insert(dest.to_string_lossy().into_owned(), pos);
+            rekeyed = true;
+        }
+        if rekeyed {
             persist_layout(&guard);
         }
         if guard.selected.remove(path) {
@@ -4231,6 +4548,53 @@ unsafe extern "system" fn enum_restore_bars(hwnd: HWND, lparam: LPARAM) -> windo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn keys(list: &[&str]) -> Vec<String> {
+        list.iter().map(|k| k.to_string()).collect()
+    }
+
+    fn sets(desks: usize) -> Vec<HashSet<String>> {
+        vec![HashSet::new(); desks]
+    }
+
+    #[test]
+    fn membership_first_run_claims_everything_for_current_desk() {
+        let mut members = sets(4);
+        assert!(sync_membership(&mut members, &keys(&["c:\\d\\a.txt", "c:\\d\\b"]), 2));
+        assert!(members[0].is_empty());
+        assert_eq!(members[2].len(), 2);
+        // Stable afterwards.
+        assert!(!sync_membership(&mut members, &keys(&["c:\\d\\a.txt", "c:\\d\\b"]), 2));
+    }
+
+    #[test]
+    fn membership_new_items_join_current_desk_only() {
+        let mut members = sets(4);
+        members[0].insert("a".into());
+        assert!(sync_membership(&mut members, &keys(&["a", "new"]), 1));
+        assert!(members[0].contains("a") && !members[0].contains("new"));
+        assert!(members[1].contains("new") && !members[1].contains("a"));
+    }
+
+    #[test]
+    fn membership_prunes_deleted_items_from_every_desk() {
+        let mut members = sets(4);
+        members[0].insert("gone".into());
+        members[3].insert("gone".into());
+        members[3].insert("kept".into());
+        assert!(sync_membership(&mut members, &keys(&["kept"]), 0));
+        assert!(members.iter().all(|set| !set.contains("gone")));
+        assert!(members[3].contains("kept"));
+        assert!(members[0].is_empty());
+    }
+
+    #[test]
+    fn member_key_is_case_insensitive() {
+        assert_eq!(
+            member_key(Path::new("C:\\Users\\X\\Desktop\\Notes.TXT")),
+            member_key(Path::new("c:\\users\\x\\desktop\\notes.txt"))
+        );
+    }
 
     #[test]
     fn desktop_hides_ini_dotfiles_and_hidden_system() {

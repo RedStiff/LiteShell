@@ -120,6 +120,16 @@ Open / Properties — через shell parsing name або `IContextMenu` на P
 
 Learn: [IContextMenu](https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nn-shobjidl_core-icontextmenu).
 
+## Робочі столи: membership, live refresh, бар (P1–P5)
+
+- **Одна тека, членство по столах (P4).** Файли лежать в одній `FOLDERID_Desktop` (без `Desktop\DeskN`). `desktop-layout.json` → `desk_members[desk]` = ключі шляхів (`member_key`, lowercase). `list_items` = namespace-іконки (Цей ПК / Кошик / … — **на кожному столі**) + FS-елементи, що є в membership столу поверхні (`DesktopState::desk`, синхронно з `on_desk_switch`).
+  - `sync_membership` на кожному refresh: ключі, яких більше нема в теці, видаляються з усіх столів; елемент, якого нема в жодному столі (New folder / ярлик / Paste / drop / застосунок зберіг на стіл / restore з Кошика), отримує **поточний** стіл. Перший запуск зі старим JSON (без `desk_members`) = усе на поточний стіл. Тека нечитабельна → membership не чіпається.
+  - Delete / recycle LiteShell-ом: файл як раніше + `forget_membership` з усіх столів. Rename: `rekey_renamed` переносить membership і позицію.
+  - Позиції — як і раніше per-desk (`positions` / `other_desks`). Unit: `membership_*`, `member_key_is_case_insensitive`.
+- **Live refresh (P5).** `ensure_surface` → `register_shell_notify`: `SHChangeNotifyRegister` на Desktop KF (shell + interrupt level) і `FOLDERID_RecycleBinFolder` (shell level), `SHCNRF_NewDelivery`, повідомлення `WM_APP_SHELL_NOTIFY` (Lock/Unlock звільняє памʼять). Події → `LIVE_REFRESH_TIMER` 150 мс (throttle) → кеш іконки Кошика скидається + `refresh_content(true)`. Fallback у `tick` (2 с): fingerprint лістингу теки, кожен 3-й tick — `SHQueryRecycleBinW` (кількість елементів); зміна → `WM_APP_LIVE_REFRESH`. Лог: `desktop P5: shell change notify registered=2`; `tick fallback saw …` часто = notify щось пропускає. Ручний Refresh для copy / restore / Empty bin не потрібен. Deregister — `WM_DESTROY`.
+- **Win+Tab overview (P2)** показує вікна всіх столів, включно з SW_HIDE-нутими `desks::switch_to`: `taskbar::list_tasks_all_desks` (`Slot::TaskAllDesks` = видимі + `desks::is_desk_hidden`), колонки — `switcher::bucket_by_desk` (без тега → поточний стіл). Бар і Alt+Tab — лише поточний стіл (`list_tasks` + `visible_on_current`).
+- **Бар ніколи не ховається (P1).** `taskbar::is_liteshell_window` (наш PID або title/class `LiteShell*`) — жорсткий guard у `desks::note_window` / `apply_visibility` / `switch_to` (такий HWND викидається з карти столів), `slim_hosts` ShellHost rehide, `desktop::park_now`, `start_dismiss`. ShellHost rehide: 15 с, після 4 порожніх проходів — 60 с (declutter лишається). `ui::watch_bar_visibility` на кожному `DESKTOP_TICK`: бар `!IsWindowVisible` → лог `ui bar: hwnd=… found hidden … re-showing` + `SW_SHOWNA` (auto-hide зсуває бар, але не ховає).
+
 ## View / Sort (E6)
 
 Фоновий `IContextMenu` (`CreateViewObject`) дає New / Paste / Properties + розширення. **View / Sort by / Refresh** додає DefView Explorer-а (`IShellView`), якого в sole-shell немає — тому shell-меню їх не містить, а якби й містило, вони б не керували вікном LiteShell.
