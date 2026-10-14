@@ -1,0 +1,44 @@
+You are in d:\Projects\LiteShell on branch **Injekt_to_win32**, which has just been `git reset --hard 1` (HEAD = `0e5a73f Перший реліз`). No commit unless asked. Run via Claude Code Desktop (`scripts/claude-desktop-run.ps1`). Prefer computer-use after activate.
+
+## Goal
+This branch must be a **full fork of `1`** (already done) plus the planned Injekt features on top — **without** rolling CPL back to the old English bar popup.
+
+### Already true (do not undo)
+- Good Control Panel from `1`: localized titles, classic applets, floating resizable window (`make_resizable_popout`, `paint_cpl_panel` + `floating_header`).
+- `classic_chrome`, desks, etc. from `1` stay.
+
+### Reference artifacts (saved before reset)
+- `.tmp_injekt_replay/src/windows_update.rs` — thin Update module (also may already be at `src/windows_update.rs` untracked)
+- `.tmp_injekt_replay/src/desktop.injekt.rs` + `.tmp_injekt_replay/desktop_vs_cabf.diff` — rounded selection + hover
+- `.tmp_injekt_replay/docs/*.md` — spike docs (may already be under `docs/`)
+
+## Task A — Desktop hover + rounded selection
+Port into **current** `src/desktop.rs` (branch `1` version — larger than the old Injekt desktop; do **not** replace the whole file):
+
+- `CreateRoundRectRgn` / `FrameRgn` / `SaveDC` / `RestoreDC` / `SelectClipRgn`
+- `TrackMouseEvent` + `WM_MOUSELEAVE` (`Controls::WM_MOUSELEAVE`, `KeyboardAndMouse::TrackMouseEvent`)
+- State: `hovered`, `tracking_leave`
+- Constants: `HOVER_FILL_ALPHA`, `SELECTION_RADIUS_AT_48 = chrome::RADIUS_ROW`, `SELECTION_FRAME_PX`
+- `draw_rounded_accent`, `draw_hover`, `selection_radius_px`; selection uses round rect; **rubber band stays rectangular** (`draw_accent_rect`)
+- Paint: hovered && !selected → hover stroke; selected → one rounded selection
+- Clear hover on leave / rubber band / real drag
+- Unit test `selection_radius_tracks_icon_size_like_bar_row`
+
+## Task B — Thin Windows Update (on top of good CPL)
+1. Ensure `src/windows_update.rs` (from replay folder if needed) + `mod windows_update` in `main.rs`
+2. `Cargo.toml`: feature `Win32_System_UpdateAgent`
+3. UI: floating window like Display (`PopoutId::Update`, opener, status + «Перевірити» → `UsoClient StartScan`, «Системні оновлення» via `try_open_system_*` without MessageBox). Mirror Display/Personalize chrome.
+4. `shell_ops`: `open_windows_update_page`, route `ms-settings:windowsupdate*`, `try_open_system_windows_update`
+5. **CPL**: add `CplAction::OpenWindowsUpdate` + localized row «Оновлення Windows» / category Update — do **not** reintroduce `control.exe /name` hub. Wire `CplUiRequest::OpenWindowsUpdate` → `open_update`. Keep all existing classic/localized rows from `1`.
+
+## Task C — Spike docs
+- Keep/refresh `docs/windows-update-access.md`, `docs/win32-chrome-themability.md`, `docs/host-service-replace.md`
+- Link from `docs/rag-index.md`
+- WU thin page marked as in code; host-replace = research matrix (no mass inject)
+
+## Activate
+Follow `docs/dev-shell-activate.md`: release build; stop wscript host + liteshell (never exit 42); relaunch host.vbs. Verify: CPL floating + UA titles; desktop hover round; Update from CPL row.
+
+## Done
+- `cargo check --bin liteshell` green; cpl + selection_radius tests pass
+- End with `REPLAY_ON_1_EXIT=0` or `1` + UA summary of files touched

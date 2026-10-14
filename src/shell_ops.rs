@@ -210,6 +210,22 @@ pub fn open_personalization_settings() {
     crate::personalization::open();
 }
 
+/// Windows Update: LiteShell's thin page (`windows_update.rs`) — `ms-settings:windowsupdate`
+/// has no host in sole-shell, and the classic Update CPL is gone.
+pub fn open_windows_update_page() {
+    logutil::info("shell_ops: windows update via LiteShell window");
+    crate::windows_update::open();
+}
+
+/// «Системні оновлення» in the Update window: the Settings chain for `ms-settings:windowsupdate`
+/// without the info box — the card shows the outcome. Blocking — run off the UI thread.
+pub fn try_open_system_windows_update() -> bool {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    }
+    try_open_settings_uri("windowsupdate", "ms-settings:windowsupdate")
+}
+
 pub fn open_system_settings() {
     spawn_settings("system", "ms-settings:about");
 }
@@ -247,6 +263,11 @@ pub fn open_special_uri(uri: &str) -> bool {
     // Every `personalization*` page (background, colors, …) lands on the one popout.
     if has_prefix_ignore_case(page, "personalization") {
         open_personalization_settings();
+        return true;
+    }
+    // `windowsupdate`, `windowsupdate-action`, `windowsupdate-history`, … → the thin page.
+    if has_prefix_ignore_case(page, "windowsupdate") {
+        open_windows_update_page();
         return true;
     }
     spawn_settings(if page.is_empty() { "settings" } else { page }, uri);
@@ -377,6 +398,19 @@ pub fn open_classic(file: &str, params: Option<&str>, thin_explorer: bool) -> bo
 /// 3. `ms-settings:` ShellExecute — only while activation answers (else ~45 s → 0x80070483);
 /// 4. classic Win32 stand-in, else an info dialog (nothing can show that page).
 fn open_settings_uri(label: &str, uri: &str) -> bool {
+    if try_open_settings_uri(label, uri) {
+        return true;
+    }
+    let text = loc::t(
+        "Не вдалося відкрити «Параметри Windows»: у режимі sole-shell застосунки Microsoft Store не активуються, а класичного відповідника цієї сторінки немає.",
+        "Windows Settings could not be opened: packaged apps cannot be activated in sole-shell mode and this page has no classic equivalent.",
+    );
+    info_owned(None, text, "LiteShell");
+    false
+}
+
+/// Steps 1–3 of [`open_settings_uri`] plus the classic stand-in; `false` without any dialog.
+fn try_open_settings_uri(label: &str, uri: &str) -> bool {
     let page = settings_page(uri);
     // False once activation timed out: the `ms-settings:` ShellExecute rides the same
     // broken activation and blocks ~45 s before 0x80070483, so it is skipped as well.
@@ -423,11 +457,6 @@ fn open_settings_uri(label: &str, uri: &str) -> bool {
         }
     }
     logutil::info(&format!("shell_ops: {label} — all launchers failed"));
-    let text = loc::t(
-        "Не вдалося відкрити «Параметри Windows»: у режимі sole-shell застосунки Microsoft Store не активуються, а класичного відповідника цієї сторінки немає.",
-        "Windows Settings could not be opened: packaged apps cannot be activated in sole-shell mode and this page has no classic equivalent.",
-    );
-    info_owned(None, text, "LiteShell");
     false
 }
 

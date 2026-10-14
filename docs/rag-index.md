@@ -8,6 +8,9 @@
 |---|---|
 | Поточна архітектура, модулі, відомі баги Win-key і межі MVP | [liteshell-plan.md](./liteshell-plan.md) |
 | `IShellLinkW`, іконки, `ShellExecuteW`, mutex, COM STA, DPI, `WH_KEYBOARD_LL`, steal Win, HWND 32/64 | [win32-start-menu.md](./win32-start-menu.md) |
+| DWM caption/border theming чужих HWND, DLL inject vs безпечний шлях | [win32-chrome-themability.md](./win32-chrome-themability.md) |
+| Windows Update у sole-shell (wuapi / UsoClient / thin UI) | [windows-update-access.md](./windows-update-access.md) |
+| Заміна хостів/служб аналогами LiteShell (матриця UI/API/гасіння) | [host-service-replace.md](./host-service-replace.md) |
 | Edition 2024, crate `windows` 0.61, `unsafe` межі, `HWND` як pointer | [rust-windows-rs.md](./rust-windows-rs.md) |
 | Канонічний UI: бар + окремі popout HWND (Start / Wi-Fi / Vol / BT / overflow), UserEvent, hide без #5229 | [egui-winit-menu.md](./egui-winit-menu.md) |
 | Win32 non-client paint, white caption/frame flash, `WM_NCACTIVATE`, `WM_NCPAINT`, frameless WndProc subclass | [egui-winit-menu.md](./egui-winit-menu.md) |
@@ -44,6 +47,9 @@ Win32 `LISTBOX`/`EDIT` попап — **невдалий обхід**, не ка
 | `WH_KEYBOARD_LL`, `KBDLLHOOKSTRUCT`, `LLKHF_INJECTED`, `VK_LWIN`, dummy `0xE8`, `SendInput`, Open-Shell, `LowLevelHooksTimeout`, `vkE8`, PowerToys | win32-start-menu, liteshell-plan |
 | `HWND_MESSAGE`, `PostMessageW`, `LiteShellHookHost`, `EventLoopProxy`, `UserEvent::ToggleMenu` | win32-start-menu, egui-winit-menu |
 | `IShellLinkW`, `IPersistFile`, `SHGetFileInfoW`, `DestroyIcon`, `ShellExecuteW` | win32-start-menu, rust-windows-rs |
+| DWM caption/border theming чужих HWND, DLL inject vs безпечний шлях | [win32-chrome-themability.md](./win32-chrome-themability.md) |
+| Windows Update у sole-shell (wuapi / UsoClient / thin UI) | [windows-update-access.md](./windows-update-access.md) |
+| Заміна хостів/служб аналогами LiteShell (матриця UI/API/гасіння) | [host-service-replace.md](./host-service-replace.md) |
 | `CreateMutexW`, `ERROR_ALREADY_EXISTS`, `COINIT_APARTMENTTHREADED` | win32-start-menu, rust-windows-rs |
 | `HWND_TOPMOST`, `rcMonitor` overlay, `SPI_SETWORKAREA` (наступний крок), `GetDpiForMonitor`, `set_visible`, `ControlFlow::WaitUntil`, egui `#5229` | egui-winit-menu |
 | `WM_NCACTIVATE`, `WM_NCPAINT`, caption flash, non-client frame, `install_frameless_wnd_proc`, `CallWindowProcW` | egui-winit-menu |

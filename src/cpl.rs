@@ -14,6 +14,8 @@ pub enum CplAction {
     OpenDisplay,
     /// Personalize → Taskbar tab.
     OpenTaskbarSettings,
+    /// LiteShell's thin Windows Update page (`windows_update.rs`).
+    OpenWindowsUpdate,
     Classic {
         file: &'static str,
         params: Option<&'static str>,
@@ -28,6 +30,7 @@ pub enum CplUiRequest {
     OpenPersonalize,
     OpenDisplay,
     OpenTaskbarSettings,
+    OpenWindowsUpdate,
     ShowUnavailable { title: &'static str, body: &'static str },
 }
 
@@ -76,6 +79,7 @@ const CLOCK: &str = "Clock and Region";
 const ACCOUNTS: &str = "Accounts";
 const PROGRAMS: &str = "Programs";
 const SYSTEM: &str = "System";
+const UPDATE: &str = "Update";
 
 fn category_for(key: &'static str, uk: bool) -> &'static str {
     if !uk {
@@ -89,6 +93,7 @@ fn category_for(key: &'static str, uk: bool) -> &'static str {
         ACCOUNTS => "Облікові записи",
         PROGRAMS => "Програми",
         SYSTEM => "Система",
+        UPDATE => "Оновлення",
         other => other,
     }
 }
@@ -172,6 +177,13 @@ pub const ITEMS: &[CplItem] = &[
         SYSTEM,
         classic("compmgmt.msc"),
     ),
+    item(
+        "Microsoft.WindowsUpdate",
+        "Оновлення Windows",
+        "Windows Update",
+        UPDATE,
+        CplAction::OpenWindowsUpdate,
+    ),
 ];
 
 pub fn items() -> &'static [CplItem] {
@@ -221,6 +233,7 @@ pub fn dispatch(action: CplAction) -> CplDispatchResult {
         CplAction::OpenPersonalize => CplDispatchResult::NeedsUi(CplUiRequest::OpenPersonalize),
         CplAction::OpenDisplay => CplDispatchResult::NeedsUi(CplUiRequest::OpenDisplay),
         CplAction::OpenTaskbarSettings => CplDispatchResult::NeedsUi(CplUiRequest::OpenTaskbarSettings),
+        CplAction::OpenWindowsUpdate => CplDispatchResult::NeedsUi(CplUiRequest::OpenWindowsUpdate),
         CplAction::Classic { file, params, thin_explorer } => {
             let launched = shell_ops::open_classic(file, params, thin_explorer)
                 || classic_fallback(file, params)
@@ -266,7 +279,6 @@ mod tests {
             "Microsoft.StorageSpaces",
             "Microsoft.EaseOfAccessCenter",
             "Microsoft.SpeechRecognition",
-            "Microsoft.WindowsUpdate",
             "Microsoft.WindowsDefender",
             "Microsoft.ActionCenter",
             "Microsoft.NotificationAreaIcons",
@@ -291,6 +303,7 @@ mod tests {
         assert_eq!(action_of("Microsoft.Personalization"), CplAction::OpenPersonalize);
         assert_eq!(action_of("Microsoft.Display"), CplAction::OpenDisplay);
         assert_eq!(action_of("Microsoft.Taskbar"), CplAction::OpenTaskbarSettings);
+        assert_eq!(action_of("Microsoft.WindowsUpdate"), CplAction::OpenWindowsUpdate);
     }
 
     #[test]
@@ -400,6 +413,10 @@ mod tests {
         assert_eq!(
             dispatch(CplAction::OpenTaskbarSettings),
             CplDispatchResult::NeedsUi(CplUiRequest::OpenTaskbarSettings)
+        );
+        assert_eq!(
+            dispatch(CplAction::OpenWindowsUpdate),
+            CplDispatchResult::NeedsUi(CplUiRequest::OpenWindowsUpdate)
         );
         assert!(matches!(unavailable(), CplDispatchResult::NeedsUi(CplUiRequest::ShowUnavailable { .. })));
     }

@@ -42,6 +42,7 @@ mod tray_agent;
 mod ui;
 mod win_key_state;
 mod window_accent;
+mod windows_update;
 mod winx;
 mod work_area;
 

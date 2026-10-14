@@ -1,0 +1,74 @@
+# Заміна вбудованих хостів / служб аналогами LiteShell (spike)
+
+**Контекст:** sole-shell (`Injekt_to_win32`, 2026-10). Питання: чи можна **буквально** підмінити системні процеси й служби своїми аналогами. Це **дослідження + матриця**, не реалізація stop/inject у цьому кроці.
+
+Режими дій (колонка «Режим»):
+
+| Режим | Зміст |
+|-------|--------|
+| **заміна UI** | LiteShell малює ту саму роль; системний HWND/процес не потрібен |
+| **обгортка API** | системний COM/SCM/бінарник лишається; наш UI викликає його |
+| **гасіння host** | HKCU policy / soft-hide / DEMAND_START — без delete бінарника |
+| **не чіпати** | потрібен для композиції, вводу, UWP glue, оновлень ОС |
+
+## Матриця
+
+| Площина | Приклади | LiteShell аналог / шлях | Режим | Робити зараз? |
+|---------|----------|-------------------------|-------|---------------|
+| Shell UI (Winlogon) | `explorer.exe` як shell | `shell_swap` + host.vbs → `liteshell.exe` | **заміна UI** | **вже** (B1) |
+| Пуск | `StartMenuExperienceHost` | власний Start + `start_dismiss` | заміна UI + гасіння | **вже** (B1/B5.2) |
+| Пошук UI | `SearchHost` / SearchUI | ярлики / Files; не клон Win+S | гасіння UI | **вже** (B5.3); повний search UI — ні |
+| Tray XAML | `ShellHost` | власний `Shell_TrayWnd` + NIM (B2) | гасіння (soft-hide) | **вже** (B5.4); kill — ні |
+| Системні flyouts | `ShellExperienceHost` | status popouts (Wi‑Fi/BT/Vol) | менше залежності | не гасити сліпо |
+| Widgets / Copilot pin | Widgets, Copilot | declutter HKCU + soft-hide | гасіння | **вже** (B5.1/B5.6) |
+| Desktop | Progman / WorkerW | `desktop.rs` + `SetShellWindow` | заміна UI | **вже** (B3) |
+| Файли | shell Explorer namespace | Files popout + thin `explorer` on-demand | заміна UI (thin) | **вже** (B4) |
+| Settings host | `SystemSettings`, `ms-settings:*` | власні popouts / thin cards | заміна UI + **обгортка API** | поступово; **WU = thin page** (підтверджено) |
+| Personalize / Display | Settings UWP | вже є Personalization / Display шляхи в desktop/settings | заміна UI / wrap | polish у C; не SystemSettings clone |
+| Windows Update UI | Settings Update page | thin «Оновлення» → UsoClient / wuapi | **обгортка API** + thin UI | **у коді** (`src/windows_update.rs`) — [windows-update-access.md](./windows-update-access.md) |
+| Update engine | `wuauserv`, `UsoSvc`, `UsoClient.exe` | не замінювати службу; wrap | **обгортка API** | служби **не чіпати** |
+| Search indexer | `WSearch` | opt-in DEMAND_START (`slim_search_indexer`) | гасіння (опційно) | уже код; default off |
+| Print / Audio / … | Spooler, AudioSrv | системні | **не чіпати** / wrap через існуючі API | ні |
+| Композиція | `dwm.exe` | — | **не чіпати** | never |
+| Session glue | `sihost`, `taskhostw` | — | **не чіпати** | never |
+| Ввід | `ctfmon`, `TextInputHost` | — | **не чіпати** | never |
+| UWP glue | `RuntimeBroker`, `ApplicationFrameHost` | RAM через не-запуск зайвих UWP | **не чіпати** (масовий kill) | never |
+| Immersive apps | Calculator тощо через AFH | без immersive shell — часткові блокери | document; не fake shell | не зараз |
+| Store / SystemApps бінарники | rename/delete hosts | оновлення Windows відновлюють | **не чіпати** | never (рішення B) |
+
+## Висновок (робимо / не робимо зараз)
+
+**Так — модель «аналог замість host» уже працює** для shell UI: Winlogon Shell, desktop, tray, Start, Files, declutter важких хостів. Це заміна **ролі процесу користувача**, не SCM-служб ядра.
+
+**Так — наступні кандидати (UI/API, не kill служб):**
+
+1. **Thin Windows Update** — власна картка; engine лишається UsoClient/wuapi.
+2. **Інші Settings-дірки sole-shell** (`ms-settings:` порожні) — thin pages / classic CPL, той самий патерн що WU.
+3. **DWM caption/border** з процесу LiteShell — колір чужих вікон без DLL-inject ([win32-chrome-themability.md](./win32-chrome-themability.md)).
+
+**Ні зараз:**
+
+- Підміна `wuauserv` / `UsoSvc` / Spooler / Audio власними сервісами.
+- Масовий DLL-inject / WH_* у всі процеси «під стиль».
+- Delete/rename `SystemApps` хостів.
+- Kill `dwm` / `sihost` / IME / масовий `RuntimeBroker`.
+
+## Як «буквально замінити»
+
+| Рівень | Механізм | Приклад у LiteShell |
+|--------|----------|---------------------|
+| Winlogon Shell | `HKCU\...\Winlogon\Shell` → host → наш exe | B1 |
+| Роль HWND | створити той самий клас / `SetShellWindow` / NIM host | B2–B3 |
+| Не запускати host | HKCU policies + soft-hide | B5 |
+| Служба SCM | stop + `DEMAND_START` (рідко, opt-in) | лише WSearch |
+| API без UI ОС | COM / CLI системного engine | майбутній WU thin |
+
+**Правило:** спочатку **заміна UI або обгортка API**; **гасіння host** лише коли роль покрита; **служби** — майже завжди wrap, не replace.
+
+## Пов’язане
+
+- Інвентар B + never-kill: [liteshell-plan.md](./liteshell-plan.md) (секція B / B5)
+- Baseline / panic: [shell-replace-b0.md](./shell-replace-b0.md), [shell-replace-b1.md](./shell-replace-b1.md)
+- Код: `src/slim_hosts.rs`, `src/shell_swap.rs`
+- WU thin: [windows-update-access.md](./windows-update-access.md)
+- Chrome theming: [win32-chrome-themability.md](./win32-chrome-themability.md)

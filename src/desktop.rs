@@ -17,9 +17,9 @@ use windows::Win32::Foundation::{
 use windows::Win32::Graphics::Dwm::DwmGetColorizationColor;
 use windows::Win32::Graphics::Gdi::{
     AlphaBlend, BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection,
-    CreateFontIndirectW, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect,
-    FrameRect, GetStockObject, GetTextMetricsW, InvalidateRect, ScreenToClient, SelectObject, SetBkMode,
-    SetBrushOrgEx, SetStretchBltMode, SetTextColor, StretchBlt, UpdateWindow, AC_SRC_ALPHA,
+    CreateFontIndirectW, CreateRoundRectRgn, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW,
+    EndPaint, FillRect, FrameRect, FrameRgn, GetStockObject, GetTextMetricsW, InvalidateRect,
+    RestoreDC, SaveDC, ScreenToClient, SelectClipRgn, SelectObject, SetBkMode, SetBrushOrgEx, SetStretchBltMode, SetTextColor, StretchBlt, UpdateWindow, AC_SRC_ALPHA,
     AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLACK_BRUSH, BLENDFUNCTION,
     DIB_RGB_COLORS, DT_CENTER, DT_EDITCONTROL, DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE,
     DT_WORDBREAK, HALFTONE, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, LOGFONTW, PAINTSTRUCT,
@@ -34,8 +34,10 @@ use windows::Win32::System::DataExchange::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Ole::CF_HDROP;
 use windows::Win32::System::Threading::GetCurrentProcessId;
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_DELETE, VK_F2, VK_SHIFT, VK_V,
+    GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+    VK_CONTROL, VK_DELETE, VK_F2, VK_SHIFT, VK_V,
 };
 use windows::Win32::UI::Shell::{
     DragAcceptFiles, DragFinish, DragQueryFileW, DragQueryPoint, FOLDERID_Desktop, HDROP,
@@ -44,22 +46,23 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CheckMenuRadioItem, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyMenu, DestroyWindow, EnumWindows, FindWindowW, GetClassNameW, GetClientRect,
-    GetCursorPos, WindowFromPoint,
-    GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, InsertMenuW, IsIconic, IsWindow, IsWindowVisible, KillTimer,
-    LoadCursorW, PostMessageW, RegisterClassW, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, SystemParametersInfoW,
-    ARW_HIDE, CS_DBLCLKS, GWL_EXSTYLE, HWND_BOTTOM, ICONMETRICSW, IDC_ARROW, MF_BYCOMMAND,
-    MF_BYPOSITION, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MINIMIZEDMETRICS,
-    SM_CXICON, SM_CXVIRTUALSCREEN, SM_CYICON, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-    SM_YVIRTUALSCREEN, SPI_GETDESKWALLPAPER, SPI_GETICONMETRICS, SPI_GETMINIMIZEDMETRICS,
-    SPI_GETWORKAREA, SPI_SETMINIMIZEDMETRICS, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOSIZE,
-    SWP_NOZORDER, SWP_SHOWWINDOW, SW_FORCEMINIMIZE, SW_HIDE, SW_RESTORE, SW_SHOW,
+    GetCursorPos, WindowFromPoint, GetSystemMetrics, GetWindowLongPtrW,
+    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, InsertMenuW,
+    IsIconic, IsWindow, IsWindowVisible, KillTimer, LoadCursorW, PostMessageW, RegisterClassW,
+    SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, SystemParametersInfoW, ARW_HIDE,
+    CS_DBLCLKS, GWL_EXSTYLE, HWND_BOTTOM, ICONMETRICSW, IDC_ARROW, MF_BYCOMMAND, MF_BYPOSITION,
+    MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MINIMIZEDMETRICS, SM_CXICON,
+    SM_CXVIRTUALSCREEN, SM_CYICON, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    SPI_GETDESKWALLPAPER, SPI_GETICONMETRICS, SPI_GETMINIMIZEDMETRICS, SPI_GETWORKAREA,
+    SPI_SETMINIMIZEDMETRICS, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SW_FORCEMINIMIZE, SW_HIDE, SW_RESTORE, SW_SHOW,
     SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_COMMAND, WM_DESTROY, WM_DISPLAYCHANGE, WM_DROPFILES,
     WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_APP, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_EX_ACCEPTFILES,
-    WS_EX_TOOLWINDOW, WS_POPUP,
+    WM_APP, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW,
+    WS_EX_ACCEPTFILES, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
+use crate::chrome;
 use crate::icons;
 use crate::loc;
 use crate::logutil;
@@ -108,6 +111,12 @@ pub const MAX_ICON_GAP_PX: i32 = 120;
 /// Selection frame / rubber band: `chrome::COLOR_SELECTED` (#8ab4f8) as a `COLORREF`.
 const CHROME_SELECTION: COLORREF = COLORREF(0x00F8_B48A);
 const SELECTION_FILL_ALPHA: u8 = 56;
+/// Hover wash (lighter than selection).
+const HOVER_FILL_ALPHA: u8 = 28;
+/// Corner radius for icon selection / hover — matches bar `chrome::RADIUS_ROW`.
+const SELECTION_RADIUS_AT_48: i32 = chrome::RADIUS_ROW as i32;
+/// Frame thickness for hover/selection outline (px).
+const SELECTION_FRAME_PX: i32 = 2;
 const WHEEL_DELTA: i32 = 120;
 const MK_CONTROL: usize = 0x0008;
 const DRAG_THRESHOLD_PX: i32 = 4;
@@ -320,6 +329,10 @@ struct DesktopState {
     selected: HashSet<PathBuf>,
     /// Icon clicked last — the one F2 renames in a multi-selection.
     focused: Option<PathBuf>,
+    /// Icon under the cursor (rounded hover outline); cleared on mouse leave / rubber band.
+    hovered: Option<PathBuf>,
+    /// `TrackMouseEvent(TME_LEAVE)` armed so we get `WM_MOUSELEAVE`.
+    tracking_leave: bool,
     drag: Option<DragState>,
     band: Option<RubberBand>,
     last_setting_refresh: Option<Instant>,
@@ -447,6 +460,8 @@ fn state() -> &'static Mutex<DesktopState> {
             },
             selected: HashSet::new(),
             focused: None,
+            hovered: None,
+            tracking_leave: false,
             drag: None,
             band: None,
             last_setting_refresh: None,
@@ -2383,12 +2398,17 @@ fn item_at(x: i32, y: i32) -> Option<DesktopItem> {
     let Ok(guard) = state().lock() else {
         return None;
     };
+    item_at_unlocked(&guard, x, y)
+}
+
+/// Hit-test with an already-held lock (hover updates run inside `on_mouse_move`'s lock).
+fn item_at_unlocked(guard: &DesktopState, x: i32, y: i32) -> Option<DesktopItem> {
     if !guard.show_desktop_icons {
         return None;
     }
     // Topmost in z-paint order = last in list wins for overlap; walk reverse.
     for item in guard.items.iter().rev() {
-        let (ix, iy) = item_position(&guard, item);
+        let (ix, iy) = item_position(guard, item);
         if x >= ix && x < ix + guard.metrics.cell_w && y >= iy && y < iy + guard.metrics.cell_h {
             return Some(item.clone());
         }
@@ -2418,7 +2438,19 @@ unsafe extern "system" fn desktop_wndproc(
         WM_MOUSEMOVE => {
             let x = (lparam.0 & 0xffff) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xffff) as i16 as i32;
+            ensure_mouse_leave_track(hwnd);
             on_mouse_move(hwnd, x, y);
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE => {
+            if let Ok(mut guard) = state().lock() {
+                guard.tracking_leave = false;
+                if guard.hovered.take().is_some() {
+                    unsafe {
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                }
+            }
             LRESULT(0)
         }
         WM_LBUTTONUP => {
@@ -2663,6 +2695,27 @@ fn on_lbutton_down(hwnd: HWND, x: i32, y: i32) {
     }
 }
 
+fn ensure_mouse_leave_track(hwnd: HWND) {
+    let need = state()
+        .lock()
+        .map(|g| !g.tracking_leave)
+        .unwrap_or(false);
+    if !need {
+        return;
+    }
+    let mut tme = TRACKMOUSEEVENT {
+        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+        dwFlags: TME_LEAVE,
+        hwndTrack: hwnd,
+        dwHoverTime: 0,
+    };
+    if unsafe { TrackMouseEvent(&mut tme) }.is_ok() {
+        if let Ok(mut guard) = state().lock() {
+            guard.tracking_leave = true;
+        }
+    }
+}
+
 fn on_mouse_move(hwnd: HWND, x: i32, y: i32) {
     let mut dirty = false;
     if let Ok(mut guard) = state().lock() {
@@ -2673,6 +2726,8 @@ fn on_mouse_move(hwnd: HWND, x: i32, y: i32) {
             if !ctrl {
                 guard.selected.clear();
             }
+            // No hover outline while rubber-banding.
+            let _ = guard.hovered.take();
             let items = guard.items.clone();
             for item in &items {
                 let (ix, iy) = item_position(&guard, item);
@@ -2694,6 +2749,7 @@ fn on_mouse_move(hwnd: HWND, x: i32, y: i32) {
                     let adx = (x - drag.start.0).abs();
                     let ady = (y - drag.start.1).abs();
                     if adx < DRAG_THRESHOLD_PX && ady < DRAG_THRESHOLD_PX {
+                        // Still a click — keep hover on the pressed icon.
                         return;
                     }
                     drag.moved = true;
@@ -2705,11 +2761,18 @@ fn on_mouse_move(hwnd: HWND, x: i32, y: i32) {
                     guard.grid(),
                 )
             };
+            let _ = guard.hovered.take();
             for (key, (ox, oy)) in origins {
                 let pos = clamp_pos((ox + dx, oy + dy), &grid);
                 guard.positions.insert(key, pos);
             }
             dirty = true;
+        } else {
+            let next = item_at_unlocked(&guard, x, y).map(|i| i.path);
+            if guard.hovered != next {
+                guard.hovered = next;
+                dirty = true;
+            }
         }
     }
     if dirty {
@@ -2987,13 +3050,18 @@ fn paint_items(hdc: HDC) {
             let metrics = guard.metrics;
             let old_font = SelectObject(hdc, label_font(&metrics.font).into());
             let selected = guard.selected.clone();
+            let hovered = guard.hovered.clone();
+            let banding = guard.band.is_some();
             let band = guard.band.as_ref().map(|b| norm_rect(b.origin, b.current));
             let accent = selection_color(guard.system_accent);
             let items: Vec<DesktopItem> = guard.items.clone();
             for item in &items {
                 let (cx, cy) = item_position(&guard, item);
-                if selected.contains(&item.path) {
+                let is_sel = selected.contains(&item.path);
+                if is_sel {
                     draw_selection(hdc, cx, cy, &metrics, accent);
+                } else if !banding && hovered.as_ref() == Some(&item.path) {
+                    draw_hover(hdc, cx, cy, &metrics, accent);
                 }
                 draw_item_icon(hdc, &mut guard, item, cx, cy);
                 draw_label(hdc, &display_label(item), cx, cy, &metrics);
@@ -3069,7 +3137,82 @@ fn argb_to_colorref(argb: u32) -> COLORREF {
     COLORREF(((argb & 0xFF) << 16) | (argb & 0xFF00) | ((argb >> 16) & 0xFF))
 }
 
-/// Translucent accent wash with a solid 1 px frame — rubber band and selected cells.
+/// Corner radius in px for icon cells — scales with icon size, matches bar row rounding at 48.
+fn selection_radius_px(icon_px: i32) -> i32 {
+    let r = (SELECTION_RADIUS_AT_48 * icon_px.max(1) + 24) / 48;
+    r.clamp(6, 18)
+}
+
+fn cell_accent_rect(x: i32, y: i32, metrics: &Metrics) -> RECT {
+    RECT {
+        left: x,
+        top: y,
+        right: x + metrics.cell_w - 2,
+        bottom: y + metrics.cell_h - 2,
+    }
+}
+
+/// Translucent wash clipped to a round-rect, then a rounded outline (`FrameRgn`).
+fn draw_rounded_accent(hdc: HDC, rect: &RECT, color: COLORREF, radius: i32, fill_alpha: u8) {
+    let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let r = radius.min(w / 2).min(h / 2).max(1);
+    unsafe {
+        let rgn = CreateRoundRectRgn(rect.left, rect.top, rect.right + 1, rect.bottom + 1, r * 2, r * 2);
+        if rgn.0.is_null() {
+            return;
+        }
+        if fill_alpha > 0 {
+            let saved = SaveDC(hdc);
+            let _ = SelectClipRgn(hdc, Some(rgn));
+            let mem = CreateCompatibleDC(Some(hdc));
+            let info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: 1,
+                    biHeight: 1,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0 as u32,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+            if let Ok(dib) = CreateDIBSection(Some(hdc), &info, DIB_RGB_COLORS, &mut bits, None, 0) {
+                if !bits.is_null() {
+                    let pixel = [
+                        ((color.0 >> 16) & 0xFF) as u8,
+                        ((color.0 >> 8) & 0xFF) as u8,
+                        (color.0 & 0xFF) as u8,
+                        0xFF,
+                    ];
+                    std::ptr::copy_nonoverlapping(pixel.as_ptr(), bits as *mut u8, pixel.len());
+                    let old = SelectObject(mem, dib.into());
+                    let blend = BLENDFUNCTION {
+                        BlendOp: AC_SRC_OVER as u8,
+                        BlendFlags: 0,
+                        SourceConstantAlpha: fill_alpha,
+                        AlphaFormat: 0,
+                    };
+                    let _ = AlphaBlend(hdc, rect.left, rect.top, w, h, mem, 0, 0, 1, 1, blend);
+                    let _ = SelectObject(mem, old);
+                }
+                let _ = DeleteObject(dib.into());
+            }
+            let _ = DeleteDC(mem);
+            let _ = RestoreDC(hdc, saved);
+        }
+        let brush = CreateSolidBrush(color);
+        let _ = FrameRgn(hdc, rgn, brush, SELECTION_FRAME_PX, SELECTION_FRAME_PX);
+        let _ = DeleteObject(brush.into());
+        let _ = DeleteObject(rgn.into());
+    }
+}
+
+/// Rubber band stays rectangular (Explorer-like), distinct from rounded cell selection.
 fn draw_accent_rect(hdc: HDC, rect: &RECT, color: COLORREF) {
     let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
     if w <= 0 || h <= 0 {
@@ -3092,7 +3235,6 @@ fn draw_accent_rect(hdc: HDC, rect: &RECT, color: COLORREF) {
         let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
         if let Ok(dib) = CreateDIBSection(Some(hdc), &info, DIB_RGB_COLORS, &mut bits, None, 0) {
             if !bits.is_null() {
-                // One opaque BGRA pixel; `SourceConstantAlpha` carries the translucency.
                 let pixel = [
                     ((color.0 >> 16) & 0xFF) as u8,
                     ((color.0 >> 8) & 0xFF) as u8,
@@ -3124,13 +3266,25 @@ fn draw_rubber_band(hdc: HDC, rect: &RECT, color: COLORREF) {
 }
 
 fn draw_selection(hdc: HDC, x: i32, y: i32, metrics: &Metrics, color: COLORREF) {
-    let rect = RECT {
-        left: x,
-        top: y,
-        right: x + metrics.cell_w - 2,
-        bottom: y + metrics.cell_h - 2,
-    };
-    draw_accent_rect(hdc, &rect, color);
+    let rect = cell_accent_rect(x, y, metrics);
+    draw_rounded_accent(
+        hdc,
+        &rect,
+        color,
+        selection_radius_px(metrics.icon),
+        SELECTION_FILL_ALPHA,
+    );
+}
+
+fn draw_hover(hdc: HDC, x: i32, y: i32, metrics: &Metrics, color: COLORREF) {
+    let rect = cell_accent_rect(x, y, metrics);
+    draw_rounded_accent(
+        hdc,
+        &rect,
+        color,
+        selection_radius_px(metrics.icon),
+        HOVER_FILL_ALPHA,
+    );
 }
 
 fn paint_wallpaper_per_monitor(hdc: HDC, ww: i32, wh: i32, pixels: &[u8], fit: WallpaperFit) {
@@ -4959,5 +5113,13 @@ mod tests {
         assert!(is_rename_label("rename"));
         assert!(!is_rename_label("powerrename"));
         assert!(!is_rename_label("rename with powerrename"));
+    }
+
+    #[test]
+    fn selection_radius_tracks_icon_size_like_bar_row() {
+        assert_eq!(selection_radius_px(48), SELECTION_RADIUS_AT_48);
+        assert!(selection_radius_px(16) >= 6);
+        assert!(selection_radius_px(256) <= 18);
+        assert!(selection_radius_px(96) > selection_radius_px(32));
     }
 }

@@ -1,0 +1,33 @@
+You are in d:\Projects\LiteShell on branch Injekt_to_win32 (sole-shell). No commit unless asked. Run via Claude Code Desktop (`--desktop`). Prefer computer-use for live UI checks after rebuild.
+
+## Goal
+Implement the **thin Windows Update page** confirmed in `docs/windows-update-access.md` and `docs/host-service-replace.md`. Do **not** clone full Update UI. Do **not** stop/replace `wuauserv` / `UsoSvc`.
+
+## Product (thin card)
+1. Status line (last known / idle / scanning / error text).
+2. Button «Перевірити оновлення» → prefer `UsoClient.exe StartScan` (or `StartInteractiveScan` if StartScan is too silent); fallback note in UI if spawn fails.
+3. Optional button «Системні оновлення» → try `ms-settings:windowsupdate` via existing `shell_ops` / `taskbar::open_uri` chain; if dead in sole-shell, show short status hint (no RestartDevice).
+4. Never call `UsoClient RestartDevice` without an explicit confirm dialog — **skip Restart entirely in v1**.
+
+## Implementation hints (match existing patterns)
+- Pattern: `display_settings.rs` / `personalization.rs` + `shell_ops::open_*` + egui popout in `ui.rs` (`PopoutId`, opener OnceLock).
+- Wire `ms-settings:windowsupdate` / `windowsupdate*` in `shell_ops::open_special_uri` → LiteShell thin page (like personalization/display).
+- Wire CPL hub: when user launches `Microsoft.WindowsUpdate` from Control Panel hub (`cpl::launch` / `BarCmd::LaunchCpl`), open the thin page instead of (or before) dead control.exe redirect.
+- New module e.g. `src/windows_update.rs` (or similar): `open()`, status state, spawn UsoClient off UI thread, `logutil` lines.
+- UA/EN strings via existing `loc::t`.
+- Chrome: reuse LiteShell popout chrome (same as Display/Personalize), not a new design system.
+
+## Activate
+1. `cargo build --release --bin liteshell` — if exe locked: stop `wscript` host + `liteshell` (NOT exit 42), rename/rebuild, relaunch `%LOCALAPPDATA%\LiteShell\liteshell-shell-host.vbs`.
+2. Verify: open thin page from CPL hub Update item and/or `ms-settings:windowsupdate`; Check button spawns UsoClient; no Explorer restore.
+3. Screenshot if computer-use available.
+
+## Docs
+- Update `docs/windows-update-access.md` «Наступний крок» → mark thin page as **in code** (brief).
+- Link from `docs/host-service-replace.md` if needed (one line).
+- Do not edit plan files under `.cursor/plans`.
+
+## Done criteria
+- `cargo check --bin liteshell` green.
+- Thin page opens in sole-shell; Check triggers scan path.
+- End with `WU_THIN_EXIT=0` or `WU_THIN_EXIT=1` plus short UA summary of files touched.
