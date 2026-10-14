@@ -344,7 +344,7 @@ pub fn activate(hwnd_raw: isize, was_foreground_before_click: bool) {
             crate::bar_logic::TaskClickAction::Minimize => {
                 let _ = ShowWindow(hwnd, SW_MINIMIZE);
                 // F4.1: sole-shell has nobody to hide the iconic caption — park it off-screen.
-                crate::desktop::park_minimized(hwnd);
+                crate::desktop::park_or_queue(hwnd, "bar minimize");
                 logutil::info(&format!("task minimize hwnd={hwnd_raw}"));
             }
             crate::bar_logic::TaskClickAction::Activate => {

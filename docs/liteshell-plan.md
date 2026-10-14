@@ -302,6 +302,8 @@ H1 smoke (після перезбирання й рестарту LiteShell): (1
 
 F4 smoke: (1) згорнути вікно кнопкою бару, кнопкою заголовка і Win+↓ — внизу ліворуч нічого не лишається, клік по кнопці бару відновлює вікно на тому ж місці; лог `desktop F4: parked iconic hwnd=…`, на старті `desktop F4: minimized sweep (startup) parked=N`; вікно, запущене від адміністратора, може не переміститися (`ok=false`); (2) ПКМ посеред столу → Створити → Папку / Текстовий документ — іконка в клітинці кліку; Вставити кількох файлів — перший у клітинці, решта поруч, без накладання; після рестарту на місці; (3) «Вирівнювати за сіткою» увімкнено → перетягнути іконку на іншу — стає в сусідню вільну клітинку; (4) ПКМ на файлі → рівно один «Перейменувати» (не лише PowerRename) → вікно LiteShell без консолі, імʼя без розширення виділене, Enter / Esc працюють, іконка лишається на місці; F2 на виділеній іконці — те саме; Rename у Files і пароль Wi‑Fi — те саме вікно; (5) ПКМ на порожньому місці — немає двох «Параметри екрана» / «Персоналізація» / «Оновити»; пункти, що лишилися, відкривають вікно дисплея LiteShell / класичну персоналізацію.
 
+F3/F4 regression smoke (2026-10-14, обовʼязковий після будь-яких змін у `desktop.rs` / `ui.rs` tick / `taskbar::activate`): (1) після старту в лозі є всі три: `desktop F3: ARW_HIDE=true …` (або `already true`), `desktop F4: minimize hook installed=true`, `desktop F4: minimized sweep (startup) parked=N`; (2) згорнути вікно кнопкою заголовка, Win+↓, кнопкою бару і Win+D — внизу ліворуч жодного заголовка ні одразу, ні через 2–3 с; (3) змінити тему / масштаб (метрики перечитуються) → за ≤2 с `desktop F3: ARW_HIDE was cleared … — reasserting` або нічого (біт вцілів), заголовки не повертаються; (4) у стабільному стані (бар не рухається) `panic.flag` від tray-agent відпрацьовує за ≤2 с (`desktop: panic.flag — restore_explorer_shell`). Детально — [desktop-shell-verbs.md](./desktop-shell-verbs.md) § F4 «Ланцюг F3/F4». Не прибирати park / хук / `desktop::tick` без заміни.
+
 F3 smoke: (1) sole-shell: згорнути 2–3 вікна — внизу ліворуч немає заголовків-«пеньків», вікна відновлюються з бару; лог `desktop F3: ARW_HIDE=true iArrange 0x.. -> 0x..`; після panic-restore — `ARW_HIDE=false`, Explorer працює як звично; (2) ПКМ на іконці столу — тільки shell-пункти, без Refresh / Sort / Display…; ПКМ на порожньому місці знімає виділення й показує shell-пункти + блок LiteShell; ПКМ на невиділеній іконці при мультивиділенні — меню лише для неї; (3) ПКМ на порожньому місці столу та cwd у Files → «Створити» розгортається: Папку / Ярлик / зареєстровані ShellNew-типи, створення працює; «Надіслати» / «Відкрити за допомогою» на файлі теж заповнені; (4) лівий клік по рядку Files просто відкриває, без egui-меню.
 
 F2 smoke: (1) ПКМ столу → Display — вікно одразу, поточний режим виділено; повторний виклик піднімає те саме вікно; (2) інший режим → «Застосувати» → режим змінюється, відлік 15 с; «Зберегти» лишає (і після рестарту), «Повернути» / Esc / закриття / таймаут повертають попередній; (3) OK на поточному режимі просто закриває; (4) два монітори — список перемикається разом із комбо «Дисплей».
@@ -322,7 +324,7 @@ G2 smoke (після `cargo build --release`; перевірено лише в �
 
 ### B. Заміна Explorer — фази B0–B5 (**код done**, лишилась ручна верифікація в C1)
 
-Мета: LiteShell як єдиний shell-процес користувача; поступово зняти залежність від `explorer.exe` і важких shell-хостів Win11 (RSS).
+Мета: LiteShell як єдиний shell-процес користувача; поступово зняти залежність від `explorer.exe` і зменшити RSS shell-хостів Win11 (policy + soft-hide, без kill служб — див. інвентар у B5).
 
 **Зафіксовані рішення**
 
@@ -414,14 +416,28 @@ G2 smoke (після `cargo build --release`; перевірено лише в �
 
 **Exit:** щоденне відкриття папок без shell-explorer; `/select` не ламає сесію.
 
-#### B5 — Slim: гасіння важких хостів (з замірами)
+#### B5 — Slim: тихі shell-хости (policy + soft-hide, з замірами)
 
 Мета: RAM-виграш після того, як LiteShell покриває їхні ролі. Кожен крок — окремий інкремент + RSS до/після.
+
+**Фактичний інвентар (аудит 2026-10-14) — що sole-shell робить і чого НЕ робить:**
+
+| Шар | Механізм | Код |
+|---|---|---|
+| Shell | HKCU `Winlogon\Shell` → LiteShell (host.vbs); Explorer не стартує → Start/Search/Widgets/SEH хости здебільшого **просто не запускаються** (їх піднімає Explorer), а не вбиваються | `shell_swap.rs` |
+| B5 declutter (`declutter_shell_hosts`, default on) | лише HKCU значення (Widgets/Feeds/Copilot policy, Blocked CLSID «Ask Copilot», SearchBox mode, Edge `StartupBoost`/`BackgroundMode`) + `SW_HIDE` видимих вікон `shellhost.exe`/`copilot.exe` + taskkill msedge **лише** без видимого вікна | `slim_hosts.rs` |
+| Коли застосовується | старт UI (`resumed`, після створення вікон), toggle в Settings (on → apply / off → `restore_declutter`); re-hide ShellHost кожні 15 с (`SHELLHOST_REHIDE` у `tick_foreground`, незалежно від геометрії бару) | `ui.rs` |
+| Restore | `restore_all_for_explorer()` з `restore_explorer_shell()` і з tray-agent шляху без shell; видаляє всі B5 значення | `shell_swap.rs` |
+| Сервіси | **жодних** SCM змін, крім opt-in `slim_search_indexer` (WSearch → DEMAND_START, потрібні права) | `slim_hosts.rs` |
+| Start / Search UI | dismiss (Esc / `IAppVisibility`), не kill SystemApps | `start_dismiss.rs` |
+| Ніколи не чіпаємо | `RuntimeBroker`, `ShellExperienceHost`, `sihost`, `dwm`, `ctfmon`/`TextInputHost`, бінарники SystemApps | — |
+
+Масове відключення служб Windows / TerminateProcess SystemApps **не є** частиною LiteShell і не додається без окремого рішення.
 
 1. [x] Widgets / taskbar feeds / Copilot pin — HKCU (`src/slim_hosts.rs`, Setting `declutter_shell_hosts`). **B5.6 (2026-10-11):** посилено — `TurnOffWindowsCopilot` (user policy, no admin) + `Shell\Copilot\AppBkgnd=0`; видимі вікна `copilot.exe` soft-hide.
 2. [x] `StartMenuExperienceHost`: single-shot dismiss + optional 1×200 ms retry only if `IAppVisibility` без HWND; без 10× EnumWindows (`start_dismiss.rs`).
 3. [x] `SearchHost` UI: HKCU `SearchboxTaskbarMode=0` + cache + `DisableSearchBoxSuggestions` / Bing off (`slim_hosts.rs`); бінарник не чіпаємо; WSearch indexer — окремо (B5.5).
-4. [x] `ShellHost` XAML tray: незалежність після B2 NIM — marker HKCU + одноразовий `SW_HIDE` видимих вікон `shellhost.exe` (**без** TerminateProcess / rename; `ShellExperienceHost` не чіпаємо).
+4. [x] `ShellHost` XAML tray: незалежність після B2 NIM — marker HKCU + `SW_HIDE` видимих вікон `shellhost.exe` на apply і повторно кожні 15 с, поки увімкнено declutter (**без** TerminateProcess / rename; `ShellExperienceHost` не чіпаємо). Раніше re-hide був лише в 120 с reconcile при стабільній геометрії — процес, що повернувся, міг висіти видимим.
 5. [x] Опційно звузити індексатор WSearch — Setting `slim_search_indexer` (default off): stop + `DEMAND_START` якщо є права; інакше лише HKCU Windows Search policies (`slim_hosts.rs`). Не плутати з SearchHost UI (B5.3). Restore тепер відкочує і HKCU policies B5.5.
 6. [x] **B5.6 Edge quiet (2026-10-11):** HKCU user policies `Policies\Microsoft\Edge`: `StartupBoostEnabled=0` (no prelaunch), `BackgroundModeEnabled=0` (no background mode) — документовані Edge policy, no admin. Після цього `taskkill /IM msedge.exe /T /F` **лише якщо немає жодного видимого вікна msedge** (не вбиває активний браузер; без вікна graceful WM_CLOSE не працює). Повторний запуск Edge користувачем не блокується.
 

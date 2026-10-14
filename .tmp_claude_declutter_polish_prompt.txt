@@ -1,0 +1,45 @@
+LiteShell sole-shell (Windows). Implement all items below. Do not commit. Short UA summary when done. cargo check must pass; add unit tests where noted.
+
+## 1. Audit B5 declutter vs claims (verify + docs; fix gaps only)
+
+Sole-shell does NOT mass-disable Windows services. Reality:
+- Winlogon Shell → LiteShell (`shell_swap`, host.vbs).
+- B5 in `src/slim_hosts.rs`: HKCU policies, soft-hide ShellHost/Copilot, Edge quiet; optional WSearch only if `slim_search_indexer`.
+- Start/Search UI: `src/start_dismiss.rs` (dismiss, not kill SystemApps).
+- Keep: RuntimeBroker, ShellExperienceHost, sihost, dwm (see docs/liteshell-plan.md «ніколи в B5»).
+
+Tasks:
+- Trace `declutter_shell_hosts` apply on UI start (`ui.rs` ~1290), toggle, Explorer restore.
+- Fix only real gaps (declutter not applied, rehide ShellHost weak after process returns, docs overclaim «drop heavy hosts»).
+- Do NOT add aggressive SCM disables / TerminateProcess SystemApps beyond existing B5 policy.
+- Document the factual inventory briefly in `docs/liteshell-plan.md` and/or `docs/desktop-shell-verbs.md` / control-surface if wording is wrong.
+
+## 2. Hide desktop.ini on the desktop
+
+`desktop::list_items` (`src/desktop.rs` ~507) uses `read_dir` and only skips names starting with `.`. Explorer hides `desktop.ini` (Hidden|System).
+
+Fix:
+- Skip `desktop.ini` (case-insensitive) and files with Hidden and/or System attributes (same idea as `startup_run.rs`).
+- Unit test for the filter helper.
+- One paragraph in `docs/desktop-shell-verbs.md`; gap note in `docs/explorer-chromeos-gap.md` if useful.
+
+## 3. Minimized window captions bottom-left — regression fix + anti-repeat docs
+
+F3.1 `set_minimized_hidden(ARW_HIDE)` + F4.1 `park_minimized` (−32000) already exist in `desktop.rs`; triggers: startup sweep, show-desktop, WinEvent MINIMIZESTART + pending retry, `taskbar::activate` after SW_MINIMIZE. User reports captions returned → regression.
+
+Fix:
+- Verify/repair the full chain: ensure_surface installs ARW_HIDE + sweep + minimize hook; `retry_pending_parks` in sync; title-bar / Win+↓ / bar minimize all park.
+- If ARW_HIDE gets cleared, reassert; if park no-ops when desktop hwnd is None, queue until surface exists; log clearly.
+- Strengthen docs in `docs/desktop-shell-verbs.md` § F3/F4 and smoke in `docs/liteshell-plan.md`: required log lines (`desktop F3:…`, `desktop F4: parked…`, `minimize hook installed=…`); do not remove park without a replacement.
+
+## 4. Desks Overview hover outlines clipped
+
+In `paint_desks_overview` (`ui.rs` ~11037) `set_clip_rect(column.intersect(ui.clip_rect()))` clips egui Button expansion+stroke.
+
+Fix like bar `BAR_HOVER_OUTLINE_PAD`: expand column clip by that pad (or inset content). Do NOT disable chrome hover expansion/bg_stroke.
+
+## Out of scope
+- New mass service kills
+- Changing desks/pins model
+
+Implement 1–4, cargo test for new filters + win_key_state not broken, cargo check, UA summary.

@@ -146,6 +146,12 @@ const FLYOUT_POLL_MS: u64 = 150;
 /// N7 safety net: full re-sweep of window borders this often.
 /// Rare EnumWindows safety net only — never a few-second cadence (that flickered DWM).
 const ACCENT_SWEEP: Duration = Duration::from_secs(120);
+/// B5.4: re-hide ShellHost / Copilot top-level windows that came back (process
+/// restarted, Win+A / Copilot hotkey). Independent of bar geometry; SW_HIDE only.
+const SHELLHOST_REHIDE: Duration = Duration::from_secs(15);
+/// `desktop::tick`: panic.flag poll, F3 ARW_HIDE reassert, F4 hook + pending parks.
+/// `desktop::sync` itself only runs on bar-geometry changes (quiet reconcile).
+const DESKTOP_TICK: Duration = Duration::from_secs(2);
 /// Flyouts a click elsewhere closes; the floating windows (Files, Personalize, Display,
 /// Control Panel) stay until an explicit close.
 const DISMISSIBLE_POPOUTS: [PopoutId; 12] = [
@@ -893,6 +899,10 @@ struct ShellApp {
     /// Last run of `tick_foreground`.
     fg_poll_at: Instant,
     accent_sweep_at: Instant,
+    /// Last B5.4 ShellHost soft-hide sweep (`SHELLHOST_REHIDE`).
+    shellhost_rehide_at: Instant,
+    /// Last `desktop::tick` (`DESKTOP_TICK`).
+    desktop_tick_at: Instant,
     /// Foreground window at the previous flyout poll; `None` = no flyout was open.
     flyout_poll_fg: Option<isize>,
     /// A mouse button was down at the previous flyout poll (a drag, not a new click).
@@ -1042,6 +1052,8 @@ impl ShellApp {
             launch_dismiss_at: None,
             fg_poll_at: Instant::now(),
             accent_sweep_at: Instant::now(),
+            shellhost_rehide_at: Instant::now(),
+            desktop_tick_at: Instant::now(),
             flyout_poll_fg: None,
             flyout_mouse_down: false,
             bar_textures: HashMap::new(),
@@ -1950,6 +1962,19 @@ impl ShellApp {
             // Safety net for brand-new HWNDs that missed SHOW; skip-same exits immediately.
             crate::window_accent::refresh();
             crate::classic_chrome::refresh();
+        }
+        if self.desktop_tick_at.elapsed() >= DESKTOP_TICK {
+            self.desktop_tick_at = Instant::now();
+            crate::desktop::tick();
+        }
+        if self.shellhost_rehide_at.elapsed() >= SHELLHOST_REHIDE {
+            self.shellhost_rehide_at = Instant::now();
+            if self.settings.declutter_shell_hosts {
+                let n = crate::slim_hosts::rehide_shellhost_surfaces();
+                if n > 0 {
+                    logutil::info(&format!("slim_hosts: re-hid {n} ShellHost window(s)"));
+                }
+            }
         }
         if !self.flyout_poll_wanted() {
             self.flyout_poll_fg = Some(fg);
@@ -3678,12 +3703,7 @@ impl ShellApp {
                 self.last_work_area_reconcile = Instant::now();
                 // Only hide if Explorer taskbar became visible again (no ABS nudge if already hid).
                 crate::explorer_bar::sync_with_setting(self.settings.hide_native_taskbar);
-                if self.settings.declutter_shell_hosts {
-                    let n = crate::slim_hosts::rehide_shellhost_surfaces();
-                    if n > 0 {
-                        logutil::info(&format!("slim_hosts: re-hid {n} ShellHost window(s)"));
-                    }
-                }
+                // ShellHost re-hide lives in `tick_foreground` (SHELLHOST_REHIDE).
                 self.publish_bar_click_through(overflow);
             }
             return;
@@ -11034,7 +11054,9 @@ fn paint_desks_overview(
                 .max_rect(column)
                 .layout(Layout::top_down(Align::Min)),
             |ui| {
-                ui.set_clip_rect(column.intersect(ui.clip_rect()));
+                // Room for the header button's hover expansion + stroke (same pad as the
+                // bar bands); GAP between columns is wider, so neighbours never overlap.
+                ui.set_clip_rect(column.expand(BAR_HOVER_OUTLINE_PAD).intersect(ui.clip_rect()));
                 let head = RichText::new(format!("{} {}", loc::t("Стіл", "Desk"), desk + 1))
                     .color(chrome::text())
                     .size(15.0)
@@ -11043,7 +11065,7 @@ fn paint_desks_overview(
                     .fill(chrome::elevated())
                     .min_size(Vec2::new(col_w, 30.0));
                 if desk == current {
-                    button = button.stroke(egui::Stroke::new(2.0, chrome::COLOR_SELECTED));
+                    button = button.stroke(egui::Stroke::new(2.0_f32, chrome::COLOR_SELECTED));
                 }
                 if ui.add(button).clicked() {
                     cmd = BarCmd::DesksSwitch(desk);
@@ -11083,9 +11105,9 @@ fn paint_window_tile(
         chrome::panel()
     };
     let stroke = if selected {
-        egui::Stroke::new(2.5, chrome::COLOR_SELECTED)
+        egui::Stroke::new(2.5_f32, chrome::COLOR_SELECTED)
     } else {
-        egui::Stroke::new(1.0, chrome::muted())
+        egui::Stroke::new(1.0_f32, chrome::muted())
     };
     let painter = ui.painter();
     painter.rect(

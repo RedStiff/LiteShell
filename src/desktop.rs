@@ -77,6 +77,10 @@ const WHEEL_STEP_PX: i32 = 4;
 /// At most one icon cache / grid rebuild per this interval while the wheel or slider moves.
 const ICON_RESIZE_COALESCE_MS: u32 = 60;
 const ICON_RESIZE_TIMER: usize = 1;
+/// F4.1: drains `PENDING_PARK` while a minimize event outran `IsIconic` (or arrived
+/// before the surface existed). Killed as soon as the queue is empty.
+const PARK_RETRY_TIMER: usize = 2;
+const PARK_RETRY_MS: u32 = 100;
 /// Posted to the desktop window: `PENDING_ICON_PX` holds a new size.
 const WM_APP_ICON_SIZE: u32 = WM_APP + 1;
 const PAD_PX: i32 = 16;
@@ -104,8 +108,11 @@ const PARK_XY: i32 = -32000;
 /// How long a background-menu click point waits for the item it should receive (F4.2):
 /// «Створити → Ярлик» runs a wizard, Paste may copy for a while.
 const PENDING_PLACE_TTL: Duration = Duration::from_secs(120);
-/// Sync ticks a minimize event is retried for until the window reports `IsIconic`.
-const PARK_RETRY_TICKS: u8 = 5;
+/// Retries (`PARK_RETRY_TIMER` ticks / `sync` / `tick`) a minimize event gets until the
+/// window reports `IsIconic`.
+const PARK_RETRY_TICKS: u8 = 10;
+/// Upper bound for `PENDING_PARK` — a queue nobody drains must not grow forever.
+const PARK_QUEUE_MAX: usize = 32;
 
 const EVENT_SYSTEM_MINIMIZESTART: u32 = 0x0016;
 const WINEVENT_OUTOFCONTEXT: u32 = 0;
@@ -182,8 +189,11 @@ static RECLAIM_SHELL_TICKS: AtomicU32 = AtomicU32::new(0);
 static WALLPAPER_GEN: AtomicU32 = AtomicU32::new(0);
 /// `HWINEVENTHOOK` for minimize events (F4.1); 0 = not installed.
 static MINIMIZE_HOOK: AtomicIsize = AtomicIsize::new(0);
-/// Minimize events whose window was not iconic yet: `(hwnd, ticks left)`, drained by `sync`.
+/// Minimize events whose window was not iconic yet (or no surface yet): `(hwnd, ticks
+/// left)`, drained by `PARK_RETRY_TIMER`, `sync` and `tick`.
 static PENDING_PARK: Mutex<Vec<(isize, u8)>> = Mutex::new(Vec::new());
+/// F3.1: LiteShell set `ARW_HIDE` this session (only then may it reassert / clear it).
+static ARW_HIDE_APPLIED: AtomicBool = AtomicBool::new(false);
 /// Bumped when the label font may have changed → the paint thread rebuilds its `HFONT`.
 static METRICS_GEN: AtomicU32 = AtomicU32::new(0);
 /// Ctrl+wheel remainder (precision touchpads send fractions of `WHEEL_DELTA`).
@@ -540,7 +550,11 @@ pub fn list_items() -> Vec<DesktopItem> {
     for entry in entries.flatten() {
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with('.') {
+        let attrs = {
+            use std::os::windows::fs::MetadataExt;
+            entry.metadata().map(|m| m.file_attributes()).unwrap_or(0)
+        };
+        if desktop_entry_hidden(&name, attrs) {
             continue;
         }
         let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
@@ -553,6 +567,16 @@ pub fn list_items() -> Vec<DesktopItem> {
     });
     out.extend(files);
     out
+}
+
+/// Explorer parity: no dot-files, no `desktop.ini`, nothing Hidden / System
+/// (`desktop.ini` is Hidden|System, but a copied one may have lost the bits).
+fn desktop_entry_hidden(name: &str, attrs: u32) -> bool {
+    const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+    const FILE_ATTRIBUTE_SYSTEM: u32 = 0x4;
+    name.starts_with('.')
+        || name.eq_ignore_ascii_case("desktop.ini")
+        || attrs & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM) != 0
 }
 
 fn is_shell_namespace_item(item: &DesktopItem) -> bool {
@@ -610,17 +634,7 @@ pub fn after_thin_explorer_launch() {
 
 /// Create / destroy / refresh the surface. Safe to call from the UI tick.
 pub fn sync() {
-    // `%LOCALAPPDATA%\LiteShell\panic.flag` → same path as Settings panic. Written by the
-    // tray agent's «Повернути Explorer» (and the C1.1 test hook).
-    let panic_flag = crate::logutil::app_dir().join(crate::shell_swap::RESTORE_FLAG_FILE);
-    if panic_flag.is_file() {
-        let _ = std::fs::remove_file(&panic_flag);
-        logutil::info("desktop: panic.flag — restore_explorer_shell (C1.1)");
-        crate::shell_swap::restore_explorer_shell();
-        if let Some(code) = crate::shell_swap::take_pending_exit_code() {
-            std::process::exit(code);
-        }
-    }
+    poll_panic_flag();
     let reclaim = RECLAIM_SHELL_TICKS.load(Ordering::SeqCst);
     if reclaim > 0 {
         RECLAIM_SHELL_TICKS.store(reclaim - 1, Ordering::SeqCst);
@@ -642,11 +656,43 @@ pub fn sync() {
         refresh_content(false);
     } else {
         destroy_surface();
+        clear_pending_parks();
         static IDLE: AtomicU32 = AtomicU32::new(0);
         if IDLE.fetch_add(1, Ordering::Relaxed) == 0 {
             logutil::info("desktop B3: idle (Progman present — Explorer still owns desktop)");
         }
     }
+}
+
+/// `%LOCALAPPDATA%\LiteShell\panic.flag` → same path as Settings panic. Written by the
+/// tray agent's «Повернути Explorer» (and the C1.1 test hook).
+fn poll_panic_flag() {
+    let panic_flag = crate::logutil::app_dir().join(crate::shell_swap::RESTORE_FLAG_FILE);
+    if panic_flag.is_file() {
+        let _ = std::fs::remove_file(&panic_flag);
+        logutil::info("desktop: panic.flag — restore_explorer_shell (C1.1)");
+        crate::shell_swap::restore_explorer_shell();
+        if let Some(code) = crate::shell_swap::take_pending_exit_code() {
+            std::process::exit(code);
+        }
+    }
+}
+
+/// Light steady-state tick from the UI loop (seconds apart). `sync` runs only on
+/// bar-geometry changes since the quiet reconcile, so what must keep working while
+/// nothing moves lives here: panic.flag poll, F3 `ARW_HIDE` reassert, F4 minimize hook
+/// presence + pending parks. No SetShellWindow / work area / repaint here.
+pub fn tick() {
+    poll_panic_flag();
+    if hwnd().is_none() {
+        return;
+    }
+    reassert_minimized_hidden();
+    if MINIMIZE_HOOK.load(Ordering::SeqCst) == 0 {
+        logutil::info("desktop F4: minimize hook missing — reinstalling");
+        install_minimize_hook();
+    }
+    retry_pending_parks();
 }
 
 fn claim_shell_window(hwnd: HWND) {
@@ -766,6 +812,10 @@ fn ensure_surface() {
                 set_minimized_hidden(true);
                 install_minimize_hook();
                 sweep_minimized("startup");
+                // Minimizes queued before the surface existed (bar minimize during boot).
+                if retry_pending_parks() {
+                    let _ = SetTimer(Some(hwnd), PARK_RETRY_TIMER, PARK_RETRY_MS, None);
+                }
                 logutil::info(&format!(
                     "desktop B3: surface hwnd={:?} {}x{} @ {},{}",
                     hwnd.0, w, h, x, y
@@ -780,9 +830,8 @@ fn ensure_surface() {
 /// caption stubs at the bottom-left. Set it while we own the desktop; clear it on the
 /// Explorer handoff. GET → flip only that bit → SET, session-only (no ini update).
 fn set_minimized_hidden(hide: bool) {
-    static APPLIED: AtomicBool = AtomicBool::new(false);
     // Only undo our own change — in overlay mode the flag belongs to Explorer.
-    if !hide && !APPLIED.swap(false, Ordering::SeqCst) {
+    if !hide && !ARW_HIDE_APPLIED.swap(false, Ordering::SeqCst) {
         return;
     }
     unsafe {
@@ -802,7 +851,7 @@ fn set_minimized_hidden(hide: bool) {
         }
         let before = mm.iArrange.0;
         if hide {
-            APPLIED.store(true, Ordering::SeqCst);
+            ARW_HIDE_APPLIED.store(true, Ordering::SeqCst);
             mm.iArrange.0 |= ARW_HIDE;
         } else {
             mm.iArrange.0 &= !ARW_HIDE;
@@ -825,6 +874,36 @@ fn set_minimized_hidden(hide: bool) {
     }
 }
 
+/// F3.1 guard: a metrics reload (theme / DPI / another app's `SPI_SETMINIMIZEDMETRICS`,
+/// thin `explorer.exe`) can drop the session-only `ARW_HIDE`. Quiet while still set.
+fn reassert_minimized_hidden() {
+    if !ARW_HIDE_APPLIED.load(Ordering::SeqCst) {
+        return;
+    }
+    let size = std::mem::size_of::<MINIMIZEDMETRICS>() as u32;
+    let mut mm = MINIMIZEDMETRICS {
+        cbSize: size,
+        ..Default::default()
+    };
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETMINIMIZEDMETRICS,
+            size,
+            Some(&mut mm as *mut _ as *mut _),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    };
+    if ok.is_err() || mm.iArrange.0 & ARW_HIDE != 0 {
+        return;
+    }
+    logutil::info(&format!(
+        "desktop F3: ARW_HIDE was cleared (iArrange={:#x}) — reasserting",
+        mm.iArrange.0
+    ));
+    set_minimized_hidden(true);
+    sweep_minimized("ARW_HIDE reassert");
+}
+
 /// F4.1: Win11 keeps drawing iconic captions at the bottom-left even with `ARW_HIDE` when
 /// no Explorer taskbar exists. Move an iconic window off-screen instead — it stays visible
 /// to `IsWindowVisible`, so the taskbar button survives and `SW_RESTORE` brings it back to
@@ -833,6 +912,29 @@ pub fn park_minimized(target: HWND) -> bool {
     if target.0.is_null() || hwnd().is_none() {
         return false;
     }
+    park_now(target)
+}
+
+/// Park now, else queue for `PARK_RETRY_TIMER` / the next `sync`: the window may not be
+/// iconic yet (event outran the minimize, async `ShowWindow`) or the surface may not exist
+/// yet (sole-shell boot). Used by the minimize hook and the bar's own minimize.
+pub fn park_or_queue(target: HWND, why: &str) {
+    if target.0.is_null() {
+        return;
+    }
+    if park_minimized(target) {
+        return;
+    }
+    let queued = queue_park(target);
+    if hwnd().is_none() {
+        logutil::info(&format!(
+            "desktop F4: park queued hwnd={:?} ({why}) — no desktop surface yet, queued={queued}",
+            target.0
+        ));
+    }
+}
+
+fn park_now(target: HWND) -> bool {
     unsafe {
         if !IsWindow(Some(target)).as_bool()
             || !IsIconic(target).as_bool()
@@ -933,30 +1035,69 @@ unsafe extern "system" fn minimize_event(
     if id_object != 0 || hwnd.0.is_null() {
         return;
     }
-    // The event can outrun the minimize itself — retry on the next sync ticks.
-    if !park_minimized(hwnd) {
-        if let Ok(mut pending) = PENDING_PARK.lock() {
-            let raw = hwnd.0 as isize;
+    // The event can outrun the minimize itself — `park_or_queue` retries on a timer.
+    park_or_queue(hwnd, "minimize event");
+}
+
+/// Queue `target` (deduped, bounded) and arm `PARK_RETRY_TIMER` when the surface exists.
+/// Returns the queue length.
+fn queue_park(target: HWND) -> usize {
+    let len = match PENDING_PARK.lock() {
+        Ok(mut pending) => {
+            let raw = target.0 as isize;
             pending.retain(|(h, _)| *h != raw);
+            if pending.len() >= PARK_QUEUE_MAX {
+                pending.remove(0);
+            }
             pending.push((raw, PARK_RETRY_TICKS));
+            pending.len()
         }
+        Err(_) => 0,
+    };
+    if let Some(h) = hwnd() {
+        if unsafe { SetTimer(Some(h), PARK_RETRY_TIMER, PARK_RETRY_MS, None) } == 0 {
+            logutil::info("desktop F4: SetTimer(park retry) failed — UI tick drains the queue");
+        }
+    }
+    len
+}
+
+fn clear_pending_parks() {
+    if let Ok(mut pending) = PENDING_PARK.lock() {
+        pending.clear();
     }
 }
 
-fn retry_pending_parks() {
+/// Drain `PENDING_PARK`; kept untouched while there is no surface. `true` = entries remain.
+fn retry_pending_parks() -> bool {
     let Ok(mut pending) = PENDING_PARK.lock() else {
-        return;
+        return false;
     };
+    if hwnd().is_none() {
+        return !pending.is_empty();
+    }
     pending.retain_mut(|(raw, ticks)| {
         let target = HWND(*raw as *mut core::ffi::c_void);
-        let iconic = unsafe { IsWindow(Some(target)).as_bool() && IsIconic(target).as_bool() };
-        if iconic {
-            park_minimized(target);
+        if !unsafe { IsWindow(Some(target)).as_bool() } {
+            return false;
+        }
+        if unsafe { IsIconic(target).as_bool() } {
+            // Already off-screen (ARW_HIDE did it) → `park_now` is a quiet no-op.
+            park_now(target);
             return false;
         }
         *ticks = ticks.saturating_sub(1);
         *ticks > 0
     });
+    !pending.is_empty()
+}
+
+fn on_park_retry_timer(hwnd: HWND) {
+    if !retry_pending_parks() {
+        unsafe {
+            let _ = KillTimer(Some(hwnd), PARK_RETRY_TIMER);
+        }
+    }
 }
 
 fn pin_desktop_zorder(hwnd: HWND) {
@@ -2022,6 +2163,10 @@ unsafe extern "system" fn desktop_wndproc(
             on_icon_resize_timer(hwnd);
             LRESULT(0)
         }
+        WM_TIMER if wparam.0 == PARK_RETRY_TIMER => {
+            on_park_retry_timer(hwnd);
+            LRESULT(0)
+        }
         WM_DROPFILES => {
             let hdrop = HDROP(wparam.0 as *mut core::ffi::c_void);
             on_drop_files(hwnd, hdrop);
@@ -2118,6 +2263,8 @@ unsafe extern "system" fn desktop_wndproc(
                     guard.last_setting_refresh = Some(Instant::now());
                 }
             }
+            // F3.1: a metrics broadcast may have reset `ARW_HIDE` — not throttled.
+            reassert_minimized_hidden();
             if allow {
                 reload_metrics();
                 update_work_client(hwnd);
@@ -4056,6 +4203,8 @@ unsafe extern "system" fn enum_minimize(hwnd: HWND, lparam: LPARAM) -> windows::
         }
         // FORCEMINIMIZE avoids Win11 peek/halo frames from animated SW_MINIMIZE.
         let _ = ShowWindow(hwnd, SW_FORCEMINIMIZE);
+        // F4.1: FORCEMINIMIZE is async for other threads — park now or on the retry timer.
+        park_or_queue(hwnd, "show desktop");
     }
     windows::core::BOOL(1)
 }
@@ -4082,6 +4231,19 @@ unsafe extern "system" fn enum_restore_bars(hwnd: HWND, lparam: LPARAM) -> windo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_hides_ini_dotfiles_and_hidden_system() {
+        assert!(desktop_entry_hidden("desktop.ini", 0));
+        assert!(desktop_entry_hidden("Desktop.INI", 0x20));
+        assert!(desktop_entry_hidden(".git", 0));
+        assert!(desktop_entry_hidden("notes.txt", 0x2));
+        assert!(desktop_entry_hidden("thumbs.db", 0x4));
+        assert!(desktop_entry_hidden("x.lnk", 0x6));
+        assert!(!desktop_entry_hidden("Chrome.lnk", 0x20));
+        assert!(!desktop_entry_hidden("desktop.ini.txt", 0));
+        assert!(!desktop_entry_hidden("Folder", 0x10));
+    }
 
     #[test]
     fn shell_path_list_is_double_null_terminated() {

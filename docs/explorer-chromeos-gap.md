@@ -26,6 +26,8 @@
 | Drag icon → taskbar pin | Explorer OLE | I3: drop над LiteShellBar → `pins::request(Pin)` | done |
 | ПКМ Pin to taskbar на іконці столу | shell verb | I3: LiteShell «Закріпити на панелі» | done |
 | Public Desktop merge | shell | — | missing |
+| Hidden / System файли (`desktop.ini`) | DefView ховає за замовчуванням | `desktop_entry_hidden`: `.`-імена, `desktop.ini`, Hidden/System — не показуються | done |
+| «Показувати приховані файли» | Folder Options | — (видно лише у Files / Explorer) | missing |
 | Rubber-band / multi-select | DefView | C2 | done |
 
 ### Start / launcher

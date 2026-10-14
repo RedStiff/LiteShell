@@ -82,7 +82,7 @@ Sole-shell знову: `explorer=0`, `liteshell` WS **~281 MB**, `owned=true`. S
 | Shell restart після crash | B1 host relaunch **done** |
 | Власний `Shell_TrayWnd` + NIM ПКМ | B2 **done** → verify **C1.3** |
 | Folder windows без shell-explorer | B4 Files + thin explorer **done** |
-| Гасіння StartMenuExperienceHost / SearchHost / Widgets | B5 **done** |
+| StartMenuExperienceHost / SearchHost / Widgets не працюють у sole-shell (не стартує Explorer) + B5 HKCU policy / soft-hide; не kill | B5 **done** |
 
 ## Exit B0
 
