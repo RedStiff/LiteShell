@@ -10670,21 +10670,40 @@ fn paint_volume_panel(ui: &mut egui::Ui, volume: &VolumeState) -> BarCmd {
 
 fn paint_bt_panel(ui: &mut egui::Ui, status: &StatusChips, devices: &[BtDevice]) -> BarCmd {
     let mut cmd = BarCmd::None;
-    ui.horizontal(|ui| {
-        ui.colored_label(chrome::text(), "Bluetooth");
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if ui
-                .add(
-                    Button::new(loc::t("Оновити", "Refresh"))
-                        .fill(chrome::elevated())
-                        .sense(Sense::click()),
-                )
-                .clicked()
-            {
-                cmd = BarCmd::RefreshBluetooth;
-            }
-        });
-    });
+    // Same discipline as the calendar flyout: measure once, then every chrome row is a
+    // fixed rect of that width. Unconstrained `horizontal` + `right_to_left` buttons
+    // grow past `button_padding` and push past the fixed BT popout edge.
+    let content_w = ui.available_width();
+    const ROW_H: f32 = 32.0;
+    const GAP: f32 = 8.0;
+    const REFRESH_W: f32 = 96.0;
+    const DEVICE_ACTION_W: f32 = 104.0;
+
+    let (head, _) = ui.allocate_exact_size(Vec2::new(content_w, ROW_H), Sense::hover());
+    ui.painter().text(
+        Pos2::new(head.min.x, head.center().y),
+        egui::Align2::LEFT_CENTER,
+        "Bluetooth",
+        FontId::proportional(15.0),
+        chrome::text(),
+    );
+    let refresh_rect = Rect::from_min_size(
+        Pos2::new(head.max.x - REFRESH_W, head.min.y),
+        Vec2::new(REFRESH_W, ROW_H),
+    );
+    if fixed_button(
+        ui,
+        refresh_rect,
+        true,
+        Button::new(loc::t("Оновити", "Refresh"))
+            .fill(chrome::elevated())
+            .corner_radius(chrome::row_rounding()),
+    )
+    .clicked()
+    {
+        cmd = BarCmd::RefreshBluetooth;
+    }
+
     let state = if !status.bluetooth_present {
         loc::t("Радіо не знайдено", "Radio not found")
     } else if status.bluetooth_connectable {
@@ -10692,125 +10711,194 @@ fn paint_bt_panel(ui: &mut egui::Ui, status: &StatusChips, devices: &[BtDevice])
     } else {
         loc::t("Вхідні з'єднання вимкнено", "Incoming connections off")
     };
-    ui.colored_label(chrome::muted(), state);
-    ui.horizontal(|ui| {
-        if status.bluetooth_present {
-            let label = if status.bluetooth_connectable {
-                loc::t("Вимкнути", "Turn off")
-            } else {
-                loc::t("Увімкнути", "Turn on")
+    ui.allocate_ui_with_layout(
+        Vec2::new(content_w, 0.0),
+        Layout::top_down(Align::Min),
+        |ui| {
+            ui.set_max_width(content_w);
+            muted_wrapped(ui, state);
+        },
+    );
+
+    if status.bluetooth_present {
+        let half = (content_w - GAP) * 0.5;
+        let (row, _) = ui.allocate_exact_size(Vec2::new(content_w, ROW_H), Sense::hover());
+        let toggle_label = if status.bluetooth_connectable {
+            loc::t("Вимкнути", "Turn off")
+        } else {
+            loc::t("Увімкнути", "Turn on")
+        };
+        if fixed_button(
+            ui,
+            Rect::from_min_size(row.min, Vec2::new(half, ROW_H)),
+            true,
+            Button::new(toggle_label)
+                .fill(chrome::elevated())
+                .corner_radius(chrome::row_rounding()),
+        )
+        .clicked()
+        {
+            cmd = BarCmd::SetBluetooth {
+                on: !status.bluetooth_connectable,
             };
-            if ui
-                .add(
-                    Button::new(label)
-                        .fill(chrome::elevated())
-                        .sense(Sense::click()),
-                )
-                .clicked()
-            {
-                cmd = BarCmd::SetBluetooth {
-                    on: !status.bluetooth_connectable,
-                };
-            }
         }
-        if status.bluetooth_present
-            && ui
-                .add(
-                    Button::new(loc::t("Додати пристрій", "Add device"))
-                        .fill(chrome::elevated())
-                        .sense(Sense::click()),
-                )
-                .clicked()
+        if fixed_button(
+            ui,
+            Rect::from_min_size(
+                Pos2::new(row.min.x + half + GAP, row.min.y),
+                Vec2::new(half, ROW_H),
+            ),
+            true,
+            Button::new(loc::t("Додати пристрій", "Add device"))
+                .fill(chrome::elevated())
+                .corner_radius(chrome::row_rounding()),
+        )
+        .clicked()
         {
             cmd = BarCmd::OpenBtPairing;
         }
-        if ui
-            .add(
-                Button::new(loc::t("Пристрої Bluetooth", "Bluetooth devices"))
-                    .fill(chrome::elevated())
-                    .sense(Sense::click()),
-            )
-            .clicked()
-        {
-            cmd = BarCmd::OpenBtSettings;
-        }
-    });
+    }
+
+    let (settings_row, _) = ui.allocate_exact_size(Vec2::new(content_w, ROW_H), Sense::hover());
+    if fixed_button(
+        ui,
+        settings_row,
+        true,
+        Button::new(loc::t("Пристрої Bluetooth", "Bluetooth devices"))
+            .fill(chrome::elevated())
+            .corner_radius(chrome::row_rounding()),
+    )
+    .clicked()
+    {
+        cmd = BarCmd::OpenBtSettings;
+    }
+
     ui.separator();
+    ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
     egui::ScrollArea::vertical()
+        .id_salt("bt-devices")
         .max_height(chrome::OVERFLOW_HEIGHT_DIP)
         .auto_shrink([false, true])
         .show(ui, |ui| {
+            let row_w = ui.available_width().min(content_w);
             let paired: Vec<&BtDevice> = devices.iter().filter(|d| d.remembered).collect();
             let other: Vec<&BtDevice> = devices.iter().filter(|d| !d.remembered).collect();
             ui.colored_label(chrome::muted(), loc::t("Зв'язані", "Paired"));
             if paired.is_empty() {
                 ui.colored_label(chrome::muted(), loc::t("Немає", "None"));
             }
-            for device in paired {
-                let mark = if device.connected { "● " } else { "○ " };
-                ui.horizontal(|ui| {
-                    ui.colored_label(
-                        chrome::text(),
-                        format!("{mark}{}", device.name),
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            for device in &paired {
+                bt_device_row(
+                    ui,
+                    row_w,
+                    ROW_H,
+                    GAP,
+                    DEVICE_ACTION_W,
+                    if device.connected { "● " } else { "○ " },
+                    &device.name,
+                    if device.connected {
+                        loc::t("Від'єднати", "Disconnect")
+                    } else {
+                        loc::t("З'єднати", "Connect")
+                    },
+                    || {
                         if device.connected {
-                            if ui
-                                .add(
-                                    Button::new(loc::t("Від'єднати", "Disconnect"))
-                                        .fill(chrome::elevated())
-                                        .sense(Sense::click()),
-                                )
-                                .clicked()
-                            {
-                                cmd = BarCmd::DisconnectBluetooth {
-                                    address: device.address.clone(),
-                                };
-                            }
-                        } else if ui
-                            .add(
-                                Button::new(loc::t("З'єднати", "Connect"))
-                                    .fill(chrome::elevated())
-                                    .sense(Sense::click()),
-                            )
-                            .clicked()
-                        {
-                            cmd = BarCmd::ConnectBluetooth {
+                            BarCmd::DisconnectBluetooth {
                                 address: device.address.clone(),
-                            };
+                            }
+                        } else {
+                            BarCmd::ConnectBluetooth {
+                                address: device.address.clone(),
+                            }
                         }
-                    });
-                });
+                    },
+                    &mut cmd,
+                );
             }
             ui.separator();
             ui.colored_label(chrome::muted(), loc::t("Доступні", "Available"));
             if other.is_empty() {
-                ui.colored_label(
-                    chrome::muted(),
-                    loc::t("Немає — натисніть Оновити", "None — Refresh to scan"),
+                ui.allocate_ui_with_layout(
+                    Vec2::new(row_w, 0.0),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        ui.set_max_width(row_w);
+                        muted_wrapped(
+                            ui,
+                            loc::t("Немає — натисніть Оновити", "None — Refresh to scan"),
+                        );
+                    },
                 );
             }
-            for device in other {
-                ui.horizontal(|ui| {
-                    ui.colored_label(chrome::text(), format!("○ {}", device.name));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui
-                            .add(
-                                Button::new(loc::t("Сполучити", "Pair"))
-                                    .fill(chrome::elevated())
-                                    .sense(Sense::click()),
-                            )
-                            .clicked()
-                        {
-                            cmd = BarCmd::PairBluetooth {
-                                address: device.address.clone(),
-                            };
-                        }
-                    });
-                });
+            for device in &other {
+                bt_device_row(
+                    ui,
+                    row_w,
+                    ROW_H,
+                    GAP,
+                    DEVICE_ACTION_W,
+                    "○ ",
+                    &device.name,
+                    loc::t("Сполучити", "Pair"),
+                    || BarCmd::PairBluetooth {
+                        address: device.address.clone(),
+                    },
+                    &mut cmd,
+                );
             }
         });
     cmd
+}
+
+fn bt_device_row(
+    ui: &mut egui::Ui,
+    row_w: f32,
+    row_h: f32,
+    gap: f32,
+    action_w: f32,
+    mark: &str,
+    name: &str,
+    action_label: &str,
+    action: impl FnOnce() -> BarCmd,
+    cmd: &mut BarCmd,
+) {
+    let (row, _) = ui.allocate_exact_size(Vec2::new(row_w, row_h), Sense::hover());
+    let action_rect = Rect::from_min_size(
+        Pos2::new(row.max.x - action_w, row.min.y),
+        Vec2::new(action_w, row_h),
+    );
+    let name_rect = Rect::from_min_max(
+        row.min,
+        Pos2::new((action_rect.min.x - gap).max(row.min.x), row.max.y),
+    );
+    ui.scope_builder(
+        UiBuilder::new()
+            .max_rect(name_rect)
+            .layout(Layout::left_to_right(Align::Center)),
+        |ui| {
+            ui.set_max_width(name_rect.width());
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!("{mark}{name}"))
+                        .color(chrome::text())
+                        .size(13.0),
+                )
+                .truncate(),
+            );
+        },
+    );
+    if fixed_button(
+        ui,
+        action_rect,
+        true,
+        Button::new(action_label)
+            .fill(chrome::elevated())
+            .corner_radius(chrome::row_rounding()),
+    )
+    .clicked()
+    {
+        *cmd = action();
+    }
 }
 
 /// Bar ПКМ menu (K3): tools only — the bar options are in Personalize → «Панель».
