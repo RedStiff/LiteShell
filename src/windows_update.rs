@@ -1,31 +1,63 @@
 //! Thin «Оновлення Windows» page (see `docs/windows-update-access.md`).
 //! Sole-shell has no Settings host for `ms-settings:windowsupdate`, so LiteShell shows a small
 //! card: when Windows Update last searched / installed (wuapi `IAutomaticUpdates2`) and a
-//! «Перевірити» button that asks the Update Orchestrator for a scan (`UsoClient StartScan`).
+//! «Перевірити» button that asks the Update Orchestrator for a scan (`UsoClient StartScan`),
+//! then counts pending updates with a bounded wuapi search (`IsInstalled=0 and IsHidden=0`).
 //! `wuauserv` / `UsoSvc` stay as they are — this only talks to them. No restart / install here.
 //! The UI is the floating chrome window in `ui.rs`.
+//!
+//! «Контроль автооновлень»: the user picks an [`AutoMode`] (saved in `settings.json`); LiteShell
+//! writes the documented AU policy values under `HKLM\SOFTWARE\Policies\…\WindowsUpdate\AU`
+//! (notify before download / automatic updates off) and re-applies them on every shell start.
+//! HKLM needs elevation: a non-elevated write reports [`ApplyOutcome::NeedsAdmin`] and the page
+//! offers an explicit UAC run of `liteshell.exe --wu-policy <mode>` ([`run_policy_helper`]).
 
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::OnceLock;
+use std::sync::{mpsc, OnceLock};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
+use serde::{Deserialize, Serialize};
+use windows::core::{BSTR, PCWSTR};
+use windows::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_CANCELLED, ERROR_FILE_NOT_FOUND,
+    ERROR_SUCCESS, FILETIME, SYSTEMTIME, VARIANT_FALSE, VARIANT_TRUE, WAIT_OBJECT_0, WIN32_ERROR,
+};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER,
     COINIT_MULTITHREADED,
 };
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegGetValueW, RegSetValueExW, HKEY,
+    HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE, REG_DWORD, REG_OPTION_NON_VOLATILE, RRF_RT_REG_DWORD,
+};
+use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
 use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
-use windows::Win32::System::UpdateAgent::{AutomaticUpdates, IAutomaticUpdates2};
+use windows::Win32::System::UpdateAgent::{
+    orcSucceeded, orcSucceededWithErrors, AutomaticUpdates, IAutomaticUpdates2, IUpdateSession,
+    UpdateSession, AutomaticUpdatesNotificationLevel,
+};
+use windows::Win32::UI::Shell::{
+    ShellExecuteExW, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
+};
+use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
 use windows::Win32::System::Variant::{VARIANT, VT_DATE};
 
 use crate::loc;
 use crate::logutil;
 
-/// After «Перевірити», poll the last-search date this long for the scan to land.
-const SCAN_WATCH: Duration = Duration::from_secs(180);
+/// After `UsoClient StartScan`, give the orchestrator this long before counting. On some
+/// machines `LastSearchSuccessDate` never moves after StartScan, so the count must not wait
+/// for it — the date only lets the settle end early and makes an offline zero trustworthy.
+const SCAN_SETTLE: Duration = Duration::from_secs(10);
 const SCAN_POLL: Duration = Duration::from_secs(5);
+/// The offline search reads the local cache and answers in seconds.
+const OFFLINE_TIMEOUT: Duration = Duration::from_secs(15);
+/// Whole «Перевірити» run, StartScan included; the online search gets what is left of it.
+const SCAN_BUDGET: Duration = Duration::from_secs(90);
+/// Same filter as the Settings page: not installed, not hidden by the user.
+const PENDING_CRITERIA: &str = "IsInstalled=0 and IsHidden=0";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 type Opener = Box<dyn Fn() + Send + Sync>;
@@ -89,11 +121,31 @@ pub fn read_status() -> Status {
     status
 }
 
-/// `UsoClient StartScan`, then watch the last-search date for up to [`SCAN_WATCH`].
-/// `Err` — UsoClient could not be started. `Ok(status)` — the newest status; the caller
-/// compares `last_search` with what it had to tell a finished scan from a slow one.
-/// Blocking — run off the UI thread.
-pub fn start_scan(before: Option<String>) -> Result<Status, String> {
+/// Pending updates after a scan, from the wuapi search.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Pending {
+    Count(u32),
+    /// The search did not answer in time; it keeps running detached.
+    TimedOut,
+    Failed(String),
+}
+
+/// What «Перевірити» ended with.
+#[derive(Clone, Debug)]
+pub struct ScanResult {
+    pub status: Status,
+    /// The last-search date moved during the run — the orchestrator scan finished.
+    pub landed: bool,
+    pub pending: Pending,
+}
+
+/// `UsoClient StartScan`, a short settle ([`SCAN_SETTLE`], ends early if the last-search date
+/// moves), then an offline pending count; if that is not conclusive — an online count bounded
+/// by the rest of [`SCAN_BUDGET`]. `before` is the last-search date the caller showed. `Err` —
+/// UsoClient could not be started. Blocking (up to ~`SCAN_BUDGET`) — run off the UI thread.
+pub fn start_scan(before: Option<String>) -> Result<ScanResult, String> {
+    let started = Instant::now();
+    let deadline = started + SCAN_BUDGET;
     let exe = uso_client();
     logutil::info(&format!("windows_update: {} StartScan", exe.display()));
     let code = Command::new(&exe)
@@ -108,14 +160,489 @@ pub fn start_scan(before: Option<String>) -> Result<Status, String> {
             )
         })?;
     logutil::info(&format!("windows_update: UsoClient StartScan exit={code}"));
-    let started = Instant::now();
-    loop {
-        std::thread::sleep(SCAN_POLL);
+    let settle_end = Instant::now() + SCAN_SETTLE;
+    let mut status = loop {
+        std::thread::sleep(SCAN_POLL.min(settle_end.saturating_duration_since(Instant::now())));
         let status = read_status();
-        if status.unavailable || status.last_search != before || started.elapsed() >= SCAN_WATCH {
-            return Ok(status);
+        if status.unavailable || status.last_search != before || Instant::now() >= settle_end {
+            break status;
+        }
+    };
+    let mut landed = !status.unavailable && status.last_search != before;
+    let pending = if status.unavailable {
+        Pending::Failed("wuapi unavailable".into())
+    } else {
+        let offline = count_pending(false, OFFLINE_TIMEOUT);
+        logutil::info(&format!(
+            "windows_update: offline pending={offline:?} landed={landed} t={:?}",
+            started.elapsed()
+        ));
+        if needs_online(landed, &offline) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let online = count_pending(true, left.max(SCAN_POLL));
+            // The online search is a scan of its own — pick up the date it may have moved.
+            let fresh = read_status();
+            if !fresh.unavailable {
+                landed |= fresh.last_search != before;
+                status = fresh;
+            }
+            match (&online, offline) {
+                // A cached count beats an online search that gave up.
+                (Pending::TimedOut | Pending::Failed(_), Pending::Count(n)) => Pending::Count(n),
+                _ => online,
+            }
+        } else {
+            offline
+        }
+    };
+    logutil::info(&format!(
+        "windows_update: scan landed={landed} pending={pending:?} elapsed={:?}",
+        started.elapsed()
+    ));
+    Ok(ScanResult {
+        status,
+        landed,
+        pending,
+    })
+}
+
+/// The offline count is final when it found something, or found nothing in a cache that the
+/// just-finished scan refreshed. Otherwise (stale zero, failure, timeout) ask the service.
+fn needs_online(landed: bool, offline: &Pending) -> bool {
+    match offline {
+        Pending::Count(0) => !landed,
+        Pending::Count(_) => false,
+        Pending::TimedOut | Pending::Failed(_) => true,
+    }
+}
+
+/// wuapi `Search(PENDING_CRITERIA)` on its own thread, bounded by `timeout`.
+fn count_pending(online: bool, timeout: Duration) -> Pending {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let result = search_pending(online);
+        if tx.send(result.clone()).is_err() {
+            logutil::info(&format!(
+                "windows_update: late search (online={online}) result {result:?}"
+            ));
+        }
+    });
+    match rx.recv_timeout(timeout) {
+        Ok(Ok(count)) => Pending::Count(count),
+        Ok(Err(err)) => Pending::Failed(err),
+        Err(_) => Pending::TimedOut,
+    }
+}
+
+fn search_pending(online: bool) -> Result<u32, String> {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let session: IUpdateSession =
+            CoCreateInstance(&UpdateSession, None, CLSCTX_INPROC_SERVER | CLSCTX_LOCAL_SERVER)
+                .map_err(|err| format!("UpdateSession: {err}"))?;
+        let _ = session.SetClientApplicationID(&BSTR::from("LiteShell"));
+        let searcher = session
+            .CreateUpdateSearcher()
+            .map_err(|err| format!("CreateUpdateSearcher: {err}"))?;
+        let _ = searcher.SetOnline(if online { VARIANT_TRUE } else { VARIANT_FALSE });
+        let result = searcher
+            .Search(&BSTR::from(PENDING_CRITERIA))
+            .map_err(|err| format!("Search(online={online}): {err}"))?;
+        let code = result.ResultCode().map_err(|err| format!("ResultCode: {err}"))?;
+        if code != orcSucceeded && code != orcSucceededWithErrors {
+            return Err(format!("Search result code {}", code.0));
+        }
+        let count = result
+            .Updates()
+            .and_then(|updates| updates.Count())
+            .map_err(|err| format!("Updates.Count: {err}"))?;
+        Ok(count.max(0) as u32)
+    }
+}
+
+/// «Знайдено N оновлень» with the Ukrainian plural.
+pub fn found_text(count: u32) -> String {
+    let uk_noun = uk_updates_noun(count);
+    let en_noun = if count == 1 { "update" } else { "updates" };
+    loc::owned(
+        format!("Знайдено {count} {uk_noun}."),
+        format!("Found {count} {en_noun}."),
+    )
+}
+
+/// LiteShell's automatic-update preference (`settings.json` → `windows_update_mode`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutoMode {
+    /// LiteShell does not manage the AU policy; choosing it clears the values LiteShell wrote.
+    Windows,
+    /// `AUOptions=2`: Windows only notifies; download and install are manual.
+    #[default]
+    NotifyDownload,
+    /// `NoAutoUpdate=1`: automatic updates off; «Перевірити» still works.
+    Disabled,
+}
+
+impl AutoMode {
+    pub const ALL: [AutoMode; 3] = [AutoMode::NotifyDownload, AutoMode::Disabled, AutoMode::Windows];
+
+    /// CLI token for `--wu-policy`.
+    pub fn token(self) -> &'static str {
+        match self {
+            AutoMode::Windows => "windows",
+            AutoMode::NotifyDownload => "notify",
+            AutoMode::Disabled => "disabled",
         }
     }
+
+    pub fn from_token(token: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|mode| mode.token() == token)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            AutoMode::Windows => loc::t("Як у Windows", "Windows default"),
+            AutoMode::NotifyDownload => loc::t("Лише сповіщати", "Notify only"),
+            AutoMode::Disabled => loc::t("Вимкнути", "Turn off"),
+        }
+    }
+
+    /// AU policy values for this mode; `None` = delete the value.
+    fn wanted(self) -> [(&'static str, Option<u32>); 3] {
+        match self {
+            AutoMode::Windows => [(NO_AUTO_UPDATE, None), (AU_OPTIONS, None), (NO_AUTO_REBOOT, None)],
+            AutoMode::NotifyDownload => [
+                (NO_AUTO_UPDATE, Some(0)),
+                (AU_OPTIONS, Some(AU_NOTIFY_DOWNLOAD)),
+                (NO_AUTO_REBOOT, Some(1)),
+            ],
+            // `AUOptions=2` stays under «off» so flipping `NoAutoUpdate` back never lands on auto.
+            AutoMode::Disabled => [
+                (NO_AUTO_UPDATE, Some(1)),
+                (AU_OPTIONS, Some(AU_NOTIFY_DOWNLOAD)),
+                (NO_AUTO_REBOOT, Some(1)),
+            ],
+        }
+    }
+}
+
+const AU_POLICY_KEY: &str = r"SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU";
+const NO_AUTO_UPDATE: &str = "NoAutoUpdate";
+const AU_OPTIONS: &str = "AUOptions";
+const NO_AUTO_REBOOT: &str = "NoAutoRebootWithLoggedOnUsers";
+/// `AUOptions` 2 = «Notify for download and auto install» (nothing downloads by itself).
+const AU_NOTIFY_DOWNLOAD: u32 = 2;
+/// The UAC prompt waits on the user; give up on the helper after this.
+const HELPER_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// The AU policy values as they are in the registry (readable without admin).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AuPolicy {
+    pub no_auto_update: Option<u32>,
+    pub au_options: Option<u32>,
+    pub no_auto_reboot: Option<u32>,
+}
+
+impl AuPolicy {
+    fn get(&self, name: &str) -> Option<u32> {
+        match name {
+            NO_AUTO_UPDATE => self.no_auto_update,
+            AU_OPTIONS => self.au_options,
+            _ => self.no_auto_reboot,
+        }
+    }
+
+    /// Which LiteShell mode the policy amounts to; `None` — someone else's setup (e.g. AUOptions 4).
+    pub fn mode(&self) -> Option<AutoMode> {
+        match (self.no_auto_update, self.au_options) {
+            (Some(1), _) => Some(AutoMode::Disabled),
+            (_, Some(AU_NOTIFY_DOWNLOAD)) => Some(AutoMode::NotifyDownload),
+            (None | Some(0), None) => Some(AutoMode::Windows),
+            _ => None,
+        }
+    }
+
+    /// Value writes / deletes needed to reach `mode`.
+    fn changes(&self, mode: AutoMode) -> Vec<(&'static str, Option<u32>)> {
+        mode.wanted()
+            .into_iter()
+            .filter(|(name, value)| self.get(name) != *value)
+            .collect()
+    }
+
+    pub fn describe(&self) -> String {
+        match self.mode() {
+            Some(AutoMode::Windows) => loc::t(
+                "не задано — Windows сама завантажує й встановлює",
+                "not set — Windows downloads and installs on its own",
+            )
+            .into(),
+            Some(AutoMode::NotifyDownload) => {
+                loc::t("лише сповіщати перед завантаженням", "notify before download").into()
+            }
+            Some(AutoMode::Disabled) => {
+                loc::t("автооновлення вимкнено", "automatic updates off").into()
+            }
+            None => {
+                let raw = format!(
+                    "AUOptions={:?}, NoAutoUpdate={:?}",
+                    self.au_options, self.no_auto_update
+                );
+                loc::owned(format!("інша ({raw})"), format!("other ({raw})"))
+            }
+        }
+    }
+}
+
+/// Current automatic-update posture for the page.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Posture {
+    pub policy: AuPolicy,
+    /// wuapi `IAutomaticUpdatesSettings.NotificationLevel` (what the agent actually uses).
+    pub level: Option<i32>,
+}
+
+/// Read the AU policy and the wuapi notification level. Blocking COM — off the UI thread.
+pub fn read_posture() -> Posture {
+    let policy = read_policy(HKEY_LOCAL_MACHINE, AU_POLICY_KEY);
+    let level = unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        CoCreateInstance::<_, IAutomaticUpdates2>(
+            &AutomaticUpdates,
+            None,
+            CLSCTX_INPROC_SERVER | CLSCTX_LOCAL_SERVER,
+        )
+        .and_then(|updates| updates.Settings())
+        .and_then(|settings| {
+            let _ = settings.Refresh();
+            settings.NotificationLevel()
+        })
+    };
+    let level = match level {
+        Ok(AutomaticUpdatesNotificationLevel(level)) => Some(level),
+        Err(err) => {
+            logutil::info(&format!("windows_update: NotificationLevel unavailable: {err}"));
+            None
+        }
+    };
+    let posture = Posture { policy, level };
+    logutil::info(&format!("windows_update: posture {posture:?}"));
+    posture
+}
+
+/// `IAutomaticUpdatesSettings.NotificationLevel` in words.
+pub fn level_text(level: i32) -> &'static str {
+    match level {
+        1 => loc::t("вимкнено", "off"),
+        2 => loc::t("сповіщати перед завантаженням", "notify before download"),
+        3 => loc::t(
+            "завантажує сама, сповіщає перед встановленням",
+            "downloads itself, notifies before install",
+        ),
+        4 => loc::t(
+            "завантажує й встановлює за розкладом",
+            "downloads and installs on a schedule",
+        ),
+        _ => loc::t("не налаштовано", "not configured"),
+    }
+}
+
+/// What writing the AU policy ended with.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ApplyOutcome {
+    /// The registry already matched.
+    AlreadySet,
+    Applied,
+    /// HKLM refused the write — needs the elevated helper.
+    NeedsAdmin,
+    /// The user dismissed the UAC prompt.
+    Cancelled,
+    Failed(String),
+}
+
+/// Write the AU policy for `mode` without elevation (works when LiteShell already runs as admin).
+pub fn apply_policy(mode: AutoMode) -> ApplyOutcome {
+    let outcome = apply_policy_at(HKEY_LOCAL_MACHINE, AU_POLICY_KEY, mode);
+    logutil::info(&format!(
+        "windows_update: apply policy {} → {outcome:?}",
+        mode.token()
+    ));
+    outcome
+}
+
+/// Shell start: keep the saved preference in force. `Windows` is left alone (nothing to enforce).
+pub fn enforce_on_start(mode: AutoMode) {
+    if mode == AutoMode::Windows {
+        logutil::info("windows_update: auto-update mode=windows (unmanaged), nothing to apply");
+        return;
+    }
+    match apply_policy(mode) {
+        ApplyOutcome::NeedsAdmin => logutil::info(&format!(
+            "windows_update: start enforce {} not in force — HKLM policy needs administrator \
+             (Оновлення → «Застосувати як адміністратор»)",
+            mode.token()
+        )),
+        outcome => logutil::info(&format!(
+            "windows_update: start enforce {} → {outcome:?}",
+            mode.token()
+        )),
+    }
+}
+
+/// Explicit UAC run of `liteshell.exe --wu-policy <mode>`; waits for it. Blocking — off the
+/// UI thread.
+pub fn apply_policy_elevated(mode: AutoMode) -> ApplyOutcome {
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(err) => return ApplyOutcome::Failed(format!("current_exe: {err}")),
+    };
+    let file = wide_z(&exe.to_string_lossy());
+    let params = wide_z(&format!("--wu-policy {}", mode.token()));
+    let verb = wide_z("runas");
+    let outcome = unsafe {
+        let mut info = SHELLEXECUTEINFOW {
+            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
+            lpVerb: PCWSTR(verb.as_ptr()),
+            lpFile: PCWSTR(file.as_ptr()),
+            lpParameters: PCWSTR(params.as_ptr()),
+            nShow: SW_HIDE.0,
+            ..Default::default()
+        };
+        if let Err(err) = ShellExecuteExW(&mut info) {
+            if GetLastError() == ERROR_CANCELLED {
+                ApplyOutcome::Cancelled
+            } else {
+                ApplyOutcome::Failed(format!("ShellExecuteEx runas: {err}"))
+            }
+        } else if info.hProcess.is_invalid() {
+            ApplyOutcome::Failed("runas: no process handle".into())
+        } else {
+            let waited = WaitForSingleObject(info.hProcess, HELPER_TIMEOUT.as_millis() as u32);
+            let mut code = 0u32;
+            let got = GetExitCodeProcess(info.hProcess, &mut code);
+            let _ = CloseHandle(info.hProcess);
+            if waited != WAIT_OBJECT_0 || got.is_err() {
+                ApplyOutcome::Failed("elevated helper did not finish".into())
+            } else if code == 0 {
+                ApplyOutcome::Applied
+            } else {
+                ApplyOutcome::Failed(format!("elevated helper exit={code}"))
+            }
+        }
+    };
+    logutil::info(&format!(
+        "windows_update: elevated apply {} → {outcome:?}",
+        mode.token()
+    ));
+    outcome
+}
+
+/// `liteshell.exe --wu-policy <mode>` (elevated): write the policy and exit. 0 = in force.
+pub fn run_policy_helper(token: Option<&str>) -> i32 {
+    logutil::init();
+    let Some(mode) = token.and_then(AutoMode::from_token) else {
+        logutil::error(&format!("windows_update: --wu-policy bad mode {token:?}"));
+        return 2;
+    };
+    match apply_policy(mode) {
+        ApplyOutcome::Applied | ApplyOutcome::AlreadySet => 0,
+        _ => 1,
+    }
+}
+
+fn read_policy(root: HKEY, subkey: &str) -> AuPolicy {
+    let subkey = wide_z(subkey);
+    let read = |name: &str| -> Option<u32> {
+        let name = wide_z(name);
+        let mut data = 0u32;
+        let mut size = 4u32;
+        let status = unsafe {
+            RegGetValueW(
+                root,
+                PCWSTR(subkey.as_ptr()),
+                PCWSTR(name.as_ptr()),
+                RRF_RT_REG_DWORD,
+                None,
+                Some(std::ptr::addr_of_mut!(data).cast()),
+                Some(&mut size),
+            )
+        };
+        (status == ERROR_SUCCESS).then_some(data)
+    };
+    AuPolicy {
+        no_auto_update: read(NO_AUTO_UPDATE),
+        au_options: read(AU_OPTIONS),
+        no_auto_reboot: read(NO_AUTO_REBOOT),
+    }
+}
+
+/// Write only the values that differ; `ERROR_ACCESS_DENIED` → [`ApplyOutcome::NeedsAdmin`].
+fn apply_policy_at(root: HKEY, subkey: &str, mode: AutoMode) -> ApplyOutcome {
+    let changes = read_policy(root, subkey).changes(mode);
+    if changes.is_empty() {
+        return ApplyOutcome::AlreadySet;
+    }
+    let refused = |status: WIN32_ERROR, what: &str| {
+        if status == ERROR_ACCESS_DENIED {
+            ApplyOutcome::NeedsAdmin
+        } else {
+            ApplyOutcome::Failed(format!("{what} status={}", status.0))
+        }
+    };
+    let subkey_w = wide_z(subkey);
+    let mut key = HKEY::default();
+    let status = unsafe {
+        RegCreateKeyExW(
+            root,
+            PCWSTR(subkey_w.as_ptr()),
+            Some(0),
+            None,
+            REG_OPTION_NON_VOLATILE,
+            KEY_READ | KEY_WRITE,
+            None,
+            &mut key,
+            None,
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return refused(status, "RegCreateKeyEx");
+    }
+    let mut outcome = ApplyOutcome::Applied;
+    for (name, value) in changes {
+        let name_w = wide_z(name);
+        let status = unsafe {
+            match value {
+                Some(data) => RegSetValueExW(
+                    key,
+                    PCWSTR(name_w.as_ptr()),
+                    Some(0),
+                    REG_DWORD,
+                    Some(&data.to_le_bytes()),
+                ),
+                None => match RegDeleteValueW(key, PCWSTR(name_w.as_ptr())) {
+                    ERROR_FILE_NOT_FOUND => ERROR_SUCCESS,
+                    other => other,
+                },
+            }
+        };
+        logutil::info(&format!(
+            "windows_update: AU {name} := {value:?} status={}",
+            status.0
+        ));
+        if status != ERROR_SUCCESS {
+            outcome = refused(status, name);
+            break;
+        }
+    }
+    unsafe {
+        let _ = RegCloseKey(key);
+    }
+    outcome
+}
+
+fn wide_z(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
 fn uso_client() -> PathBuf {
@@ -150,6 +677,15 @@ fn format_ole_date(date: &VARIANT) -> Option<String> {
     }
 }
 
+/// 1 / 2–4 → «оновлення», 0 / 5+ / 11–14 → «оновлень».
+fn uk_updates_noun(count: u32) -> &'static str {
+    if (11..=14).contains(&(count % 100)) || !(1..=4).contains(&(count % 10)) {
+        "оновлень"
+    } else {
+        "оновлення"
+    }
+}
+
 /// OLE automation date (days since 1899-12-30) → `FILETIME` ticks (100 ns since 1601-01-01).
 fn ole_date_to_filetime(days: f64) -> Option<u64> {
     /// 1601-01-01 → 1899-12-30.
@@ -167,5 +703,106 @@ mod tests {
         // 2000-01-01 00:00 UTC = OLE 36526 = FILETIME 125911584000000000.
         assert_eq!(ole_date_to_filetime(36_526.0), Some(125_911_584_000_000_000));
         assert_eq!(ole_date_to_filetime(0.0), None);
+    }
+
+    #[test]
+    fn ukrainian_plural() {
+        assert_eq!(uk_updates_noun(1), "оновлення");
+        assert_eq!(uk_updates_noun(3), "оновлення");
+        assert_eq!(uk_updates_noun(5), "оновлень");
+        assert_eq!(uk_updates_noun(12), "оновлень");
+        assert_eq!(uk_updates_noun(21), "оновлення");
+    }
+
+    #[test]
+    fn offline_count_decides_online_fallback() {
+        // The date never moved (this machine): a cached zero may be stale.
+        assert!(needs_online(false, &Pending::Count(0)));
+        assert!(!needs_online(true, &Pending::Count(0)));
+        assert!(!needs_online(false, &Pending::Count(3)));
+        assert!(needs_online(true, &Pending::TimedOut));
+        assert!(needs_online(false, &Pending::Failed("x".into())));
+    }
+
+    /// Live: the «Перевірити» path against this machine's Windows Update.
+    /// `cargo test --release windows_update::tests::live_scan -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn live_scan_counts_within_budget() {
+        let before = read_status().last_search;
+        let started = Instant::now();
+        let scan = start_scan(before).expect("UsoClient");
+        let elapsed = started.elapsed();
+        println!("landed={} pending={:?} elapsed={elapsed:?}", scan.landed, scan.pending);
+        assert!(elapsed <= SCAN_BUDGET + Duration::from_secs(15));
+    }
+
+    #[test]
+    fn policy_maps_to_modes() {
+        let policy = |no_auto_update, au_options| AuPolicy {
+            no_auto_update,
+            au_options,
+            no_auto_reboot: None,
+        };
+        assert_eq!(policy(None, None).mode(), Some(AutoMode::Windows));
+        assert_eq!(policy(Some(0), Some(2)).mode(), Some(AutoMode::NotifyDownload));
+        assert_eq!(policy(Some(1), Some(2)).mode(), Some(AutoMode::Disabled));
+        // An admin's own «auto download + schedule» is nobody's LiteShell mode.
+        assert_eq!(policy(None, Some(4)).mode(), None);
+    }
+
+    #[test]
+    fn policy_changes_only_what_differs() {
+        let notify = AuPolicy {
+            no_auto_update: Some(0),
+            au_options: Some(2),
+            no_auto_reboot: Some(1),
+        };
+        assert!(notify.changes(AutoMode::NotifyDownload).is_empty());
+        assert_eq!(notify.changes(AutoMode::Disabled), vec![(NO_AUTO_UPDATE, Some(1))]);
+        assert_eq!(notify.changes(AutoMode::Windows).len(), 3);
+        assert!(AuPolicy::default().changes(AutoMode::Windows).is_empty());
+        for mode in AutoMode::ALL {
+            assert_eq!(AutoMode::from_token(mode.token()), Some(mode));
+        }
+    }
+
+    /// Same writer as for HKLM, against a scratch HKCU key (no admin needed).
+    #[test]
+    fn policy_round_trip_in_hkcu() {
+        use windows::Win32::System::Registry::{RegDeleteTreeW, HKEY_CURRENT_USER};
+        let root = HKEY_CURRENT_USER;
+        let subkey = r"Software\LiteShell\TestWuPolicy\AU";
+        let parent = wide_z(r"Software\LiteShell\TestWuPolicy");
+        let cleanup = || unsafe {
+            let _ = RegDeleteTreeW(root, PCWSTR(parent.as_ptr()));
+        };
+        cleanup();
+        let apply = |mode| apply_policy_at(root, subkey, mode);
+        assert_eq!(apply(AutoMode::NotifyDownload), ApplyOutcome::Applied);
+        assert_eq!(read_policy(root, subkey).mode(), Some(AutoMode::NotifyDownload));
+        assert_eq!(apply(AutoMode::NotifyDownload), ApplyOutcome::AlreadySet);
+        assert_eq!(apply(AutoMode::Disabled), ApplyOutcome::Applied);
+        assert_eq!(read_policy(root, subkey).mode(), Some(AutoMode::Disabled));
+        assert_eq!(apply(AutoMode::Windows), ApplyOutcome::Applied);
+        assert_eq!(read_policy(root, subkey), AuPolicy::default());
+        cleanup();
+    }
+
+    /// Live: without elevation HKLM refuses — the page must say so, not fail silently.
+    /// `cargo test windows_update::tests::live_hklm -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn live_hklm_apply_reports_outcome() {
+        let outcome = apply_policy(AutoMode::NotifyDownload);
+        println!("{outcome:?} posture={:?}", read_posture());
+        assert!(!matches!(outcome, ApplyOutcome::Failed(_)));
+    }
+
+    #[test]
+    fn scan_budget_leaves_room_for_online_search() {
+        // StartScan itself takes a few seconds; the online search still gets most of a minute.
+        assert!(SCAN_SETTLE + OFFLINE_TIMEOUT + Duration::from_secs(45) <= SCAN_BUDGET);
+        assert!(SCAN_BUDGET <= Duration::from_secs(90));
     }
 }

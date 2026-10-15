@@ -1,0 +1,23 @@
+You are in d:\Projects\LiteShell on branch Injekt_to_win32. No commit unless asked. Claude Code Desktop. Follow `docs/dev-shell-activate.md` strictly for rebuild (never exit 42).
+
+# STEP 2 of plan — only this step
+
+## Step 1 done (do not redo)
+WU thin v1.1: pending count via wuapi Search after StartScan; clear terminal notes; docs updated. Tests `windows_update` green. **Release activate + live click through was NOT done in step 1 — you do that first.**
+
+## 2A — Activate + live verify WU
+1. Stop host + liteshell; release build; `scripts/set-liteshell-shell.ps1`; confirm HKCU Shell = wscript host.vbs; fresh process mtime.
+2. Open CPL → «Оновлення Windows» → «Перевірити оновлення». Confirm UI leaves scanning state with a clear note (count / none / timeout). Log evidence. Screenshot if computer-use available.
+3. Confirm CPL still floating + Ukrainian categories/titles.
+
+## 2B — Next Settings gap (one thin page OR doc inventory)
+From `docs/host-service-replace.md`: after WU, next is other dead `ms-settings:` surfaces.
+
+1. Quick inventory: which CPL hub LiteShell pages / `shell_ops` routes already cover (Personalize, Display, Update, classic applets). List **top 3 still-dead** `ms-settings:` / Settings gaps users hit in sole-shell (e.g. Accounts, Notifications, Apps, Privacy — only if actually broken).
+2. Implement **at most one** thin LiteShell page using the Display/Update pattern **only if** the gap is clearly dead and has a safe API/classic wrap. Prefer classic CPL / existing popout over a new window.
+3. If nothing is worth a new window this step: write a short section in `docs/host-service-replace.md` «Наступні Settings-дірки» with ranked list + recommended mode (thin / classic / skip) — no fake UI.
+
+## Verify
+- `cargo check --bin liteshell` green after any code change.
+- Release running fresh binary after 2A.
+- End with `PLAN_STEP2_EXIT=0` or `1` + UA summary. Do **not** start Step 3.

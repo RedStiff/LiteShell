@@ -65,6 +65,37 @@
 
 **Правило:** спочатку **заміна UI або обгортка API**; **гасіння host** лише коли роль покрита; **служби** — майже завжди wrap, не replace.
 
+## Наступні Settings-дірки
+
+Інвентар 2026-10-15 (sole-shell, 26200). Маршрут: `shell_ops::open_special_uri` → свої сторінки
+(`display`, `personalization*`, `windowsupdate*`) → інакше `try_open_settings_uri` → `classic_fallback`
+→ інфо-діалог «не вдалося відкрити». У sole-shell пакетна активація не відповідає, тож сторінка
+без LiteShell-сторінки і без `classic_fallback` = **мертва** (діалог).
+
+Уже покрито: Display / Personalize / Update (свої вікна), `about` → msinfo32, `sound` → mmsys,
+`bluetooth` → «Пристрої Bluetooth» (thin explorer) + «Додати пристрій» → `DevicePairingWizard.exe`,
+`network-wifi` → ncpa, `regionlanguage` → intl, `powersleep` → powercfg, `appsfeatures` → appwiz,
+Settings home → класична Панель керування (thin explorer), CPL-хаб — лише робочі рядки.
+
+Мертві `ms-settings:`, на які веде **сам LiteShell** (за ранжиром):
+
+| # | Сторінка | Звідки | Режим | Чому |
+|---|----------|--------|-------|------|
+| 1 | `bluetooth` | BT popout «Пристрої Bluetooth» (`BarCmd::OpenBtSettings`) | **thin — закрито** | Live 2026-10-15 (sole-shell, 26200): `rundll32 …Control_RunDLL bthprops.cpl` і `control /name Microsoft.DevicesAndPrinters` → `SystemSettings` (мертво). Працюють: thin `explorer.exe shell:::{28803F59-3A75-4058-995F-4EE5503B023C}` («Пристрої Bluetooth»), «Пристрої та принтери» `{A8A91A66-…}`, `DevicePairingWizard.exe`, `fsquirt.exe`. `classic_fallback`: `bluetooth` / `connecteddevices` / `devices` → «Пристрої Bluetooth»; у popout кнопка «Додати пристрій» (`BarCmd::OpenBtPairing` → `DevicePairingWizard.exe`) |
+| 2 | `notifications` | календар/центр сповіщень (колишній `BarCmd::OpenNotificationSettings`) | **skip** — кнопку прибрано, у popout рядок-підказка | Класичного відповідника немає; per-app тумблери — HKCU `Notifications\Settings`, але без toast-хоста sole-shell сенс малий. Краще не показувати мертве посилання |
+| 3 | `quiethours` | «Зосередження» (колишній `BarCmd::OpenFocusAssist`) | **skip** — кнопку прибрано, у popout рядок-підказка | Focus/DND — WNF-стан без публічного API; fake UI не робимо |
+
+Не мертві для користувача LiteShell (у UI немає входу): Accounts (`netplwiz` / `control userpasswords2` —
+можна додати рядком CPL-хабу, якщо попросять), Privacy, Apps → default apps. Порядок наступного кроку:
+(1) live-перевірка BT-класики — зроблено (#1), (2) посилання 2–3 прибрано, у popout рядки-підказки.
+
+**Список тостів у календарі залежить від доступу `UserNotificationListener`.** Розпакований exe
+часто отримує `Denied` — тоді замість списку рядок-підказка (Win+N). Якщо доступ є, «Очистити все»
+спершу пробує `ClearNotifications`, при помилці — `RemoveNotification` по кожному id; після
+× / Clear список перечитується одразу. Якщо Windows відмовляє у видаленні (`RemoveOutcome::Denied`),
+× і «Очистити все» неактивні з поясненням до наступного відкриття popout. Лог: `notifications:`
+(`cleared`, `clear fallback removed N/M`, `clear denied`, `after … list=N`).
+
 ## Пов’язане
 
 - Інвентар B + never-kill: [liteshell-plan.md](./liteshell-plan.md) (секція B / B5)

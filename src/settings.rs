@@ -155,6 +155,9 @@ pub struct Settings {
     /// in the default browser's own command, not in Edge. See `browser.rs`.
     #[serde(default = "default_true")]
     pub redirect_edge_to_default_browser: bool,
+    /// «Контроль автооновлень»: AU policy LiteShell keeps in force (re-applied on shell start).
+    #[serde(default)]
+    pub windows_update_mode: crate::windows_update::AutoMode,
 }
 
 fn default_true() -> bool {
@@ -211,6 +214,7 @@ impl Default for Settings {
             declutter_shell_hosts: true,
             slim_search_indexer: false,
             redirect_edge_to_default_browser: true,
+            windows_update_mode: crate::windows_update::AutoMode::default(),
         }
     }
 }

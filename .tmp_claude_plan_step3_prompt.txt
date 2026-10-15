@@ -1,0 +1,26 @@
+You are in d:\Projects\LiteShell on branch Injekt_to_win32. No commit unless asked. Claude Code Desktop. Activate per `docs/dev-shell-activate.md` (never exit 42).
+
+# STEP 3 of plan — only this step
+
+## Findings from Step 2 (fix these)
+On this machine `LastSearchSuccessDate` **does not move** after `UsoClient StartScan`, so the thin Update page always waits the full **180 s** watch before online pending search. That is bad UX even though it eventually shows a count.
+
+## 3A — Fix WU scan feedback timing
+In `src/windows_update.rs` / UI:
+1. After `UsoClient StartScan` exits 0, do **not** require last-search date to change before counting.
+2. Reasonable flow: brief settle (e.g. 5–15 s) → try **offline** pending search; if 0/fail or still stale, **online** search with existing timeout.
+3. Cap total «Перевірка…» time well under 3+2 min when StartScan succeeded — target **≤ ~90 s** worst case when date never advances (tune constants; document in `windows-update-access.md`).
+4. Keep clear terminal notes (none / N / timeout). No RestartDevice / install.
+5. Unit/integration tests if easy; at least `cargo test windows_update` + `cargo check`.
+
+## 3B — Dead Settings links (from step 2 inventory)
+In BT / notifications UI (`ui.rs` / status popouts): for `ms-settings:notifications` and `ms-settings:quiethours` — **hide or disable** the dead deep-links (or route to a short in-card hint). Do **not** build fake Focus Assist UI. Bluetooth params button: leave as-is or add one-line unavailable hint — no new thin BT page this step unless trivial.
+
+## 3C — Activate + verify
+1. Release rebuild + host restart per activate doc.
+2. Drive Update via code/log if computer-use missing: spawn the same path as the button and assert log gets `pending=…` **without** needing a 180 s date change (time the path).
+3. Smoke what you can without computer-use: process fresh; CPL still dispatches OpenWindowsUpdate; `cargo test cpl::` + `windows_update`.
+4. List 3 manual clicks for the user if UI click unavailable.
+
+## Done
+`PLAN_STEP3_EXIT=0` only if 3A is in code + check/tests green + release activated. Else `1` with blockers. Do not invent Step 4.

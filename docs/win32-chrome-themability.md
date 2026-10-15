@@ -6,7 +6,7 @@
 
 | Підхід | Що дає | Ризик / sole-shell |
 |--------|--------|-------------------|
-| `DwmSetWindowAttribute` (`DWMWA_CAPTION_COLOR`, `BORDER_COLOR`, …) з процесу LiteShell | колір шапки/рамки класичних Win32 вікон | UIPI блокує elevated HWND; UWP/WinUI часто ігнорують; був на гілці `1` як `window_accent` / `classic_chrome` |
+| `DwmSetWindowAttribute` (`DWMWA_CAPTION_COLOR`, `BORDER_COLOR`, …) з процесу LiteShell | колір шапки/рамки класичних Win32 вікон | UIPI блокує elevated HWND; UWP/WinUI часто ігнорують; у коді як `window_accent` / `classic_chrome` |
 | `DWMWA_USE_IMMERSIVE_DARK_MODE` + `SetWindowTheme` | обмежений dark chrome | не ChromeOS-рамка; per-HWND |
 | WH_CALLWNDPROC / CBT + DLL у чужі процеси | глибокий контроль NC-paint | AV/EDR, нестабільність, Store apps, admin UIPI, підпис коду |
 | Subclass NC у target (після inject) | кастомний non-client | масштабувати на всі exe важко; конфлікт з DWM |
@@ -15,7 +15,9 @@
 
 ## Висновок (робимо / не робимо зараз)
 
-**Робити далі (окремий крок):** портувати з гілки `1` безпечний шлях — DWM attributes з UI LiteShell + налаштування accent / classic caption, з skip elevated і skip власних HWND.
+**Вже на цьому tip:** безпечний шлях — `window_accent` / `classic_chrome` (DWM caption/border з UI LiteShell, налаштування «Кольорова рамка вікон» / «Шапки класичних панелей», skip elevated і власних HWND). Повторно з `1` **не** портувати.
+
+**Робити далі:** polish + smoke (re-apply на create/foreground, UIPI-skip, вигляд CPL-шапок у sole-shell).
 
 **Не робити в цьому етапі:** масовий DLL-inject / WH_* у всі процеси. Гілка `Injekt_to_win32` може тримати прототип API, але прод-шел без sandbox і явної згоди автора на inject — ні.
 

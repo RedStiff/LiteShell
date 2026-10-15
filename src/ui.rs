@@ -54,7 +54,7 @@ use winit::window::{Window, WindowAttributes, WindowButtons, WindowId, WindowLev
 use crate::audio::{self, VolumeState};
 use crate::bar_logic;
 use crate::catalog::{self, StartGroup, StartItem};
-use crate::notifications::{self, AccessKind, ToastEntry};
+use crate::notifications::{self, AccessKind, RemoveOutcome, ToastEntry};
 use crate::category_moves;
 use crate::chrome;
 use crate::cpl;
@@ -89,7 +89,8 @@ const WIFI_ROW_GAP_DIP: f32 = 8.0;
 const WIFI_MAX_VISIBLE: usize = 10;
 const VOLUME_WIDTH_DIP: f32 = 300.0;
 const VOLUME_HEIGHT_DIP: f32 = 120.0;
-const CALENDAR_WIDTH_DIP: f32 = 320.0;
+/// Wide enough for the month grid + toast actions without clipping the right edge.
+const CALENDAR_WIDTH_DIP: f32 = 348.0;
 const CALENDAR_HEIGHT_DIP: f32 = 560.0;
 const CALENDAR_MAX_HEIGHT_DIP: f32 = 680.0;
 const LANGUAGE_WIDTH_DIP: f32 = 260.0;
@@ -118,7 +119,7 @@ const PERSONALIZE_HEIGHT_DIP: f32 = 820.0;
 const DISPLAY_WIDTH_DIP: f32 = 440.0;
 const DISPLAY_HEIGHT_DIP: f32 = 660.0;
 const UPDATE_WIDTH_DIP: f32 = 420.0;
-const UPDATE_HEIGHT_DIP: f32 = 340.0;
+const UPDATE_HEIGHT_DIP: f32 = 560.0;
 const RUN_WIDTH_DIP: f32 = 420.0;
 /// Alt+Tab overlay before its first showing; then it is the work area of the bar monitor.
 const SWITCHER_WIDTH_DIP: f32 = 720.0;
@@ -255,9 +256,12 @@ pub enum DisplayOutcome {
 pub enum UpdateOutcome {
     Status(windows_update::Status),
     /// `Err` — UsoClient did not start.
-    Scanned(Result<windows_update::Status, String>),
+    Scanned(Result<windows_update::ScanResult, String>),
     /// «Системні оновлення»: whether any Settings route opened.
     System(bool),
+    Posture(windows_update::Posture),
+    /// A mode pill / «Застосувати як адміністратор» finished; posture re-read after it.
+    Applied(windows_update::ApplyOutcome, windows_update::Posture),
 }
 
 enum FlyoutCmd {
@@ -374,11 +378,21 @@ enum DisplayCmd {
 #[derive(Clone, Default)]
 struct UpdateState {
     status: Option<windows_update::Status>,
+    /// Pending updates from the last «Перевірити» search; `None` until one answered.
+    pending: Option<u32>,
     message: String,
     /// `UsoClient StartScan` + the last-search watch are running.
     scanning: bool,
     /// The Settings chain for `ms-settings:windowsupdate` is running.
     opening_system: bool,
+    /// AU policy + wuapi notification level; `None` until read.
+    posture: Option<windows_update::Posture>,
+    /// LiteShell's saved preference (copied from settings for the paint).
+    mode: windows_update::AutoMode,
+    /// A policy write (plain or UAC) is running.
+    applying: bool,
+    /// Result line under «Автооновлення».
+    policy_message: String,
 }
 
 enum UpdateCmd {
@@ -386,6 +400,9 @@ enum UpdateCmd {
     Drag,
     Check,
     OpenSystem,
+    SetMode(windows_update::AutoMode),
+    /// UAC run of `--wu-policy` for the saved mode.
+    ApplyElevated,
 }
 
 /// What the Personalize popout shows of the system background (H4). Desktop icon options
@@ -542,6 +559,8 @@ enum BarCmd {
     OpenSound,
     OpenWifiSettings,
     OpenBtSettings,
+    /// BT popout «Додати пристрій» → `DevicePairingWizard.exe`.
+    OpenBtPairing,
     OpenLanguageSettings,
     OpenPowerSettings,
     ToggleDesktop,
@@ -555,8 +574,6 @@ enum BarCmd {
     /// Desks overview: a window tile clicked.
     DesksActivate { desk: usize, hwnd: isize },
     OpenNotificationCenter,
-    OpenNotificationSettings,
-    OpenFocusAssist,
     OpenCalendarDay { year: i32, month: u32, day: u32 },
     OpenSearch,
     /// Run popout: execute the line.
@@ -1002,6 +1019,8 @@ struct ShellApp {
     calendar_month: u32,
     toast_entries: Vec<ToastEntry>,
     toast_access: AccessKind,
+    /// Listener refused Remove/Clear this session — × / Clear shown disabled with a reason.
+    toast_remove_denied: bool,
     /// When `settings.auto_hide`, true while the bar is slid onto the monitor.
     auto_hide_revealed: bool,
     /// Hide the bar after this instant if the cursor stays off the edge.
@@ -1168,6 +1187,7 @@ impl ShellApp {
             calendar_month: 1,
             toast_entries: Vec::new(),
             toast_access: AccessKind::Unknown,
+            toast_remove_denied: false,
             auto_hide_revealed: false,
             auto_hide_hide_after: None,
             seat_slot_capacity: 64,
@@ -1366,6 +1386,8 @@ impl ShellApp {
         if self.settings.slim_search_indexer {
             crate::slim_hosts::apply_indexer_slim();
         }
+        let wu_mode = self.settings.windows_update_mode;
+        std::thread::spawn(move || windows_update::enforce_on_start(wu_mode));
         crate::desktop::sync();
         self.place_bar();
         self.need_sync_extra_bars = true;
@@ -2769,6 +2791,8 @@ impl ShellApp {
         std::thread::spawn(move || {
             let status = windows_update::read_status();
             let _ = proxy.send_event(UserEvent::UpdateDone(UpdateOutcome::Status(status)));
+            let posture = windows_update::read_posture();
+            let _ = proxy.send_event(UserEvent::UpdateDone(UpdateOutcome::Posture(posture)));
         });
         self.show_popout(PopoutId::Update, event_loop);
     }
@@ -2782,6 +2806,13 @@ impl ShellApp {
     }
 
     fn apply_update_cmd(&mut self, event_loop: &ActiveEventLoop, cmd: UpdateCmd) {
+        if let UpdateCmd::SetMode(mode) = cmd {
+            if self.settings.windows_update_mode != mode {
+                self.settings.windows_update_mode = mode;
+                settings::save(&self.settings);
+            }
+        }
+        let mode = self.settings.windows_update_mode;
         let state = &mut self.update_state;
         match cmd {
             UpdateCmd::Close => {
@@ -2795,8 +2826,8 @@ impl ShellApp {
             UpdateCmd::Check if !state.scanning => {
                 state.scanning = true;
                 state.message = loc::t(
-                    "Пошук оновлень… Це може тривати кілька хвилин.",
-                    "Checking for updates… This can take a few minutes.",
+                    "Пошук оновлень… До півтори хвилини.",
+                    "Checking for updates… Up to a minute and a half.",
                 )
                 .to_string();
                 let before = state.status.as_ref().and_then(|s| s.last_search.clone());
@@ -2815,6 +2846,34 @@ impl ShellApp {
                     let _ = proxy.send_event(UserEvent::UpdateDone(UpdateOutcome::System(opened)));
                 });
             }
+            UpdateCmd::SetMode(_) | UpdateCmd::ApplyElevated if !state.applying => {
+                let elevated = matches!(cmd, UpdateCmd::ApplyElevated);
+                state.applying = true;
+                state.policy_message = if elevated {
+                    loc::t(
+                        "Підтвердіть запит адміністратора (UAC)…",
+                        "Confirm the administrator prompt (UAC)…",
+                    )
+                } else {
+                    loc::t("Застосування…", "Applying…")
+                }
+                .to_string();
+                logutil::info(&format!(
+                    "ui windows update mode={} elevated={elevated}",
+                    mode.token()
+                ));
+                let proxy = self.proxy.clone();
+                std::thread::spawn(move || {
+                    let outcome = if elevated {
+                        windows_update::apply_policy_elevated(mode)
+                    } else {
+                        windows_update::apply_policy(mode)
+                    };
+                    let posture = windows_update::read_posture();
+                    let _ = proxy
+                        .send_event(UserEvent::UpdateDone(UpdateOutcome::Applied(outcome, posture)));
+                });
+            }
             _ => {}
         }
         self.request_update_redraw();
@@ -2824,24 +2883,84 @@ impl ShellApp {
         let state = &mut self.update_state;
         match outcome {
             UpdateOutcome::Status(status) => state.status = Some(status),
-            UpdateOutcome::Scanned(Ok(status)) => {
-                let before = state.status.as_ref().and_then(|s| s.last_search.clone());
-                state.message = if status.unavailable {
+            UpdateOutcome::Posture(posture) => state.posture = Some(posture),
+            UpdateOutcome::Applied(outcome, posture) => {
+                use windows_update::ApplyOutcome;
+                state.applying = false;
+                state.posture = Some(posture);
+                state.policy_message = match outcome {
+                    ApplyOutcome::AlreadySet | ApplyOutcome::Applied => {
+                        loc::t("Застосовано.", "Applied.").to_string()
+                    }
+                    ApplyOutcome::NeedsAdmin => loc::t(
+                        "Збережено в LiteShell, але політика Windows потребує прав адміністратора.",
+                        "Saved in LiteShell, but the Windows policy needs administrator rights.",
+                    )
+                    .to_string(),
+                    ApplyOutcome::Cancelled => loc::t(
+                        "Запит адміністратора скасовано — політику не змінено.",
+                        "Administrator prompt cancelled — the policy is unchanged.",
+                    )
+                    .to_string(),
+                    ApplyOutcome::Failed(err) => loc::owned(
+                        format!("Не вдалося застосувати: {err}"),
+                        format!("Could not apply: {err}"),
+                    ),
+                };
+            }
+            UpdateOutcome::Scanned(Ok(scan)) => {
+                use windows_update::{AutoMode, Pending};
+                let manual = state.posture.is_some_and(|posture| {
+                    matches!(
+                        posture.policy.mode(),
+                        Some(AutoMode::NotifyDownload | AutoMode::Disabled)
+                    )
+                });
+                let background = loc::t(
+                    "Перевірку запущено; Windows Update завершить її у фоні.",
+                    "Check started; Windows Update finishes it in the background.",
+                );
+                state.message = if scan.status.unavailable {
                     loc::t(
                         "Служба Windows Update недоступна.",
                         "The Windows Update service is unavailable.",
                     )
                     .to_string()
-                } else if status.last_search != before {
-                    loc::t("Перевірку завершено.", "Check finished.").to_string()
                 } else {
-                    loc::t(
-                        "Перевірку запущено; Windows Update завершить її у фоні.",
-                        "Check started; Windows Update finishes it in the background.",
-                    )
-                    .to_string()
+                    match &scan.pending {
+                        Pending::Count(0) => {
+                            loc::t("Оновлень немає.", "No updates available.").to_string()
+                        }
+                        Pending::Count(n) => format!(
+                            "{} {}",
+                            windows_update::found_text(*n),
+                            if manual {
+                                loc::t(
+                                    "Автоматично не завантажуються — лише за вашою дією.",
+                                    "They are not downloaded automatically — only when you act.",
+                                )
+                            } else {
+                                loc::t(
+                                    "Windows Update встановить їх за своїм розкладом.",
+                                    "Windows Update installs them on its own schedule.",
+                                )
+                            }
+                        ),
+                        Pending::TimedOut if scan.landed => loc::t(
+                            "Перевірку завершено; кількість оновлень не надійшла вчасно.",
+                            "Check finished; the update count did not arrive in time.",
+                        )
+                        .to_string(),
+                        Pending::Failed(_) if scan.landed => {
+                            loc::t("Перевірку завершено.", "Check finished.").to_string()
+                        }
+                        Pending::TimedOut | Pending::Failed(_) => background.to_string(),
+                    }
                 };
-                state.status = Some(status);
+                if let Pending::Count(n) = scan.pending {
+                    state.pending = Some(n);
+                }
+                state.status = Some(scan.status);
                 state.scanning = false;
             }
             UpdateOutcome::Scanned(Err(err)) => {
@@ -3415,6 +3534,7 @@ impl ShellApp {
                 self.bt_devices = status::list_bluetooth_devices(true);
             }
             PopoutId::Calendar => {
+                self.toast_remove_denied = false;
                 self.refresh_toasts();
             }
             _ => {}
@@ -3426,6 +3546,19 @@ impl ShellApp {
         let snapshot = notifications::list_toasts();
         self.toast_access = snapshot.access;
         self.toast_entries = snapshot.entries;
+        if let Some(pop) = self.popout(PopoutId::Calendar) {
+            pop.surface.window().request_redraw();
+        }
+    }
+
+    fn note_toast_removal(&mut self, outcome: RemoveOutcome) {
+        self.toast_remove_denied = outcome == RemoveOutcome::Denied;
+        self.refresh_toasts();
+        logutil::info(&format!(
+            "notifications: after {outcome:?} list={} access={:?}",
+            self.toast_entries.len(),
+            self.toast_access
+        ));
     }
 
     fn show_popout(&mut self, id: PopoutId, event_loop: &ActiveEventLoop) {
@@ -4779,6 +4912,7 @@ impl ShellApp {
         let calendar_month = self.calendar_month;
         let toast_entries = self.toast_entries.clone();
         let toast_access = self.toast_access;
+        let toast_remove_denied = self.toast_remove_denied;
         let today = taskbar::local_ymd();
         let (input_layouts, current_langid) = taskbar::input_layouts(self.last_app_hwnd);
         let files_cwd = self.files_cwd.clone();
@@ -4814,7 +4948,10 @@ impl ShellApp {
             DisplayState::default()
         };
         let update = if id == PopoutId::Update {
-            self.update_state.clone()
+            UpdateState {
+                mode: self.settings.windows_update_mode,
+                ..self.update_state.clone()
+            }
         } else {
             UpdateState::default()
         };
@@ -4898,6 +5035,7 @@ impl ShellApp {
                                         today,
                                         &toast_entries,
                                         toast_access,
+                                        toast_remove_denied,
                                     ),
                                     PopoutId::Language => {
                                         paint_language_panel(ui, &input_layouts, current_langid)
@@ -5700,14 +5838,6 @@ impl ShellApp {
                 self.hide_all_popouts(event_loop);
                 hotkey::open_notification_center();
             }
-            BarCmd::OpenNotificationSettings => {
-                self.hide_all_popouts(event_loop);
-                taskbar::open_uri("ms-settings:notifications");
-            }
-            BarCmd::OpenFocusAssist => {
-                self.hide_all_popouts(event_loop);
-                taskbar::open_uri("ms-settings:quiethours");
-            }
             BarCmd::OpenCalendarDay { year, month, day } => {
                 self.hide_all_popouts(event_loop);
                 // Prefer the Windows Calendar protocol; falls back via ShellExecute.
@@ -5822,12 +5952,12 @@ impl ShellApp {
                 self.refresh_toasts();
             }
             BarCmd::DismissToast { id } => {
-                let _ = notifications::dismiss(id);
-                self.refresh_toasts();
+                let outcome = notifications::dismiss(id);
+                self.note_toast_removal(outcome);
             }
             BarCmd::ClearToasts => {
-                let _ = notifications::clear_all();
-                self.refresh_toasts();
+                let outcome = notifications::clear_all();
+                self.note_toast_removal(outcome);
             }
             BarCmd::OpenTaskMgr => {
                 self.dismiss_for_launch(event_loop);
@@ -5849,6 +5979,10 @@ impl ShellApp {
             BarCmd::OpenBtSettings => {
                 self.dismiss_for_launch(event_loop);
                 taskbar::open_uri("ms-settings:bluetooth");
+            }
+            BarCmd::OpenBtPairing => {
+                self.dismiss_for_launch(event_loop);
+                crate::shell_ops::open_bt_pairing_wizard();
             }
             BarCmd::OpenLanguageSettings => {
                 self.dismiss_for_launch(event_loop);
@@ -9911,6 +10045,7 @@ fn paint_calendar_panel(
     today: (i32, u32, u32),
     toasts: &[ToastEntry],
     toast_access: AccessKind,
+    toast_remove_denied: bool,
 ) -> BarCmd {
     let mut cmd = BarCmd::None;
     let (today_year, today_month, today_day) = today;
@@ -9925,44 +10060,46 @@ fn paint_calendar_panel(
         .strong(),
     );
     ui.add_space(6.0);
-    ui.horizontal(|ui| {
-        if ui
-            .add(
-                Button::new(RichText::new("‹").color(chrome::text()).size(18.0))
-                    .fill(chrome::elevated())
-                    .sense(Sense::click())
-                    .corner_radius(chrome::row_rounding()),
-            )
-            .clicked()
-        {
-            cmd = BarCmd::ShiftCalendar(-1);
-        }
-        let next_w = 36.0;
-        let title_w = (ui.available_width() - next_w).max(40.0);
-        ui.allocate_ui_with_layout(
-            Vec2::new(title_w, 28.0),
-            Layout::top_down(Align::Center),
-            |ui| {
-                ui.label(
-                    RichText::new(format!("{} {year}", month_name(month)))
-                        .color(chrome::text())
-                        .size(16.0)
-                        .strong(),
-                );
-            },
-        );
-        if ui
-            .add(
-                Button::new(RichText::new("›").color(chrome::text()).size(18.0))
-                    .fill(chrome::elevated())
-                    .sense(Sense::click())
-                    .corner_radius(chrome::row_rounding()),
-            )
-            .clicked()
-        {
-            cmd = BarCmd::ShiftCalendar(1);
-        }
-    });
+    // Every chrome row below is laid out against this one width. The panel is fixed-width
+    // (`CALENDAR_WIDTH_DIP`); a row wider than it would also widen the Ui's `max_rect`, and
+    // every later `available_width()` would follow it past the popout edge.
+    let content_w = ui.available_width();
+    const NAV_W: f32 = 32.0;
+    const NAV_H: f32 = 28.0;
+    let (nav, _) = ui.allocate_exact_size(Vec2::new(content_w, NAV_H), Sense::hover());
+    let prev = Rect::from_min_size(nav.min, Vec2::new(NAV_W, NAV_H));
+    let next = Rect::from_min_size(Pos2::new(nav.max.x - NAV_W, nav.min.y), Vec2::new(NAV_W, NAV_H));
+    if fixed_button(
+        ui,
+        prev,
+        true,
+        Button::new(RichText::new("‹").color(chrome::text()).size(18.0))
+            .fill(chrome::elevated())
+            .corner_radius(chrome::row_rounding()),
+    )
+    .clicked()
+    {
+        cmd = BarCmd::ShiftCalendar(-1);
+    }
+    ui.painter().text(
+        nav.center(),
+        egui::Align2::CENTER_CENTER,
+        format!("{} {year}", month_name(month)),
+        FontId::proportional(16.0),
+        chrome::text(),
+    );
+    if fixed_button(
+        ui,
+        next,
+        true,
+        Button::new(RichText::new("›").color(chrome::text()).size(18.0))
+            .fill(chrome::elevated())
+            .corner_radius(chrome::row_rounding()),
+    )
+    .clicked()
+    {
+        cmd = BarCmd::ShiftCalendar(1);
+    }
     let viewing_today = today_year == year && today_month == month;
     if !viewing_today
         && ui
@@ -9985,91 +10122,118 @@ fn paint_calendar_panel(
         loc::t("Сб", "Sa"),
         loc::t("Нд", "Su"),
     ];
-    let cell = 36.0;
-    egui::Grid::new("calendar-weekdays")
-        .num_columns(7)
-        .min_col_width(cell)
-        .max_col_width(cell)
-        .spacing([4.0, 4.0])
-        .show(ui, |ui| {
-            for label in weekdays {
-                ui.allocate_ui_with_layout(
-                    Vec2::splat(cell),
-                    Layout::top_down(Align::Center),
-                    |ui| {
-                        ui.label(RichText::new(label).color(chrome::muted()).size(12.0));
-                    },
-                );
-            }
-            ui.end_row();
-        });
+    // Seven columns across the full content width — weekday labels and day buttons share
+    // the same column rects, so they line up with each other and with the toast rows.
+    const GAP: f32 = 4.0;
+    const CELL_H: f32 = 36.0;
+    let cell_w = (content_w - GAP * 6.0) / 7.0;
+    let column = |row: Rect, index: usize| {
+        Rect::from_min_size(
+            Pos2::new(row.min.x + index as f32 * (cell_w + GAP), row.min.y),
+            Vec2::new(cell_w, row.height()),
+        )
+    };
+    let (head, _) = ui.allocate_exact_size(Vec2::new(content_w, 24.0), Sense::hover());
+    for (index, label) in weekdays.into_iter().enumerate() {
+        ui.painter().text(
+            column(head, index).center(),
+            egui::Align2::CENTER_CENTER,
+            label,
+            FontId::proportional(12.0),
+            chrome::muted(),
+        );
+    }
     let cells = bar_logic::month_cells(year, month);
-    egui::Grid::new("calendar-days")
-        .num_columns(7)
-        .min_col_width(cell)
-        .max_col_width(cell)
-        .spacing([4.0, 4.0])
-        .show(ui, |ui| {
-            for (index, day) in cells.iter().enumerate() {
-                if let Some(day) = day {
-                    let is_today = viewing_today && u32::from(*day) == today_day;
-                    let fill = if is_today {
-                        chrome::selected()
-                    } else {
-                        Color32::TRANSPARENT
-                    };
-                    let day_btn = ui.add_sized(
-                        Vec2::splat(cell),
-                        Button::new(
-                            RichText::new(day.to_string())
-                                .color(chrome::text())
-                                .size(14.0),
-                        )
-                        .fill(fill)
-                        .sense(Sense::click())
-                        .corner_radius(chrome::row_rounding()),
-                    );
-                    if day_btn
-                        .on_hover_text(loc::t("Відкрити в Календарі", "Open in Calendar"))
-                        .clicked()
-                    {
-                        cmd = BarCmd::OpenCalendarDay {
-                            year,
-                            month,
-                            day: u32::from(*day),
-                        };
-                    }
-                } else {
-                    ui.add_sized(Vec2::splat(cell), egui::Label::new(" "));
-                }
-                if (index + 1) % 7 == 0 {
-                    ui.end_row();
-                }
+    for week in cells.chunks(7) {
+        let (row, _) = ui.allocate_exact_size(Vec2::new(content_w, CELL_H), Sense::hover());
+        for (index, day) in week.iter().enumerate() {
+            let Some(day) = day else {
+                continue;
+            };
+            let is_today = viewing_today && u32::from(*day) == today_day;
+            let fill = if is_today {
+                chrome::selected()
+            } else {
+                Color32::TRANSPARENT
+            };
+            let day_btn = fixed_button(
+                ui,
+                column(row, index),
+                true,
+                Button::new(RichText::new(day.to_string()).color(chrome::text()).size(14.0))
+                    .fill(fill)
+                    .corner_radius(chrome::row_rounding()),
+            );
+            if day_btn
+                .on_hover_text(loc::t("Відкрити в Календарі", "Open in Calendar"))
+                .clicked()
+            {
+                cmd = BarCmd::OpenCalendarDay {
+                    year,
+                    month,
+                    day: u32::from(*day),
+                };
             }
-        });
+        }
+        ui.add_space(GAP - ui.spacing().item_spacing.y);
+    }
     ui.add_space(8.0);
     ui.separator();
     ui.add_space(4.0);
-    ui.horizontal(|ui| {
-        ui.label(
-            RichText::new(loc::t("Сповіщення", "Notifications"))
-                .color(chrome::text())
-                .size(14.0)
-                .strong(),
-        );
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if ui
-                .add(
-                    Button::new(loc::t("Оновити", "Refresh"))
-                        .fill(chrome::elevated())
-                        .sense(Sense::click()),
-                )
-                .clicked()
-            {
-                cmd = BarCmd::RefreshToasts;
+    let can_clear = matches!(toast_access, AccessKind::Allowed)
+        && !toasts.is_empty()
+        && !toast_remove_denied;
+    ui.label(
+        RichText::new(loc::t("Сповіщення", "Notifications"))
+            .color(chrome::text())
+            .size(14.0)
+            .strong(),
+    );
+    ui.add_space(4.0);
+    {
+        const BTN_GAP: f32 = 8.0;
+        const BTN_H: f32 = 32.0;
+        let (row, _) = ui.allocate_exact_size(Vec2::new(content_w, BTN_H), Sense::hover());
+        let refresh_rect = if matches!(toast_access, AccessKind::Allowed) {
+            let half = (content_w - BTN_GAP) * 0.5;
+            let clear = fixed_button(
+                ui,
+                Rect::from_min_size(row.min, Vec2::new(half, BTN_H)),
+                can_clear,
+                Button::new(loc::t("Очистити", "Clear"))
+                    .fill(chrome::elevated())
+                    .corner_radius(chrome::row_rounding()),
+            );
+            let clear = if toast_remove_denied {
+                clear.on_disabled_hover_text(toast_denied_reason())
+            } else if toasts.is_empty() {
+                clear.on_disabled_hover_text(loc::t(
+                    "Немає сповіщень для очищення",
+                    "Nothing to clear",
+                ))
+            } else {
+                clear.on_hover_text(loc::t("Очистити все", "Clear all"))
+            };
+            if clear.clicked() {
+                cmd = BarCmd::ClearToasts;
             }
-        });
-    });
+            Rect::from_min_max(Pos2::new(row.max.x - half, row.min.y), row.max)
+        } else {
+            row
+        };
+        if fixed_button(
+            ui,
+            refresh_rect,
+            true,
+            Button::new(loc::t("Оновити", "Refresh"))
+                .fill(chrome::elevated())
+                .corner_radius(chrome::row_rounding()),
+        )
+        .clicked()
+        {
+            cmd = BarCmd::RefreshToasts;
+        }
+    }
     match toast_access {
         AccessKind::Allowed => {
             if toasts.is_empty() {
@@ -10078,59 +10242,92 @@ fn paint_calendar_panel(
                     loc::t("Немає активних тостів", "No active toasts"),
                 );
             } else {
+                const DISMISS_W: f32 = 28.0;
+                const ROW_GAP: f32 = 8.0;
+                // Solid (not floating) bar: when the list scrolls, the bar gets its own
+                // strip and `available_width` shrinks, instead of covering the × column.
+                ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
                 egui::ScrollArea::vertical()
-                    .max_height(160.0)
+                    .id_salt("calendar-toasts")
+                    .max_height(TOAST_LIST_MAX_HEIGHT_DIP)
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
+                        let row_w = ui.available_width().min(content_w);
+                        let text_w = (row_w - DISMISS_W - ROW_GAP).max(48.0);
                         for toast in toasts {
-                            ui.horizontal(|ui| {
-                                ui.vertical(|ui| {
-                                    ui.label(
-                                        RichText::new(&toast.app)
-                                            .color(chrome::text())
-                                            .size(13.0)
-                                            .strong(),
+                            let top = ui.cursor().min;
+                            let dismiss_rect = Rect::from_min_size(
+                                Pos2::new(top.x + row_w - DISMISS_W, top.y),
+                                Vec2::splat(DISMISS_W),
+                            );
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(text_w, 0.0),
+                                Layout::top_down(Align::Min),
+                                |ui| {
+                                    ui.set_width(text_w);
+                                    // Title centred on the line of the × button.
+                                    ui.allocate_ui_with_layout(
+                                        Vec2::new(text_w, DISMISS_W),
+                                        Layout::left_to_right(Align::Center),
+                                        |ui| {
+                                            ui.set_min_height(DISMISS_W);
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(&toast.app)
+                                                        .color(chrome::text())
+                                                        .size(13.0)
+                                                        .strong(),
+                                                )
+                                                .truncate(),
+                                            );
+                                        },
                                     );
                                     if !toast.body.is_empty() {
-                                        ui.colored_label(chrome::muted(), &toast.body);
+                                        ui.add(
+                                            egui::Label::new(toast_body_job(
+                                                ui,
+                                                &toast.body,
+                                                text_w,
+                                            ))
+                                            .wrap(),
+                                        )
+                                        .on_hover_text(&toast.body);
                                     }
                                     if !toast.when_label.is_empty() {
-                                        ui.colored_label(chrome::muted(), &toast.when_label);
+                                        ui.label(
+                                            RichText::new(&toast.when_label)
+                                                .color(chrome::muted())
+                                                .size(11.0),
+                                        );
                                     }
-                                });
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if ui
-                                        .add(
-                                            Button::new("×")
-                                                .fill(chrome::elevated())
-                                                .sense(Sense::click())
-                                                .min_size(Vec2::splat(28.0)),
-                                        )
-                                        .on_hover_text(loc::t("Закрити", "Dismiss"))
-                                        .clicked()
-                                    {
-                                        cmd = BarCmd::DismissToast { id: toast.id };
-                                    }
-                                });
-                            });
+                                },
+                            );
+                            let dismiss = fixed_button(
+                                ui,
+                                dismiss_rect,
+                                !toast_remove_denied,
+                                Button::new("×")
+                                    .fill(chrome::elevated())
+                                    .corner_radius(chrome::row_rounding()),
+                            );
+                            if dismiss
+                                .on_hover_text(loc::t("Закрити", "Dismiss"))
+                                .on_disabled_hover_text(toast_denied_reason())
+                                .clicked()
+                            {
+                                cmd = BarCmd::DismissToast { id: toast.id };
+                            }
                             ui.add_space(4.0);
                         }
                     });
-                if ui
-                    .add(
-                        Button::new(loc::t("Очистити все", "Clear all"))
-                            .fill(chrome::elevated())
-                            .sense(Sense::click()),
-                    )
-                    .clicked()
-                {
-                    cmd = BarCmd::ClearToasts;
+                if toast_remove_denied {
+                    muted_wrapped(ui, toast_denied_reason());
                 }
             }
         }
         AccessKind::Denied => {
-            ui.colored_label(
-                chrome::muted(),
+            muted_wrapped(
+                ui,
                 loc::t(
                     "Немає доступу до історії тостів (розпакований застосунок). Win+N — системний центр.",
                     "Toast history access denied (unpackaged app). Use Win+N for the system center.",
@@ -10138,8 +10335,8 @@ fn paint_calendar_panel(
             );
         }
         AccessKind::Unavailable | AccessKind::Unknown => {
-            ui.colored_label(
-                chrome::muted(),
+            muted_wrapped(
+                ui,
                 loc::t(
                     "Історія тостів недоступна. Відкрийте системний центр.",
                     "Toast history unavailable. Open the system notification center.",
@@ -10148,46 +10345,69 @@ fn paint_calendar_panel(
         }
     }
     ui.add_space(6.0);
-    let btn_h = 32.0;
-    let row_w = ui.available_width();
-    if ui
-        .add_sized(
-            Vec2::new(row_w, btn_h),
-            Button::new(loc::t("Центр сповіщень", "Notification center"))
-                .fill(chrome::elevated())
-                .sense(Sense::click())
-                .corner_radius(chrome::row_rounding()),
-        )
-        .on_hover_text(loc::t("Win+N (системний)", "Win+N (system)"))
-        .clicked()
+    let (center_rect, _) = ui.allocate_exact_size(Vec2::new(content_w, 32.0), Sense::hover());
+    if fixed_button(
+        ui,
+        center_rect,
+        true,
+        Button::new(loc::t("Центр сповіщень", "Notification center"))
+            .fill(chrome::elevated())
+            .corner_radius(chrome::row_rounding()),
+    )
+    .on_hover_text(loc::t("Win+N (системний)", "Win+N (system)"))
+    .clicked()
     {
         cmd = BarCmd::OpenNotificationCenter;
     }
-    if ui
-        .add_sized(
-            Vec2::new(row_w, btn_h),
-            Button::new(loc::t("Фокус / не турбувати", "Focus assist"))
-                .fill(chrome::elevated())
-                .sense(Sense::click())
-                .corner_radius(chrome::row_rounding()),
-        )
-        .clicked()
-    {
-        cmd = BarCmd::OpenFocusAssist;
-    }
-    if ui
-        .add_sized(
-            Vec2::new(row_w, btn_h),
-            Button::new(loc::t("Параметри сповіщень", "Notification settings"))
-                .fill(chrome::elevated())
-                .sense(Sense::click())
-                .corner_radius(chrome::row_rounding()),
-        )
-        .clicked()
-    {
-        cmd = BarCmd::OpenNotificationSettings;
-    }
+    // `ms-settings:notifications` / `quiethours` have no host in sole-shell and no classic
+    // counterpart (docs/host-service-replace.md) — no dead buttons, just where to look.
+    muted_wrapped(
+        ui,
+        loc::t(
+            "Параметри сповіщень і «Зосередження» недоступні без Settings.",
+            "Notification and Focus settings are unavailable without Settings.",
+        ),
+    );
     cmd
+}
+
+const TOAST_LIST_MAX_HEIGHT_DIP: f32 = 220.0;
+const TOAST_BODY_MAX_ROWS: usize = 4;
+
+fn toast_denied_reason() -> &'static str {
+    loc::t(
+        "Windows не дозволяє LiteShell видаляти сповіщення (немає доступу слухача). Win+N — системний центр.",
+        "Windows does not let LiteShell remove notifications (no listener access). Use Win+N.",
+    )
+}
+
+/// Body text wrapped to `width`, capped at a few rows with an ellipsis.
+fn toast_body_job(ui: &egui::Ui, body: &str, width: f32) -> LayoutJob {
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let mut job =
+        LayoutJob::single_section(body.to_owned(), TextFormat::simple(font, chrome::muted()));
+    job.wrap.max_width = width;
+    job.wrap.max_rows = TOAST_BODY_MAX_ROWS;
+    job.wrap.break_anywhere = true;
+    job
+}
+
+/// A button filling exactly `rect`, without moving the Ui cursor. The chrome
+/// `button_padding` (12 DIP) is a floor egui never shrinks a button below, so `add_sized`
+/// lets small slots (×, ‹ ›, day cells) grow past their rect — at the right edge, past
+/// the fixed-width popout.
+fn fixed_button(ui: &mut egui::Ui, rect: Rect, enabled: bool, button: Button<'_>) -> egui::Response {
+    let mut slot = ui.new_child(
+        UiBuilder::new()
+            .max_rect(rect)
+            .layout(Layout::centered_and_justified(egui::Direction::LeftToRight)),
+    );
+    slot.spacing_mut().button_padding = Vec2::new(4.0, 2.0);
+    slot.add_enabled(enabled, button.sense(Sense::click()))
+}
+
+fn muted_wrapped(ui: &mut egui::Ui, text: &str) {
+    ui.add(egui::Label::new(RichText::new(text).color(chrome::muted())).wrap());
 }
 
 fn paint_quick_settings_panel(
@@ -10493,9 +10713,20 @@ fn paint_bt_panel(ui: &mut egui::Ui, status: &StatusChips, devices: &[BtDevice])
                 };
             }
         }
+        if status.bluetooth_present
+            && ui
+                .add(
+                    Button::new(loc::t("Додати пристрій", "Add device"))
+                        .fill(chrome::elevated())
+                        .sense(Sense::click()),
+                )
+                .clicked()
+        {
+            cmd = BarCmd::OpenBtPairing;
+        }
         if ui
             .add(
-                Button::new(loc::t("Параметри Bluetooth", "Bluetooth settings"))
+                Button::new(loc::t("Пристрої Bluetooth", "Bluetooth devices"))
                     .fill(chrome::elevated())
                     .sense(Sense::click()),
             )
@@ -11661,30 +11892,38 @@ fn paint_update_panel(ui: &mut egui::Ui, state: &UpdateState) -> BarCmd {
                     loc::t("Останнє встановлення:", "Last installed:"),
                     status.last_install.as_deref(),
                 );
+                if let Some(pending) = state.pending {
+                    row(
+                        ui,
+                        loc::t("Очікують встановлення:", "Pending:"),
+                        Some(&pending.to_string()),
+                    );
+                }
             }
         }
     });
+
+    let pill = |ui: &mut egui::Ui, enabled: bool, label: &str, accent: bool| {
+        let (fill, text) = if accent {
+            (chrome::selected(), chrome::panel())
+        } else {
+            (chrome::elevated(), chrome::text())
+        };
+        ui.add_enabled(
+            enabled,
+            Button::new(RichText::new(label).color(text))
+                .fill(fill)
+                .corner_radius(chrome::pill_rounding())
+                .min_size(Vec2::new(104.0, 30.0)),
+        )
+        .clicked()
+    };
 
     ui.add_space(4.0);
     if !state.message.is_empty() {
         ui.label(RichText::new(&state.message).color(chrome::text()).size(13.0));
     }
     ui.horizontal(|ui| {
-        let pill = |ui: &mut egui::Ui, enabled: bool, label: &str, accent: bool| {
-            let (fill, text) = if accent {
-                (chrome::selected(), chrome::panel())
-            } else {
-                (chrome::elevated(), chrome::text())
-            };
-            ui.add_enabled(
-                enabled,
-                Button::new(RichText::new(label).color(text))
-                    .fill(fill)
-                    .corner_radius(chrome::pill_rounding())
-                    .min_size(Vec2::new(104.0, 30.0)),
-            )
-            .clicked()
-        };
         if pill(ui, !state.scanning, loc::t("Перевірити", "Check"), true) {
             cmd = Some(UpdateCmd::Check);
         }
@@ -11696,6 +11935,73 @@ fn paint_update_panel(ui: &mut egui::Ui, state: &UpdateState) -> BarCmd {
         ) {
             cmd = Some(UpdateCmd::OpenSystem);
         }
+    });
+
+    // «Контроль автооновлень»: no automatic download / install unless the user picks Windows.
+    ui.add_space(8.0);
+    personalize_caption(ui, loc::t("Автооновлення", "Automatic updates"));
+    personalize_card(ui, |ui| {
+        let row = |ui: &mut egui::Ui, label: &str, value: &str| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(label).color(chrome::muted()).size(13.0));
+                ui.label(RichText::new(value).color(chrome::text()));
+            });
+        };
+        match &state.posture {
+            None => {
+                ui.colored_label(chrome::muted(), loc::t("Читання політики…", "Reading policy…"));
+            }
+            Some(posture) => {
+                row(ui, loc::t("Політика:", "Policy:"), &posture.policy.describe());
+                if let Some(level) = posture.level {
+                    row(
+                        ui,
+                        loc::t("Windows Update:", "Windows Update:"),
+                        windows_update::level_text(level),
+                    );
+                }
+            }
+        }
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            for mode in windows_update::AutoMode::ALL {
+                if pill(ui, !state.applying, mode.label(), mode == state.mode) {
+                    cmd = Some(UpdateCmd::SetMode(mode));
+                }
+            }
+        });
+        let in_force = state
+            .posture
+            .is_some_and(|posture| posture.policy.mode() == Some(state.mode));
+        if !state.policy_message.is_empty() {
+            ui.label(RichText::new(&state.policy_message).color(chrome::text()).size(13.0));
+        }
+        if state.posture.is_some() && !in_force && !state.applying {
+            ui.label(
+                RichText::new(loc::t(
+                    "Вибір LiteShell ще не діє: політика Windows Update пишеться в HKLM і потребує прав адміністратора.",
+                    "LiteShell's choice is not in force yet: the Windows Update policy lives in HKLM and needs administrator rights.",
+                ))
+                .color(chrome::muted())
+                .size(12.0),
+            );
+            if pill(
+                ui,
+                true,
+                loc::t("Застосувати як адміністратор", "Apply as administrator"),
+                true,
+            ) {
+                cmd = Some(UpdateCmd::ApplyElevated);
+            }
+        }
+        ui.label(
+            RichText::new(loc::t(
+                "LiteShell не перезавантажує ПК і не встановлює оновлення сам.",
+                "LiteShell never restarts the PC or installs updates by itself.",
+            ))
+            .color(chrome::muted())
+            .size(12.0),
+        );
     });
     cmd.map_or(BarCmd::None, BarCmd::Update)
 }
@@ -14595,3 +14901,4 @@ impl GlutinWindowContext {
         self.gl_display.get_proc_address(addr)
     }
 }
+

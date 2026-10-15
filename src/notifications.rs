@@ -55,35 +55,79 @@ pub fn list_toasts() -> ToastSnapshot {
     }
 }
 
-pub fn dismiss(id: u32) -> bool {
+/// Result of a dismiss / clear. `Denied` = the listener refused removal (unpackaged
+/// apps without notification-listener access) — UI greys out × / Clear with a reason.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RemoveOutcome {
+    Done,
+    Partial,
+    Denied,
+}
+
+pub fn dismiss(id: u32) -> RemoveOutcome {
     let Ok(listener) = UserNotificationListener::Current() else {
-        return false;
+        return RemoveOutcome::Denied;
     };
     match listener.RemoveNotification(id) {
         Ok(()) => {
             logutil::info(&format!("notifications: dismissed id={id}"));
-            true
+            RemoveOutcome::Done
         }
         Err(err) => {
             logutil::info(&format!("notifications: dismiss id={id} failed: {err}"));
-            false
+            RemoveOutcome::Denied
         }
     }
 }
 
-pub fn clear_all() -> bool {
+/// `ClearNotifications` first; when it fails (often E_ACCESSDENIED / unsupported for an
+/// unpackaged listener) fall back to `RemoveNotification` per listed id.
+pub fn clear_all() -> RemoveOutcome {
     let Ok(listener) = UserNotificationListener::Current() else {
-        return false;
+        logutil::info("notifications: clear denied (no listener)");
+        return RemoveOutcome::Denied;
     };
     match listener.ClearNotifications() {
         Ok(()) => {
             logutil::info("notifications: cleared");
-            true
+            return RemoveOutcome::Done;
         }
         Err(err) => {
-            logutil::info(&format!("notifications: clear failed: {err}"));
-            false
+            logutil::info(&format!(
+                "notifications: ClearNotifications failed: {err}; per-id fallback"
+            ));
         }
+    }
+    let snapshot = list_toasts();
+    if snapshot.access != AccessKind::Allowed {
+        logutil::info(&format!(
+            "notifications: clear denied (access={:?})",
+            snapshot.access
+        ));
+        return RemoveOutcome::Denied;
+    }
+    let total = snapshot.entries.len();
+    let mut removed = 0usize;
+    for entry in &snapshot.entries {
+        match listener.RemoveNotification(entry.id) {
+            Ok(()) => removed += 1,
+            Err(err) => {
+                logutil::info(&format!(
+                    "notifications: remove id={} failed: {err}",
+                    entry.id
+                ));
+            }
+        }
+    }
+    logutil::info(&format!(
+        "notifications: clear fallback removed {removed}/{total}"
+    ));
+    if removed == total {
+        RemoveOutcome::Done
+    } else if removed > 0 {
+        RemoveOutcome::Partial
+    } else {
+        RemoveOutcome::Denied
     }
 }
 

@@ -65,6 +65,12 @@ fn main() {
         tray_agent::run();
         return;
     }
+    // Elevated helper of the Update page (UAC): write the AU policy and exit.
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(at) = args.iter().position(|a| a == "--wu-policy") {
+        let code = windows_update::run_policy_helper(args.get(at + 1).map(String::as_str));
+        std::process::exit(code);
+    }
 
     if !acquire_single_instance() {
         // A second host must not relaunch us every 2 s (busy cursor, log spam).

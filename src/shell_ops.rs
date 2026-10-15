@@ -226,6 +226,11 @@ pub fn try_open_system_windows_update() -> bool {
     try_open_settings_uri("windowsupdate", "ms-settings:windowsupdate")
 }
 
+/// BT popout «Додати пристрій»: the classic pairing wizard runs without the Settings host.
+pub fn open_bt_pairing_wizard() {
+    open_classic(r"%SystemRoot%\System32\DevicePairingWizard.exe", None, false);
+}
+
 pub fn open_system_settings() {
     spawn_settings("system", "ms-settings:about");
 }
@@ -319,6 +324,13 @@ fn classic_fallback(page: &str) -> Option<(&'static str, Option<&'static str>, b
         "regionlanguage" => ("intl.cpl", None, false),
         "powersleep" => ("powercfg.cpl", None, false),
         "appsfeatures" => ("appwiz.cpl", None, false),
+        // `bthprops.cpl` / `control /name Microsoft.DevicesAndPrinters` redirect to Settings;
+        // the «Пристрої Bluetooth» shell folder opens in a thin Explorer (checked on 26200).
+        "bluetooth" | "connecteddevices" | "devices" => (
+            "explorer.exe",
+            Some("shell:::{28803F59-3A75-4058-995F-4EE5503B023C}"),
+            true,
+        ),
         _ => return None,
     })
 }
