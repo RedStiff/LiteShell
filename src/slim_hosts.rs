@@ -15,7 +15,8 @@ use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, MAX_PATH, TRUE};
 use windows::Win32::Foundation::ERROR_SUCCESS;
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY,
+    RegCloseKey, RegCreateKeyExW, RegDeleteKeyW, RegDeleteValueW, RegEnumValueW, RegOpenKeyExW,
+    RegSetValueExW, HKEY,
     HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, KEY_WRITE, REG_DWORD, REG_OPTION_NON_VOLATILE,
     REG_SZ,
 };
@@ -458,6 +459,11 @@ pub fn restore_all_for_explorer() {
     if read_dword(w!("Software\\LiteShell\\SlimHosts"), w!("IndexerSlim")).is_some() {
         restore_indexer();
     }
+    // Opt-in R6 / R13 roll back with Explorer too (R13 SCM part needs UAC — see msa_cut).
+    if background_leftovers_applied() {
+        restore_background_leftovers();
+    }
+    crate::msa_cut::restore_for_explorer();
 }
 
 fn apply_indexer_hkcu_policies() {
@@ -674,5 +680,240 @@ fn read_dword(subkey: PCWSTR, value_name: PCWSTR) -> Option<u32> {
             return None;
         }
         Some(data)
+    }
+}
+
+// --- R6 (opt-in): GameDVR / background-app leftovers, HKCU only -----------------------------
+//
+// Every DWORD we touch is journaled under `Software\LiteShell\SlimHosts\Journal\<group>` as
+// `<subkey>|<value>` = "" (did not exist → delete on restore) or "<old dword>" (put back).
+// So restore deletes exactly what we created and leaves the user's own prior choices intact.
+
+const JOURNAL_BASE: &str = "Software\\LiteShell\\SlimHosts\\Journal";
+const BG_ACCESS_BASE: &str =
+    "Software\\Microsoft\\Windows\\CurrentVersion\\BackgroundAccessApplications";
+
+/// Journal group for R6 «quiet background apps».
+pub const GROUP_R6: &str = "R6";
+/// Journal group for the HKCU half of R13 (MSA cut).
+pub const GROUP_MSA: &str = "MSA";
+
+/// Phone Link / Xbox / Game Bar / consumer chat packages (only touched when installed).
+const R6_PACKAGES: &[&str] = &[
+    "Microsoft.YourPhone_8wekyb3d8bbwe",
+    "MicrosoftWindows.CrossDevice_cw5n1h2txyewy",
+    "Microsoft.XboxGamingOverlay_8wekyb3d8bbwe",
+    "Microsoft.XboxGameOverlay_8wekyb3d8bbwe",
+    "Microsoft.XboxSpeechToTextOverlay_8wekyb3d8bbwe",
+    "Microsoft.GamingApp_8wekyb3d8bbwe",
+    "Microsoft.XboxApp_8wekyb3d8bbwe",
+    "Microsoft.Xbox.TCUI_8wekyb3d8bbwe",
+    "Microsoft.SkypeApp_kzf8qxf38zg5c",
+    "MicrosoftTeams_8wekyb3d8bbwe",
+    "MSTeams_8wekyb3d8bbwe",
+];
+
+/// Microsoft-account glue packages blocked from background work by R13.
+const MSA_PACKAGES: &[&str] = &[
+    "Microsoft.AccountsControl_cw5n1h2txyewy",
+    "Microsoft.XboxIdentityProvider_8wekyb3d8bbwe",
+];
+
+/// R6 apply: Game DVR / app capture off + background access off for known packages.
+pub fn apply_background_leftovers() {
+    let mut n = 0usize;
+    n += journal_set_dword(GROUP_R6, "System\\GameConfigStore", "GameDVR_Enabled", 0) as usize;
+    n += journal_set_dword(
+        GROUP_R6,
+        "Software\\Microsoft\\Windows\\CurrentVersion\\GameDVR",
+        "AppCaptureEnabled",
+        0,
+    ) as usize;
+    // Settings → Bluetooth & devices → Mobile devices: «Allow this PC to access your mobile
+    // devices» and «Resume» (CrossDeviceService / CrossDeviceResume).
+    n += journal_set_dword(GROUP_R6, "Software\\Microsoft\\Mobility", "CrossDeviceEnabled", 0)
+        as usize;
+    n += journal_set_dword(
+        GROUP_R6,
+        "Software\\Microsoft\\Windows\\CurrentVersion\\CrossDeviceResume\\Configuration",
+        "IsResumeAllowed",
+        0,
+    ) as usize;
+    n += block_background_packages(GROUP_R6, R6_PACKAGES);
+    set_dword(w!("Software\\LiteShell\\SlimHosts"), w!("BackgroundLeftovers"), 1);
+    logutil::info(&format!("slim_hosts: R6 background leftovers applied — {n} value(s) changed"));
+}
+
+/// R6 restore: put back exactly what `apply_background_leftovers` changed.
+pub fn restore_background_leftovers() {
+    let n = journal_restore(GROUP_R6);
+    let _ = delete_value(w!("Software\\LiteShell\\SlimHosts"), w!("BackgroundLeftovers"));
+    logutil::info(&format!("slim_hosts: R6 background leftovers restored — {n} value(s)"));
+}
+
+/// HKCU half of R13: background access off for MSA / Xbox identity packages.
+pub fn apply_msa_background_block() -> usize {
+    block_background_packages(GROUP_MSA, MSA_PACKAGES)
+}
+
+pub fn restore_msa_background_block() -> usize {
+    journal_restore(GROUP_MSA)
+}
+
+fn block_background_packages(group: &str, packages: &[&str]) -> usize {
+    let installed_root = crate::known_folders::local_app_data().map(|p| p.join("Packages"));
+    let mut n = 0usize;
+    for pfn in packages {
+        if !installed_root.as_ref().is_some_and(|root| root.join(pfn).is_dir()) {
+            continue;
+        }
+        let subkey = format!("{BG_ACCESS_BASE}\\{pfn}");
+        n += journal_set_dword(group, &subkey, "Disabled", 1) as usize;
+        n += journal_set_dword(group, &subkey, "DisabledByUser", 1) as usize;
+    }
+    n
+}
+
+fn wz(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Set an HKCU DWORD, journaling the prior state once per group. Returns true if it changed.
+fn journal_set_dword(group: &str, subkey: &str, name: &str, data: u32) -> bool {
+    let subkey_w = wz(subkey);
+    let name_w = wz(name);
+    let prior = read_dword(PCWSTR(subkey_w.as_ptr()), PCWSTR(name_w.as_ptr()));
+    if prior == Some(data) {
+        return false;
+    }
+    let journal_key = wz(&format!("{JOURNAL_BASE}\\{group}"));
+    let journal_name = wz(&format!("{subkey}|{name}"));
+    let already = read_sz_exists(PCWSTR(journal_key.as_ptr()), PCWSTR(journal_name.as_ptr()));
+    if !already {
+        let prior_text = prior.map(|v| v.to_string()).unwrap_or_default();
+        set_sz(
+            PCWSTR(journal_key.as_ptr()),
+            PCWSTR(journal_name.as_ptr()),
+            &prior_text,
+        );
+    }
+    set_dword(PCWSTR(subkey_w.as_ptr()), PCWSTR(name_w.as_ptr()), data);
+    true
+}
+
+/// Undo every journaled value of `group`, then drop the journal. Returns values restored.
+fn journal_restore(group: &str) -> usize {
+    let journal_key = wz(&format!("{JOURNAL_BASE}\\{group}"));
+    let mut entries: Vec<(String, String)> = Vec::new();
+    unsafe {
+        let mut key = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(journal_key.as_ptr()),
+            Some(0),
+            KEY_READ,
+            &mut key,
+        ) != ERROR_SUCCESS
+        {
+            return 0;
+        }
+        let mut index = 0u32;
+        loop {
+            let mut name = [0u16; 1024];
+            let mut name_len = name.len() as u32;
+            let mut data = [0u8; 128];
+            let mut data_len = data.len() as u32;
+            if RegEnumValueW(
+                key,
+                index,
+                Some(PWSTR(name.as_mut_ptr())),
+                &mut name_len,
+                None,
+                None,
+                Some(data.as_mut_ptr()),
+                Some(&mut data_len),
+            ) != ERROR_SUCCESS
+            {
+                break;
+            }
+            index += 1;
+            let text: Vec<u16> = data[..data_len as usize]
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .take_while(|&c| c != 0)
+                .collect();
+            entries.push((
+                String::from_utf16_lossy(&name[..name_len as usize]),
+                String::from_utf16_lossy(&text),
+            ));
+        }
+        let _ = RegCloseKey(key);
+    }
+    let mut restored = 0usize;
+    for (entry, prior) in &entries {
+        let Some((subkey, name)) = entry.rsplit_once('|') else {
+            continue;
+        };
+        let subkey_w = wz(subkey);
+        let name_w = wz(name);
+        match prior.parse::<u32>() {
+            Ok(old) => set_dword(PCWSTR(subkey_w.as_ptr()), PCWSTR(name_w.as_ptr()), old),
+            Err(_) => {
+                let _ = delete_value(PCWSTR(subkey_w.as_ptr()), PCWSTR(name_w.as_ptr()));
+            }
+        }
+        restored += 1;
+    }
+    unsafe {
+        let _ = RegDeleteKeyW(HKEY_CURRENT_USER, PCWSTR(journal_key.as_ptr()));
+    }
+    restored
+}
+
+fn read_sz_exists(subkey: PCWSTR, value_name: PCWSTR) -> bool {
+    unsafe {
+        let mut key = HKEY::default();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, subkey, Some(0), KEY_READ, &mut key) != ERROR_SUCCESS {
+            return false;
+        }
+        let status = windows::Win32::System::Registry::RegQueryValueExW(
+            key, value_name, None, None, None, None,
+        );
+        let _ = RegCloseKey(key);
+        status == ERROR_SUCCESS
+    }
+}
+
+/// True when R6 is currently applied (marker written by `apply_background_leftovers`).
+pub fn background_leftovers_applied() -> bool {
+    read_dword(w!("Software\\LiteShell\\SlimHosts"), w!("BackgroundLeftovers")).is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Journal round-trip on LiteShell's own HKCU key only: absent → deleted, prior → restored.
+    #[test]
+    fn journal_restores_exact_prior_state() {
+        let subkey = "Software\\LiteShell\\TestJournalScratch";
+        let group = "UnitTest";
+        let sk = wz(subkey);
+        let (absent, prior) = (wz("WasAbsent"), wz("HadValue"));
+        set_dword(PCWSTR(sk.as_ptr()), PCWSTR(prior.as_ptr()), 7);
+        let _ = delete_value(PCWSTR(sk.as_ptr()), PCWSTR(absent.as_ptr()));
+
+        assert!(journal_set_dword(group, subkey, "WasAbsent", 0));
+        assert!(journal_set_dword(group, subkey, "HadValue", 0));
+        // Second apply must not overwrite the journaled original.
+        assert!(!journal_set_dword(group, subkey, "HadValue", 0));
+        assert_eq!(journal_restore(group), 2);
+
+        assert_eq!(read_dword(PCWSTR(sk.as_ptr()), PCWSTR(absent.as_ptr())), None);
+        assert_eq!(read_dword(PCWSTR(sk.as_ptr()), PCWSTR(prior.as_ptr())), Some(7));
+        assert_eq!(journal_restore(group), 0);
+        unsafe {
+            let _ = RegDeleteKeyW(HKEY_CURRENT_USER, PCWSTR(sk.as_ptr()));
+        }
     }
 }

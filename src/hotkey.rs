@@ -20,7 +20,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_SYSKEYDOWN, WM_SYSKEYUP, WM_USER, WNDCLASSW,
 };
 
-use crate::win_key_state::{HostCmd, TaskMods, TaskNav, WinKeyMachine};
+use crate::win_key_state::{HostCmd, ShotKind, TaskMods, TaskNav, WinKeyMachine};
 
 /// Marks SendInput events so the hook never treats them as physical Win.
 const INJECT_MAGIC: usize = 0x4C495445;
@@ -63,6 +63,7 @@ pub enum HotkeyWake {
     AltTabCommit,
     AltTabCancel,
     OpenDesksOverview,
+    Screenshot(ShotKind),
 }
 
 thread_local! {
@@ -320,6 +321,13 @@ fn apply_host_cmd(cmd: &HostCmd) {
         HostCmd::OpenDesksOverview => {
             post_host(WM_ALLOW_FG, 0, 0);
             wake_ui(HotkeyWake::OpenDesksOverview);
+        }
+        // Capture runs off the hook thread (UI hides flyouts, a worker does GDI/clipboard).
+        HostCmd::Screenshot(kind) => {
+            if *kind == ShotKind::Snip {
+                post_host(WM_ALLOW_FG, 0, 0);
+            }
+            wake_ui(HotkeyWake::Screenshot(*kind));
         }
     }
 }

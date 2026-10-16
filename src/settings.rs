@@ -151,6 +151,14 @@ pub struct Settings {
     /// B5.5: opt-in — stop WSearch / DEMAND_START + HKCU indexer policies (needs admin for service).
     #[serde(default)]
     pub slim_search_indexer: bool,
+    /// R3: sole-shell only — end an `explorer.exe /factory,… -Embedding` that has had no
+    /// visible window for 10 min. Never the shell Explorer, never with a visible window.
+    #[serde(default = "default_true")]
+    pub idle_explorer_factory: bool,
+    /// R6 opt-in: Game DVR / app capture off + background access off for Phone Link /
+    /// Xbox / Game Bar / consumer chat packages (HKCU, journaled restore).
+    #[serde(default)]
+    pub quiet_background_apps: bool,
     /// Web links behind `microsoft-edge:` / `msedge.exe <url>` (and plain `http(s)`) open
     /// in the default browser's own command, not in Edge. See `browser.rs`.
     #[serde(default = "default_true")]
@@ -213,6 +221,8 @@ impl Default for Settings {
             hide_native_taskbar: true,
             declutter_shell_hosts: true,
             slim_search_indexer: false,
+            idle_explorer_factory: true,
+            quiet_background_apps: false,
             redirect_edge_to_default_browser: true,
             windows_update_mode: crate::windows_update::AutoMode::default(),
         }

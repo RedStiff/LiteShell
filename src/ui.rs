@@ -75,7 +75,7 @@ use crate::switcher;
 use crate::status::{self, BtDevice, StatusChips, WifiNetwork};
 use crate::taskbar::{self, TaskEntry};
 use crate::tray::{self, TrayIcon};
-use crate::win_key_state::{TaskMods, TaskNav};
+use crate::win_key_state::{ShotKind, TaskMods, TaskNav};
 use crate::windows_update;
 use crate::winx;
 use crate::work_area;
@@ -153,6 +153,8 @@ const ACCENT_SWEEP: Duration = Duration::from_secs(120);
 /// B5.4: re-hide ShellHost / Copilot top-level windows that came back (process
 /// restarted, Win+A / Copilot hotkey). Independent of bar geometry; SW_HIDE only.
 const SHELLHOST_REHIDE: Duration = Duration::from_secs(15);
+/// R3: how often the idle explorer `/factory` check runs (the idle limit itself is 10 min).
+const EXPLORER_FACTORY_TICK: Duration = Duration::from_secs(60);
 /// After `SHELLHOST_IDLE_CYCLES` sweeps in a row hid nothing, sweep this rarely instead.
 const SHELLHOST_REHIDE_IDLE: Duration = Duration::from_secs(60);
 const SHELLHOST_IDLE_CYCLES: u8 = 4;
@@ -189,6 +191,8 @@ const VOLUME_OSD_HOLD: Duration = Duration::from_millis(1400);
 #[derive(Clone, Debug)]
 pub enum UserEvent {
     ToggleMenu,
+    /// PrtSc (fragment) / Alt+PrtSc / Win+PrtSc / Win+Shift+S (whole screen) (`screenshot.rs`).
+    Screenshot(ShotKind),
     OpenSearch,
     /// Win+R / Win+X «Запуск» — the Run popout.
     OpenRun,
@@ -643,6 +647,7 @@ pub fn run(groups: Vec<StartGroup>) {
             hotkey::HotkeyWake::AltTabCommit => UserEvent::AltTabCommit,
             hotkey::HotkeyWake::AltTabCancel => UserEvent::AltTabCancel,
             hotkey::HotkeyWake::OpenDesksOverview => UserEvent::OpenDesksOverview,
+            hotkey::HotkeyWake::Screenshot(kind) => UserEvent::Screenshot(kind),
         };
         let _ = wake_proxy.send_event(user);
     }));
@@ -963,6 +968,8 @@ struct ShellApp {
     accent_sweep_at: Instant,
     /// Last B5.4 ShellHost soft-hide sweep (`SHELLHOST_REHIDE`).
     shellhost_rehide_at: Instant,
+    /// Last R3 idle explorer-factory check (`EXPLORER_FACTORY_TICK`).
+    explorer_factory_at: Instant,
     /// Consecutive ShellHost sweeps that hid nothing (backs the sweep off to
     /// `SHELLHOST_REHIDE_IDLE`).
     shellhost_idle_sweeps: u8,
@@ -1124,6 +1131,7 @@ impl ShellApp {
             fg_poll_at: Instant::now(),
             accent_sweep_at: Instant::now(),
             shellhost_rehide_at: Instant::now(),
+            explorer_factory_at: Instant::now(),
             shellhost_idle_sweeps: 0,
             bar_hidden_seen: Vec::new(),
             desktop_tick_at: Instant::now(),
@@ -1385,6 +1393,9 @@ impl ShellApp {
         }
         if self.settings.slim_search_indexer {
             crate::slim_hosts::apply_indexer_slim();
+        }
+        if self.settings.quiet_background_apps {
+            crate::slim_hosts::apply_background_leftovers();
         }
         let wu_mode = self.settings.windows_update_mode;
         std::thread::spawn(move || windows_update::enforce_on_start(wu_mode));
@@ -2013,6 +2024,25 @@ impl ShellApp {
         }
     }
 
+    /// The PrtSc region snip and the whole-screen / window chords. LiteShell flyouts close
+    /// first (the bar stays, as the taskbar does — the snip overlay covers it);
+    /// one the user is capturing with Alt+PrtSc stays. GDI + clipboard run on a worker.
+    fn take_screenshot(&mut self, event_loop: &ActiveEventLoop, kind: ShotKind) {
+        let foreground = unsafe { GetForegroundWindow() };
+        let ours_in_front =
+            kind == ShotKind::Window && self.our_hwnds().contains(&(foreground.0 as isize));
+        let mut hid = false;
+        if !ours_in_front {
+            hid = self.thumb_hover.is_some()
+                || DISMISSIBLE_POPOUTS
+                    .into_iter()
+                    .any(|id| self.popout_visible(id));
+            self.clear_thumb_preview();
+            self.hide_dismissible_popouts(event_loop);
+        }
+        crate::screenshot::spawn(kind, foreground.0 as isize, hid);
+    }
+
     fn hide_dismissible_popouts(&mut self, event_loop: &ActiveEventLoop) {
         for id in DISMISSIBLE_POPOUTS {
             if self.popout_visible(id) {
@@ -2098,6 +2128,12 @@ impl ShellApp {
         } else {
             SHELLHOST_REHIDE
         };
+        if self.explorer_factory_at.elapsed() >= EXPLORER_FACTORY_TICK {
+            self.explorer_factory_at = Instant::now();
+            if self.settings.idle_explorer_factory {
+                crate::explorer_factory::tick();
+            }
+        }
         if self.shellhost_rehide_at.elapsed() >= rehide_every {
             self.shellhost_rehide_at = Instant::now();
             if self.settings.declutter_shell_hosts {
@@ -6051,6 +6087,8 @@ impl ShellApp {
                     next.slim_search_indexer && !self.settings.slim_search_indexer;
                 let indexer_off =
                     !next.slim_search_indexer && self.settings.slim_search_indexer;
+                let quiet_bg_changed =
+                    next.quiet_background_apps != self.settings.quiet_background_apps;
                 self.settings = next;
                 self.settings.normalize_opacity();
                 if auto_hide_changed {
@@ -6073,6 +6111,13 @@ impl ShellApp {
                     crate::slim_hosts::apply_indexer_slim();
                 } else if indexer_off {
                     crate::slim_hosts::restore_indexer();
+                }
+                if quiet_bg_changed {
+                    if self.settings.quiet_background_apps {
+                        crate::slim_hosts::apply_background_leftovers();
+                    } else {
+                        crate::slim_hosts::restore_background_leftovers();
+                    }
                 }
                 if theme_changed {
                     let was_dark = chrome::is_dark();
@@ -6442,6 +6487,7 @@ impl ApplicationHandler<UserEvent> for ShellApp {
                 }
             }
             UserEvent::OpenDesksOverview => self.open_desks_overview(event_loop),
+            UserEvent::Screenshot(kind) => self.take_screenshot(event_loop, kind),
             UserEvent::RequestRedraw(source) => {
                 self.request_bar_redraw();
                 self.request_live_popouts(source);
@@ -11183,12 +11229,150 @@ fn paint_bar_settings_cards(ui: &mut egui::Ui, settings: &Settings) -> BarCmd {
                 ),
             )
             .changed();
+        changed |= ui
+            .checkbox(
+                &mut draft.idle_explorer_factory,
+                loc::t(
+                    "Закривати забутий Explorer-фон (10 хв без вікон, R3)",
+                    "End idle Explorer factory (10 min without windows, R3)",
+                ),
+            )
+            .changed();
+        changed |= ui
+            .checkbox(
+                &mut draft.quiet_background_apps,
+                loc::t(
+                    "Тихі фонові застосунки: Game DVR, Xbox, Phone Link, Skype/Teams (R6)",
+                    "Quiet background apps: Game DVR, Xbox, Phone Link, Skype/Teams (R6)",
+                ),
+            )
+            .changed();
     });
+
+    personalize_caption(ui, loc::t("Автозапуск", "Startup apps"));
+    personalize_card(ui, paint_startup_audit);
+
+    personalize_caption(
+        ui,
+        loc::t("Без Microsoft-акаунта (opt-in)", "No Microsoft account (opt-in)"),
+    );
+    personalize_card(ui, paint_msa_cut_card);
 
     if matches!(cmd, BarCmd::None) && changed {
         cmd = BarCmd::ReplaceSettings(draft);
     }
     cmd
+}
+
+/// R2: Run / Startup-folder entries with a Task Manager-compatible StartupApproved toggle.
+fn paint_startup_audit(ui: &mut egui::Ui) {
+    ui.label(
+        RichText::new(loc::t(
+            "Те саме, що «Автозавантаження» в Диспетчері завдань. Діє з наступного входу.",
+            "Same as Task Manager «Startup apps». Takes effect at next sign-in.",
+        ))
+        .color(chrome::muted())
+        .size(12.0),
+    );
+    let entries = crate::startup_run::entries_cached();
+    if entries.is_empty() {
+        ui.label(loc::t("Записів немає.", "No entries."));
+        return;
+    }
+    for entry in entries {
+        let mut enabled = entry.enabled;
+        let label = format!("{}  ·  {}", entry.name, entry.source.label());
+        let response = ui
+            .checkbox(&mut enabled, label)
+            .on_hover_text(entry.command.as_str());
+        if response.changed() {
+            if let Err(err) = crate::startup_run::set_enabled(&entry, enabled) {
+                logutil::info(&format!("startup audit: {err}"));
+            }
+        }
+    }
+}
+
+/// R13 «Без Microsoft-акаунта»: two-step confirm → UAC helper; restore from the JSON journal.
+fn paint_msa_cut_card(ui: &mut egui::Ui) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static CONFIRM: AtomicBool = AtomicBool::new(false);
+    let danger = Color32::from_rgb(0xf2, 0x8b, 0x82);
+    ui.label(
+        RichText::new(loc::t(
+            "Лише для ЛОКАЛЬНОГО облікового запису Windows. Перестануть працювати: вхід у \
+             Microsoft Store / Xbox / OneDrive, «Додати обліковий запис Microsoft», Windows Hello \
+             для MSA, Phone Link, синхронізація Пошти. Якісні оновлення Windows Update — працюють; \
+             оновлення функцій, що вимагають MSA, можуть не пропонуватися. Потрібен UAC.",
+            "LOCAL Windows account only. Stops working: Microsoft Store / Xbox / OneDrive sign-in, \
+             «Add a Microsoft account», MSA Windows Hello, Phone Link, Mail sync. Windows Update \
+             quality updates keep working; MSA-gated feature updates may not be offered. UAC needed.",
+        ))
+        .color(danger)
+        .size(12.0),
+    );
+    let applied = crate::msa_cut::is_applied();
+    let busy = crate::msa_cut::job_busy();
+    ui.horizontal_wrapped(|ui| {
+        for (name, start) in crate::msa_cut::states_cached() {
+            let state = start.map_or("—", crate::msa_cut::start_type_label);
+            ui.label(
+                RichText::new(format!("{name}: {state}"))
+                    .color(chrome::muted())
+                    .size(11.0),
+            );
+        }
+    });
+    ui.horizontal(|ui| {
+        if applied {
+            ui.label(loc::t("Застосовано.", "Applied."));
+            if ui
+                .add_enabled(
+                    !busy,
+                    Button::new(loc::t("Повернути служби", "Restore services")),
+                )
+                .clicked()
+            {
+                crate::msa_cut::spawn_job(false, ui.ctx().clone());
+            }
+        } else if CONFIRM.load(Ordering::Relaxed) {
+            if ui
+                .add_enabled(
+                    !busy,
+                    Button::new(
+                        RichText::new(loc::t(
+                            "Так, від’єднати (UAC)",
+                            "Yes, detach (UAC)",
+                        ))
+                        .color(danger),
+                    ),
+                )
+                .clicked()
+            {
+                CONFIRM.store(false, Ordering::Relaxed);
+                crate::msa_cut::spawn_job(true, ui.ctx().clone());
+            }
+            if ui.button(loc::t("Скасувати", "Cancel")).clicked() {
+                CONFIRM.store(false, Ordering::Relaxed);
+            }
+        } else if ui
+            .add_enabled(
+                !busy,
+                Button::new(loc::t(
+                    "Без Microsoft-акаунта…",
+                    "No Microsoft account…",
+                )),
+            )
+            .clicked()
+        {
+            CONFIRM.store(true, Ordering::Relaxed);
+        }
+    });
+    if busy {
+        ui.label(loc::t("Виконується…", "Working…"));
+    } else if let Some(status) = crate::msa_cut::job_status() {
+        ui.label(RichText::new(status).color(chrome::muted()).size(12.0));
+    }
 }
 
 /// Control Panel hub — floating window: LiteShell pages and classic applets by category.

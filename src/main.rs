@@ -13,6 +13,7 @@ mod cpl;
 mod desktop;
 mod display_settings;
 mod explorer_bar;
+mod explorer_factory;
 mod files;
 mod hidden_apps;
 mod hotkey;
@@ -22,15 +23,18 @@ mod known_folders;
 mod launcher_folders;
 mod loc;
 mod logutil;
+mod msa_cut;
 mod notifications;
 mod personalization;
 mod pins;
 mod popout_geom;
+mod screenshot;
 mod desks;
 mod settings;
 mod shell_ops;
 mod shell_swap;
 mod slim_hosts;
+mod snip_overlay;
 mod switcher;
 mod start_dismiss;
 mod startup_run;
@@ -69,6 +73,14 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if let Some(at) = args.iter().position(|a| a == "--wu-policy") {
         let code = windows_update::run_policy_helper(args.get(at + 1).map(String::as_str));
+        std::process::exit(code);
+    }
+    // Elevated helper of R13 «Без Microsoft-акаунта» (UAC): SCM apply / restore and exit.
+    if let Some(at) = args.iter().position(|a| a == "--msa-cut") {
+        let code = msa_cut::run_helper(
+            args.get(at + 1).map(String::as_str),
+            args.get(at + 2).map(String::as_str),
+        );
         std::process::exit(code);
     }
 

@@ -1,6 +1,6 @@
 //! Shared chrome tokens — Chrome OS Flex shelf look.
 
-use std::sync::RwLock;
+use std::sync::{Arc, OnceLock, RwLock};
 
 use egui::{
     Color32, CornerRadius, FontData, FontDefinitions, FontFamily, RichText, Sense, Shadow, Stroke,
@@ -320,7 +320,18 @@ pub fn apply_style(ctx: &egui::Context) {
     ctx.set_style(style);
 }
 
+/// Font bytes are read once per process and shared (`Arc<FontData>`) by every
+/// egui context — ~20 surfaces used to each hold their own ~1.4 MB copy.
+static SHARED_FONTS: OnceLock<Option<FontDefinitions>> = OnceLock::new();
+
 fn install_fonts(ctx: &egui::Context) {
+    if let Some(fonts) = SHARED_FONTS.get_or_init(load_font_definitions) {
+        // FontDefinitions::clone only bumps the Arc refcounts of the font data.
+        ctx.set_fonts(fonts.clone());
+    }
+}
+
+fn load_font_definitions() -> Option<FontDefinitions> {
     let mut fonts = FontDefinitions::default();
     let candidates = [
         r"C:\Windows\Fonts\Inter-Regular.ttf",
@@ -336,11 +347,11 @@ fn install_fonts(ctx: &egui::Context) {
     }
     let Some((path, bytes)) = chosen else {
         logutil::info("ui font: egui default (Inter/Segoe not found)");
-        return;
+        return None;
     };
     fonts
         .font_data
-        .insert("shell-ui".to_owned(), std::sync::Arc::new(FontData::from_owned(bytes)));
+        .insert("shell-ui".to_owned(), Arc::new(FontData::from_owned(bytes)));
     if let Some(proportional) = fonts.families.get_mut(&FontFamily::Proportional) {
         proportional.insert(0, "shell-ui".to_owned());
     }
@@ -353,10 +364,9 @@ fn install_fonts(ctx: &egui::Context) {
     ];
     for glyph_path in glyph_candidates {
         if let Ok(bytes) = std::fs::read(glyph_path) {
-            fonts.font_data.insert(
-                GLYPH_FAMILY.to_owned(),
-                std::sync::Arc::new(FontData::from_owned(bytes)),
-            );
+            fonts
+                .font_data
+                .insert(GLYPH_FAMILY.to_owned(), Arc::new(FontData::from_owned(bytes)));
             fonts
                 .families
                 .insert(glyph_family(), vec![GLYPH_FAMILY.to_owned()]);
@@ -364,8 +374,8 @@ fn install_fonts(ctx: &egui::Context) {
             break;
         }
     }
-    ctx.set_fonts(fonts);
-    logutil::info(&format!("ui font {path}"));
+    logutil::info(&format!("ui font {path} (loaded once, shared across contexts)"));
+    Some(fonts)
 }
 
 #[cfg(test)]

@@ -33,6 +33,62 @@ foreach ($e in $b5) {
 }
 Write-Host "B5 declutter registry values reverted (best-effort)"
 
+# R6 / R13 HKCU journals (mirrors slim_hosts::journal_restore): value name = "<subkey>|<value>",
+# data "" = did not exist (delete) or "<old dword>" (put back).
+$journalBase = "HKCU:\Software\LiteShell\SlimHosts\Journal"
+foreach ($group in "R6", "MSA") {
+    $jk = Join-Path $journalBase $group
+    if (-not (Test-Path $jk)) { continue }
+    $item = Get-Item $jk
+    foreach ($entry in $item.GetValueNames()) {
+        $prior = [string]$item.GetValue($entry)
+        $at = $entry.LastIndexOf('|')
+        if ($at -lt 0) { continue }
+        $path = "HKCU:\" + $entry.Substring(0, $at)
+        $name = $entry.Substring($at + 1)
+        if ($prior -match '^\d+$') {
+            if (-not (Test-Path $path)) { New-Item -Path $path -Force | Out-Null }
+            Set-ItemProperty -Path $path -Name $name -Value ([int64]$prior) -Type DWord
+        } elseif (Test-Path $path) {
+            Remove-ItemProperty -Path $path -Name $name -ErrorAction SilentlyContinue
+        }
+    }
+    Remove-Item $jk -Force -ErrorAction SilentlyContinue
+    Write-Host "Journal $group reverted"
+}
+Remove-ItemProperty -Path "HKCU:\Software\LiteShell\SlimHosts" -Name BackgroundLeftovers -ErrorAction SilentlyContinue
+
+# R13 «Без Microsoft-акаунта»: replay msa-restore.json (prior StartType per service). SCM needs admin.
+$msaJson = Join-Path $env:LOCALAPPDATA "LiteShell\msa-restore.json"
+if (Test-Path $msaJson) {
+    $restoreBlock = @"
+`$j = Get-Content -Raw '$msaJson' | ConvertFrom-Json
+`$bad = 0
+foreach (`$s in `$j.services) {
+    `$mode = switch ([int]`$s.start_type) { 2 { 'auto' } 3 { 'demand' } 4 { 'disabled' } default { `$null } }
+    if (-not `$mode) { continue }
+    & sc.exe config `$s.name start= `$mode | Out-Null
+    if (`$LASTEXITCODE -ne 0) { `$bad++ }
+}
+if (`$bad -eq 0) { Remove-Item '$msaJson' -Force }
+"@
+    $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
+        [Security.Principal.WindowsBuiltInRole]::Administrator)
+    if ($isAdmin) {
+        Invoke-Expression $restoreBlock
+    } else {
+        $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($restoreBlock))
+        Start-Process powershell.exe -Verb RunAs -WindowStyle Hidden -Wait `
+            -ArgumentList "-NoProfile", "-ExecutionPolicy", "Bypass", "-EncodedCommand", $enc `
+            -ErrorAction SilentlyContinue
+    }
+    if (Test-Path $msaJson) {
+        Write-Host "MSA services NOT restored (UAC declined?) - rerun elevated; journal kept: $msaJson"
+    } else {
+        Write-Host "MSA services restored from msa-restore.json"
+    }
+}
+
 # The tray agent (`liteshell.exe --tray-agent`) stays: it is the way back to LiteShell.
 Get-CimInstance Win32_Process -Filter "Name = 'liteshell.exe'" -ErrorAction SilentlyContinue |
     Where-Object { $_.CommandLine -notmatch '--tray-agent' } |

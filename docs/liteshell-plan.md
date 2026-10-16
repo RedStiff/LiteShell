@@ -448,6 +448,7 @@ G2 smoke (після `cargo build --release`; перевірено лише в �
 **Exit:** стабільна сесія; RSS shell-стеку нижчий за baseline B0; panic rollback досі працює.
 - [x] Post-B1 shell-ish **~354 MB** vs B0 **~973 MB** (shell-replace-b0).
 - [x] Періодичний soft-hide `ShellHost` на reconcile (`rehide_shellhost_surfaces`); процес ~70 MB лишається (no kill).
+- [ ] Далі по RAM: R1/R2/R3/R6/R9 + opt-in R13 «Без Microsoft-акаунта» приземлились (2026-10-15); далі R4, self-RSS, Lean/MaxLean — [ram-for-user-plan.md](./ram-for-user-plan.md).
 
 #### Зв’язок A → B → C
 

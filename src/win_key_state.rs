@@ -35,6 +35,20 @@ const VK_ESCAPE: u16 = 0x1B;
 const VK_APPS: u16 = 0x5D;
 const VK_F10: u16 = 0x79;
 const VK_TAB: u16 = 0x09;
+const VK_SNAPSHOT: u16 = 0x2C;
+
+/// What a Print Screen chord captures (`screenshot.rs`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShotKind {
+    /// Win+Shift+S — whole virtual screen → clipboard (the classic PrtSc capture).
+    Screen,
+    /// Alt+PrtSc — foreground window → clipboard.
+    Window,
+    /// Win+PrtSc — whole virtual screen → clipboard + PNG in Pictures\Screenshots.
+    ScreenToFile,
+    /// PrtSc — LiteShell region-snip overlay (`snip_overlay.rs`): drag a fragment → clipboard.
+    Snip,
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TaskMods {
@@ -130,6 +144,9 @@ pub enum HostCmd {
     AltTabCancel,
     /// Win+Tab — desks overview (replaces system Task View inject).
     OpenDesksOverview,
+    /// PrtSc (fragment) / Alt+PrtSc / Win+PrtSc / Win+Shift+S (whole screen) — LiteShell
+    /// owns screen capture.
+    Screenshot(ShotKind),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -179,6 +196,8 @@ pub struct WinKeyMachine {
     alt_tab: bool,
     /// Tab swallowed with Alt or Win, so its repeat and key-up stay swallowed.
     tab_down: bool,
+    /// PrtSc swallowed, so its repeat and key-up stay swallowed.
+    snap_down: bool,
 }
 
 impl WinKeyMachine {
@@ -328,6 +347,37 @@ impl WinKeyMachine {
             };
         }
 
+        // Print Screen: nothing else captures in sole-shell. Swallowed down, repeat and up.
+        if vk == VK_SNAPSHOT && is_up && self.snap_down {
+            self.snap_down = false;
+            return KeyOutcome {
+                swallow: true,
+                cmds: Vec::new(),
+            };
+        }
+        if vk == VK_SNAPSHOT && is_down {
+            let repeat = std::mem::replace(&mut self.snap_down, true);
+            let mut cmds = Vec::new();
+            if !repeat {
+                let kind = if self.lwin_held {
+                    self.saw_combo = true;
+                    ShotKind::ScreenToFile
+                } else if self.alt_bits != 0 {
+                    // Alt is not swallowed: without the mask its lone key-up opens the
+                    // menu bar of the window being captured.
+                    cmds.push(HostCmd::AltMenuMask);
+                    ShotKind::Window
+                } else {
+                    ShotKind::Snip
+                };
+                cmds.push(HostCmd::Screenshot(kind));
+            }
+            return KeyOutcome {
+                swallow: true,
+                cmds,
+            };
+        }
+
         if vk == VK_TAB && is_up && self.tab_down {
             self.tab_down = false;
             return KeyOutcome {
@@ -441,6 +491,28 @@ impl WinKeyMachine {
                     Vec::new()
                 } else {
                     vec![HostCmd::OpenSearch]
+                },
+            };
+        }
+        // Win+Shift+S — whole virtual screen → clipboard (PrtSc is the fragment snip).
+        // Shares `search_vk` so the S repeat / key-up stay ours.
+        if vk == VK_S
+            && is_down
+            && self.lwin_held
+            && self.shift_bits != 0
+            && self.ctrl_bits == 0
+            && self.alt_bits == 0
+        {
+            self.saw_combo = true;
+            self.task_nav = false;
+            let repeat = self.search_vk == Some(VK_S);
+            self.search_vk = Some(VK_S);
+            return KeyOutcome {
+                swallow: true,
+                cmds: if repeat {
+                    Vec::new()
+                } else {
+                    vec![HostCmd::Screenshot(ShotKind::Screen)]
                 },
             };
         }
@@ -985,13 +1057,45 @@ mod tests {
     }
 
     #[test]
-    fn win_shift_s_still_replays_as_chord() {
+    fn win_shift_s_captures_the_whole_screen() {
         let mut m = WinKeyMachine::new();
         down(&mut m, VK_LWIN, false);
         down(&mut m, VK_SHIFT, false);
         let s = down(&mut m, VK_S, false);
         assert!(s.swallow);
-        assert_eq!(s.cmds, vec![HostCmd::ReplayChord { vk: VK_S }]);
+        assert_eq!(s.cmds, vec![HostCmd::Screenshot(ShotKind::Screen)]);
+        assert!(!s.would_inject_lwin());
+        assert!(down(&mut m, VK_S, false).cmds.is_empty());
+        assert!(up(&mut m, VK_S, false).swallow);
+        assert!(!up(&mut m, VK_SHIFT, false).swallow);
+        let win_up = up(&mut m, VK_LWIN, false);
+        assert!(!win_up.cmds.contains(&HostCmd::ToggleMenu));
+    }
+
+    #[test]
+    fn print_screen_chords_pick_the_capture() {
+        let mut m = WinKeyMachine::new();
+        let plain = down(&mut m, VK_SNAPSHOT, false);
+        assert!(plain.swallow);
+        assert_eq!(plain.cmds, vec![HostCmd::Screenshot(ShotKind::Snip)]);
+        assert!(down(&mut m, VK_SNAPSHOT, false).cmds.is_empty());
+        assert!(up(&mut m, VK_SNAPSHOT, false).swallow);
+
+        down(&mut m, VK_LMENU, false);
+        let alt = down(&mut m, VK_SNAPSHOT, false);
+        assert_eq!(
+            alt.cmds,
+            vec![HostCmd::AltMenuMask, HostCmd::Screenshot(ShotKind::Window)]
+        );
+        up(&mut m, VK_SNAPSHOT, false);
+        assert!(!up(&mut m, VK_LMENU, false).swallow);
+
+        down(&mut m, VK_LWIN, false);
+        let win = down(&mut m, VK_SNAPSHOT, false);
+        assert_eq!(win.cmds, vec![HostCmd::Screenshot(ShotKind::ScreenToFile)]);
+        assert!(up(&mut m, VK_SNAPSHOT, false).swallow);
+        let win_up = up(&mut m, VK_LWIN, false);
+        assert!(!win_up.cmds.contains(&HostCmd::ToggleMenu));
     }
 
     #[test]

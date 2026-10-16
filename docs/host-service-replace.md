@@ -25,6 +25,7 @@
 | Файли | shell Explorer namespace | Files popout + thin `explorer` on-demand | заміна UI (thin) | **вже** (B4) |
 | Settings host | `SystemSettings`, `ms-settings:*` | власні popouts / thin cards | заміна UI + **обгортка API** | поступово; **WU = thin page** (підтверджено) |
 | Personalize / Display | Settings UWP | вже є Personalization / Display шляхи в desktop/settings | заміна UI / wrap | polish у C; не SystemSettings clone |
+| Print Screen | Explorer (PrtSc / Win+PrtSc / Win+Shift+S) | `src/screenshot.rs` через `WH_KEYBOARD_LL` | заміна UI / wrap | **у коді**: PrtSc → **власний оверлей виділення фрагмента** (`src/snip_overlay.rs`; лише якщо оверлей не створився — `ms-screenclip:` → alias `SnippingTool.exe` → повний екран, лог); Win+Shift+S → увесь virtual screen у буфер (класичний PrtSc); Alt+PrtSc → вікно на передньому плані; Win+PrtSc → увесь екран у буфер + PNG у `FOLDERID_Screenshots` |
 | Windows Update UI | Settings Update page | thin «Оновлення» → UsoClient / wuapi | **обгортка API** + thin UI | **у коді** (`src/windows_update.rs`) — [windows-update-access.md](./windows-update-access.md) |
 | Update engine | `wuauserv`, `UsoSvc`, `UsoClient.exe` | не замінювати службу; wrap | **обгортка API** | служби **не чіпати** |
 | Search indexer | `WSearch` | opt-in DEMAND_START (`slim_search_indexer`) | гасіння (опційно) | уже код; default off |
@@ -88,6 +89,20 @@ Settings home → класична Панель керування (thin explore
 Не мертві для користувача LiteShell (у UI немає входу): Accounts (`netplwiz` / `control userpasswords2` —
 можна додати рядком CPL-хабу, якщо попросять), Privacy, Apps → default apps. Порядок наступного кроку:
 (1) live-перевірка BT-класики — зроблено (#1), (2) посилання 2–3 прибрано, у popout рядки-підказки.
+
+**Print Screen тепер належить LiteShell, не Explorer** (заміна UI / wrap): без Explorer-оболонки PrtSc
+нічого не робив. Хук ковтає PrtSc (і Win+Shift+S), захоплення — на окремому потоці після закриття
+flyout-ів (бар лишається). Ключ `PrintScreenKeyForSnippingEnabled` не враховується. Розкладка
+(побажання користувача, 2026-10-15): **PrtSc = фрагмент**, **Win+Shift+S = увесь екран у буфер**
+(як класичний PrtSc), Alt+PrtSc = вікно, Win+PrtSc = екран + PNG. Лог: `screenshot:`.
+
+**PrtSc — фрагмент екрана малює LiteShell (заміна), не Snipping Tool.** Як у Windows: екран
+«заморожується» (знімок віртуального екрана до показу оверлею), затемнюється, хрестик; тягнеш
+прямокутник — він світлий з білою рамкою; відпускання миші → `CF_BITMAP` у буфер (обрізка із
+замороженого знімка). Esc або права кнопка — скасування без змін буфера; клік < 3×3 px
+ігнорується. Один topmost popup на весь virtual screen (усі монітори, фізичні пікселі), GDI,
+власний цикл повідомлень на робочому потоці. `ms-screenclip:` / SnippingTool — лише якщо оверлей
+не вдалося створити. Лог: `screenshot: region WxH at (x,y) → clipboard` / `region snip cancelled`.
 
 **Список тостів у календарі залежить від доступу `UserNotificationListener`.** Розпакований exe
 часто отримує `Denied` — тоді замість списку рядок-підказка (Win+N). Якщо доступ є, «Очистити все»
