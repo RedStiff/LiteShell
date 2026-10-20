@@ -16,7 +16,7 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Graphics::Dwm::DwmGetColorizationColor;
 use windows::Win32::Graphics::Gdi::{
-    AlphaBlend, BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection,
+    AlphaBlend, BeginPaint, BitBlt, ClientToScreen, CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection,
     CreateFontIndirectW, CreateRoundRectRgn, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW,
     EndPaint, FillRect, FrameRect, FrameRgn, GetStockObject, GetTextMetricsW, InvalidateRect,
     RestoreDC, SaveDC, ScreenToClient, SelectClipRgn, SelectObject, SetBkMode, SetBrushOrgEx, SetStretchBltMode, SetTextColor, StretchBlt, UpdateWindow, AC_SRC_ALPHA,
@@ -29,7 +29,8 @@ use windows::Win32::System::Com::{
     CoCreateInstance, CoTaskMemFree, IPersistFile, CLSCTX_INPROC_SERVER,
 };
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+    AddClipboardFormatListener, CloseClipboard, GetClipboardData, IsClipboardFormatAvailable,
+    OpenClipboard,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Ole::CF_HDROP;
@@ -37,7 +38,8 @@ use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
-    VK_CONTROL, VK_DELETE, VK_F2, VK_SHIFT, VK_V,
+    VK_A, VK_C, VK_CONTROL, VK_DELETE, VK_ESCAPE, VK_F2, VK_F5, VK_MENU, VK_N, VK_RETURN,
+    VK_SHIFT, VK_V, VK_X,
 };
 use windows::Win32::UI::Shell::{
     DragAcceptFiles, DragFinish, DragQueryFileW, DragQueryPoint, FOLDERID_Desktop, HDROP,
@@ -58,7 +60,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_SHOWWINDOW, SW_FORCEMINIMIZE, SW_HIDE, SW_RESTORE, SW_SHOW,
     SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_COMMAND, WM_DESTROY, WM_DISPLAYCHANGE, WM_DROPFILES,
     WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_APP, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW,
+    WM_APP, WM_CLIPBOARDUPDATE, WM_CONTEXTMENU, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP,
+    WM_SETTINGCHANGE, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSW,
     WS_EX_ACCEPTFILES, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
@@ -111,6 +114,8 @@ pub const MAX_ICON_GAP_PX: i32 = 120;
 /// Selection frame / rubber band: `chrome::COLOR_SELECTED` (#8ab4f8) as a `COLORREF`.
 const CHROME_SELECTION: COLORREF = COLORREF(0x00F8_B48A);
 const SELECTION_FILL_ALPHA: u8 = 56;
+/// Constant alpha of a cut icon until it is pasted (Explorer's ghosted look).
+const CUT_ICON_ALPHA: u8 = 128;
 /// Hover wash (lighter than selection).
 const HOVER_FILL_ALPHA: u8 = 28;
 /// Corner radius for icon selection / hover — matches bar `chrome::RADIUS_ROW`.
@@ -329,6 +334,10 @@ struct DesktopState {
     selected: HashSet<PathBuf>,
     /// Icon clicked last — the one F2 renames in a multi-selection.
     focused: Option<PathBuf>,
+    /// Icons put on the clipboard by Ctrl+X — drawn ghosted until the clipboard changes.
+    cut: HashSet<PathBuf>,
+    /// `GetClipboardSequenceNumber` right after the Cut; any other value ends the ghosting.
+    cut_seq: u32,
     /// Icon under the cursor (rounded hover outline); cleared on mouse leave / rubber band.
     hovered: Option<PathBuf>,
     /// `TrackMouseEvent(TME_LEAVE)` armed so we get `WM_MOUSELEAVE`.
@@ -460,6 +469,8 @@ fn state() -> &'static Mutex<DesktopState> {
             },
             selected: HashSet::new(),
             focused: None,
+            cut: HashSet::new(),
+            cut_seq: 0,
             hovered: None,
             tracking_leave: false,
             drag: None,
@@ -1097,6 +1108,8 @@ fn ensure_surface() {
                 DESKTOP_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
                 // C2.4: accept Explorer / app file drops onto the wallpaper surface.
                 DragAcceptFiles(hwnd, true);
+                // WM_CLIPBOARDUPDATE ends the ghosting of cut icons.
+                let _ = AddClipboardFormatListener(hwnd);
                 pin_desktop_zorder(hwnd);
                 let _ = ShowWindow(hwnd, SW_SHOW);
                 let _ = UpdateWindow(hwnd);
@@ -2536,7 +2549,33 @@ unsafe extern "system" fn desktop_wndproc(
                     }
                 }
             }
-            show_context_menu(hwnd, hit.as_ref(), (x, y));
+            show_context_menu(hwnd, hit.as_ref(), (x, y), None);
+            LRESULT(0)
+        }
+        WM_CONTEXTMENU => {
+            // Shift+F10 / Menu key (lParam = -1): the menu of the focused icon, at the icon.
+            // A mouse WM_CONTEXTMENU never comes — WM_RBUTTONUP does not pass it on.
+            if lparam.0 == -1 {
+                show_keyboard_context_menu(hwnd);
+            } else {
+                let mut pt = POINT {
+                    x: (lparam.0 & 0xffff) as i16 as i32,
+                    y: ((lparam.0 >> 16) & 0xffff) as i16 as i32,
+                };
+                unsafe {
+                    let _ = ScreenToClient(hwnd, &mut pt);
+                }
+                let hit = item_at(pt.x, pt.y);
+                show_context_menu(hwnd, hit.as_ref(), (pt.x, pt.y), None);
+            }
+            LRESULT(0)
+        }
+        WM_CLIPBOARDUPDATE => {
+            if expire_cut_ghosts() {
+                unsafe {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+            }
             LRESULT(0)
         }
         WM_KEYDOWN if wparam.0 == VK_F2.0 as usize => {
@@ -2562,6 +2601,47 @@ unsafe extern "system" fn desktop_wndproc(
                 .filter(|p| !is_shell_namespace_path(p))
                 .collect();
             delete_items(hwnd, &paths, shift_held(), true);
+            LRESULT(0)
+        }
+        WM_KEYDOWN
+            if (wparam.0 == VK_C.0 as usize || wparam.0 == VK_X.0 as usize) && ctrl_held() =>
+        {
+            // Ctrl+C / Ctrl+X — selected filesystem icons to the clipboard (Explorer parity).
+            copy_selection_to_clipboard(hwnd, wparam.0 == VK_X.0 as usize);
+            LRESULT(0)
+        }
+        WM_KEYDOWN if wparam.0 == VK_A.0 as usize && ctrl_held() => {
+            select_all(hwnd);
+            LRESULT(0)
+        }
+        WM_KEYDOWN if wparam.0 == VK_N.0 as usize && ctrl_held() && shift_held() => {
+            // Ctrl+Shift+N — the background menu's New → Folder; auto-repeat makes no extras.
+            if !key_repeat(lparam) {
+                handle_command(CMD_NEW_FOLDER);
+            }
+            LRESULT(0)
+        }
+        WM_KEYDOWN if wparam.0 == VK_RETURN.0 as usize => {
+            // Enter opens every selected icon, as a double-click on each.
+            if !key_repeat(lparam) {
+                open_selection();
+            }
+            LRESULT(0)
+        }
+        WM_SYSKEYDOWN if wparam.0 == VK_RETURN.0 as usize && alt_held() => {
+            // Alt+Enter — Properties of the focused filesystem icon.
+            if !key_repeat(lparam) {
+                show_selection_properties();
+            }
+            LRESULT(0)
+        }
+        WM_KEYDOWN if wparam.0 == VK_ESCAPE.0 as usize => {
+            clear_selection(hwnd);
+            LRESULT(0)
+        }
+        WM_KEYDOWN if wparam.0 == VK_F5.0 as usize => {
+            logutil::info("desktop B3: F5 refresh");
+            refresh_content(true);
             LRESULT(0)
         }
         WM_KEYDOWN if wparam.0 == VK_V.0 as usize && ctrl_held() => {
@@ -2630,6 +2710,164 @@ fn ctrl_held() -> bool {
 
 fn shift_held() -> bool {
     unsafe { GetKeyState(VK_SHIFT.0 as i32) < 0 }
+}
+
+fn alt_held() -> bool {
+    unsafe { GetKeyState(VK_MENU.0 as i32) < 0 }
+}
+
+/// `WM_KEYDOWN` lParam bit 30: the key was already down (auto-repeat).
+fn key_repeat(lparam: LPARAM) -> bool {
+    lparam.0 & (1 << 30) != 0
+}
+
+/// Selected icons minus the shell namespace ones (This PC, Recycle Bin, …).
+fn selected_filesystem_paths() -> Vec<PathBuf> {
+    state()
+        .lock()
+        .map(|guard| {
+            guard
+                .selected
+                .iter()
+                .filter(|p| !is_shell_namespace_path(p))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Ctrl+C / Ctrl+X: the shell data object (IDList array + `CF_HDROP` + `Preferred
+/// DropEffect`) on the clipboard; a cut also ghosts the icons until the clipboard changes.
+fn copy_selection_to_clipboard(hwnd: HWND, cut: bool) {
+    let paths = selected_filesystem_paths();
+    if paths.is_empty() {
+        return;
+    }
+    let verb = if cut { "cut" } else { "copy" };
+    match crate::shell_clipboard::set_files(&paths, cut) {
+        Ok(()) => {
+            logutil::info(&format!("desktop B3: {verb} {} item(s) to clipboard", paths.len()));
+            if let Ok(mut guard) = state().lock() {
+                guard.cut = if cut {
+                    paths.into_iter().collect()
+                } else {
+                    HashSet::new()
+                };
+                guard.cut_seq = crate::shell_clipboard::sequence();
+            }
+        }
+        Err(err) => logutil::info(&format!("desktop B3: {verb} to clipboard failed: {err}")),
+    }
+    unsafe {
+        let _ = InvalidateRect(Some(hwnd), None, false);
+    }
+}
+
+/// Drop the cut ghosting once the clipboard no longer holds our Cut; true when it changed.
+fn expire_cut_ghosts() -> bool {
+    let Ok(mut guard) = state().lock() else {
+        return false;
+    };
+    if guard.cut.is_empty() || guard.cut_seq == crate::shell_clipboard::sequence() {
+        return false;
+    }
+    guard.cut.clear();
+    true
+}
+
+fn select_all(hwnd: HWND) {
+    if let Ok(mut guard) = state().lock() {
+        if !guard.show_desktop_icons {
+            return;
+        }
+        guard.selected = guard.items.iter().map(|item| item.path.clone()).collect();
+        let keep_focus = guard
+            .focused
+            .as_ref()
+            .is_some_and(|path| guard.selected.contains(path));
+        if !keep_focus {
+            guard.focused = guard.items.first().map(|item| item.path.clone());
+        }
+    }
+    unsafe {
+        let _ = InvalidateRect(Some(hwnd), None, false);
+    }
+}
+
+fn clear_selection(hwnd: HWND) {
+    let cleared = state()
+        .lock()
+        .map(|mut guard| {
+            let had = !guard.selected.is_empty();
+            guard.selected.clear();
+            had
+        })
+        .unwrap_or(false);
+    if cleared {
+        unsafe {
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+    }
+}
+
+fn open_selection() {
+    let items: Vec<DesktopItem> = state()
+        .lock()
+        .map(|guard| {
+            guard
+                .items
+                .iter()
+                .filter(|item| guard.selected.contains(&item.path))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    for item in &items {
+        open_item(item);
+    }
+}
+
+/// The selection's primary icon: the focused one when selected, else any selected.
+fn primary_selected(guard: &DesktopState) -> Option<PathBuf> {
+    guard
+        .focused
+        .clone()
+        .filter(|path| guard.selected.contains(path))
+        .or_else(|| guard.selected.iter().next().cloned())
+}
+
+fn show_selection_properties() {
+    let target = state().lock().ok().and_then(|guard| primary_selected(&guard));
+    if let Some(path) = target.filter(|p| !is_shell_namespace_path(p)) {
+        logutil::info(&format!("desktop B3: properties {}", path.display()));
+        crate::shell_ops::show_properties(&path);
+    }
+}
+
+/// Shift+F10 / Menu key: the selection's menu at the focused icon, else the background menu
+/// at the top-left of the work area.
+fn show_keyboard_context_menu(hwnd: HWND) {
+    let (hit, at) = {
+        let Ok(guard) = state().lock() else {
+            return;
+        };
+        let item = primary_selected(&guard)
+            .and_then(|path| guard.items.iter().find(|item| item.path == path).cloned());
+        match item {
+            Some(item) => {
+                let (x, y) = item_position(&guard, &item);
+                let metrics = guard.metrics;
+                let at = (x + metrics.cell_w / 2, y + ICON_TOP_PX + metrics.icon / 2);
+                (Some(item), at)
+            }
+            None => (None, (guard.work_client.left + PAD_PX, guard.work_client.top + PAD_PX)),
+        }
+    };
+    let mut screen = POINT { x: at.0, y: at.1 };
+    unsafe {
+        let _ = ClientToScreen(hwnd, &mut screen);
+    }
+    show_context_menu(hwnd, hit.as_ref(), at, Some(screen));
 }
 
 fn on_lbutton_down(hwnd: HWND, x: i32, y: i32) {
@@ -3050,6 +3288,10 @@ fn paint_items(hdc: HDC) {
             let metrics = guard.metrics;
             let old_font = SelectObject(hdc, label_font(&metrics.font).into());
             let selected = guard.selected.clone();
+            if !guard.cut.is_empty() && guard.cut_seq != crate::shell_clipboard::sequence() {
+                guard.cut.clear();
+            }
+            let cut = guard.cut.clone();
             let hovered = guard.hovered.clone();
             let banding = guard.band.is_some();
             let band = guard.band.as_ref().map(|b| norm_rect(b.origin, b.current));
@@ -3063,7 +3305,8 @@ fn paint_items(hdc: HDC) {
                 } else if !banding && hovered.as_ref() == Some(&item.path) {
                     draw_hover(hdc, cx, cy, &metrics, accent);
                 }
-                draw_item_icon(hdc, &mut guard, item, cx, cy);
+                let alpha = if cut.contains(&item.path) { CUT_ICON_ALPHA } else { 255 };
+                draw_item_icon(hdc, &mut guard, item, cx, cy, alpha);
                 draw_label(hdc, &display_label(item), cx, cy, &metrics);
             }
             let _ = SelectObject(hdc, old_font);
@@ -3384,7 +3627,15 @@ fn tile_wallpaper(hdc: HDC, source: HDC, area: (i32, i32, i32, i32), ww: i32, wh
     }
 }
 
-fn draw_item_icon(hdc: HDC, guard: &mut DesktopState, item: &DesktopItem, x: i32, y: i32) {
+/// `alpha` < 255 ghosts the icon (a Cut waiting for its paste).
+fn draw_item_icon(
+    hdc: HDC,
+    guard: &mut DesktopState,
+    item: &DesktopItem,
+    x: i32,
+    y: i32,
+    alpha: u8,
+) {
     let px = guard.metrics.icon;
     let bgra = if let Some(cached) = guard.icon_bgra.get(&item.path) {
         cached.clone()
@@ -3421,7 +3672,7 @@ fn draw_item_icon(hdc: HDC, guard: &mut DesktopState, item: &DesktopItem, x: i32
             let blend = BLENDFUNCTION {
                 BlendOp: AC_SRC_OVER as u8,
                 BlendFlags: 0,
-                SourceConstantAlpha: 255,
+                SourceConstantAlpha: alpha,
                 AlphaFormat: AC_SRC_ALPHA as u8,
             };
             let dx = x + (guard.metrics.cell_w - px) / 2;
@@ -3467,7 +3718,13 @@ fn append_menu_loc(
     }
 }
 
-fn show_context_menu(hwnd: HWND, hit: Option<&DesktopItem>, at: (i32, i32)) {
+/// `menu_at`: screen point for the popup (keyboard menu); `None` = at the cursor.
+fn show_context_menu(
+    hwnd: HWND,
+    hit: Option<&DesktopItem>,
+    at: (i32, i32),
+    menu_at: Option<POINT>,
+) {
     unsafe {
         let menu = match CreatePopupMenu() {
             Ok(m) => m,
@@ -3593,7 +3850,7 @@ fn show_context_menu(hwnd: HWND, hit: Option<&DesktopItem>, at: (i32, i32)) {
             }
         }
 
-        let picked = crate::shell_ops::track_shell_menu(hwnd, menu, shell_ctx.as_ref());
+        let picked = crate::shell_ops::track_shell_menu_at(hwnd, menu, shell_ctx.as_ref(), menu_at);
         let cmd = reroute
             .iter()
             .find(|(shell_id, _)| *shell_id == picked)
@@ -4009,6 +4266,18 @@ fn file_descriptor_format() -> u16 {
 }
 
 fn paste_clipboard_files() {
+    // OLE first: it carries `Preferred DropEffect`, so a Cut moves (Explorer parity).
+    if let Some((paths, cut)) = crate::shell_clipboard::get_files() {
+        if cut {
+            if move_paths_onto_desktop(&paths) {
+                // Explorer empties the clipboard after pasting cut files.
+                crate::shell_clipboard::clear();
+            }
+        } else {
+            copy_paths_onto_desktop(&paths, "paste");
+        }
+        return;
+    }
     if let Some(paths) = read_clipboard_hdrop_paths().filter(|p| !p.is_empty()) {
         copy_paths_onto_desktop(&paths, "paste");
         return;
@@ -4078,23 +4347,63 @@ fn shell_path_list(paths: &[PathBuf]) -> Vec<u16> {
 /// a copy within the Desktop folder included — gets the OS « - копія» name, and the copy
 /// can be undone.
 fn copy_paths_onto_desktop(paths: &[PathBuf], via: &str) {
-    use windows::core::BOOL;
-    use windows::Win32::UI::Shell::{
-        SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMMKDIR, FOF_RENAMEONCOLLISION, FO_COPY,
-        SHFILEOPSTRUCTW,
-    };
+    use windows::Win32::UI::Shell::FO_COPY;
     let Some(root) = desktop_folder() else {
         return;
     };
     let sources: Vec<PathBuf> = paths.iter().filter(|p| p.exists()).cloned().collect();
+    transfer_onto_desktop(&sources, &root, FO_COPY, via);
+}
+
+/// Paste after Cut: move `paths` into the Desktop folder. Items already there stay put (a
+/// cut + paste in place is a no-op, as in Explorer). True when nothing was aborted — the
+/// clipboard may then be emptied.
+fn move_paths_onto_desktop(paths: &[PathBuf]) -> bool {
+    use windows::Win32::UI::Shell::FO_MOVE;
+    let Some(root) = desktop_folder() else {
+        return false;
+    };
+    let sources: Vec<PathBuf> = paths
+        .iter()
+        .filter(|p| p.exists() && !p.parent().is_some_and(|parent| same_dir(parent, &root)))
+        .cloned()
+        .collect();
     if sources.is_empty() {
-        return;
+        logutil::info("desktop B3: paste (move) — nothing to move, already on the desktop");
+        return true;
     }
-    let mut from = shell_path_list(&sources);
+    transfer_onto_desktop(&sources, &root, FO_MOVE, "paste (move)")
+}
+
+fn same_dir(a: &Path, b: &Path) -> bool {
+    a.as_os_str()
+        .to_string_lossy()
+        .trim_end_matches('\\')
+        .eq_ignore_ascii_case(b.as_os_str().to_string_lossy().trim_end_matches('\\'))
+}
+
+/// `SHFileOperationW` copy / move of `sources` into `root`; true when it succeeded and
+/// nothing was aborted.
+fn transfer_onto_desktop(
+    sources: &[PathBuf],
+    root: &Path,
+    func: u32,
+    via: &str,
+) -> bool {
+    use windows::core::BOOL;
+    use windows::Win32::UI::Shell::{
+        SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMMKDIR, FOF_RENAMEONCOLLISION,
+        SHFILEOPSTRUCTW,
+    };
+    if sources.is_empty() {
+        return false;
+    }
+    let root = root.to_path_buf();
+    let mut from = shell_path_list(sources);
     let mut to = shell_path_list(std::slice::from_ref(&root));
     let mut op = SHFILEOPSTRUCTW {
         hwnd: hwnd().unwrap_or_default(),
-        wFunc: FO_COPY,
+        wFunc: func,
         pFrom: PCWSTR(from.as_mut_ptr()),
         pTo: PCWSTR(to.as_mut_ptr()),
         fFlags: FOF_RENAMEONCOLLISION.0 as u16
@@ -4113,6 +4422,7 @@ fn copy_paths_onto_desktop(paths: &[PathBuf], via: &str) {
     ));
     // A cancelled / failed batch may still have copied some of the items.
     refresh_content(true);
+    result == 0 && !op.fAnyOperationsAborted.as_bool()
 }
 
 /// One entry of a clipboard `FILEGROUPDESCRIPTORW`.

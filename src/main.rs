@@ -31,6 +31,7 @@ mod popout_geom;
 mod screenshot;
 mod desks;
 mod settings;
+mod shell_clipboard;
 mod shell_ops;
 mod shell_swap;
 mod slim_hosts;

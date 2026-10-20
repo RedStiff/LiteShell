@@ -88,7 +88,9 @@ const WIFI_ROW_DIP: f32 = 32.0;
 const WIFI_ROW_GAP_DIP: f32 = 8.0;
 const WIFI_MAX_VISIBLE: usize = 10;
 const VOLUME_WIDTH_DIP: f32 = 300.0;
-const VOLUME_HEIGHT_DIP: f32 = 120.0;
+/// Cap of the content-fitted window: level + bar + controls row (~95) plus the panel
+/// margins already pass 120 — at 120 the controls row was cut off at the bottom.
+const VOLUME_HEIGHT_DIP: f32 = 200.0;
 /// Wide enough for the month grid + toast actions without clipping the right edge.
 const CALENDAR_WIDTH_DIP: f32 = 348.0;
 const CALENDAR_HEIGHT_DIP: f32 = 560.0;
@@ -5134,7 +5136,13 @@ impl ShellApp {
                         if hide {
                             return;
                         }
-                        ui.set_clip_rect(ui.max_rect());
+                        // The panel margin keeps room for the hover expansion + stroke of
+                        // edge-to-edge rows; a clip at the content edge cut it on both sides.
+                        ui.set_clip_rect(ui.max_rect().expand(BAR_HOVER_OUTLINE_PAD));
+                        // Solid (not floating) scroll bars: a scrolling list gets its own
+                        // strip and `available_width` shrinks, instead of the bar covering
+                        // the right edge of the rows.
+                        ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
                         used = ui
                             .vertical(|ui| {
                         cmd = match id {
@@ -10388,9 +10396,7 @@ fn paint_calendar_panel(
             } else {
                 const DISMISS_W: f32 = 28.0;
                 const ROW_GAP: f32 = 8.0;
-                // Solid (not floating) bar: when the list scrolls, the bar gets its own
-                // strip and `available_width` shrinks, instead of covering the × column.
-                ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
+                // The popout's solid scroll bar shrinks `available_width` past the × column.
                 egui::ScrollArea::vertical()
                     .id_salt("calendar-toasts")
                     .max_height(TOAST_LIST_MAX_HEIGHT_DIP)
@@ -10783,7 +10789,13 @@ fn paint_volume_panel(ui: &mut egui::Ui, volume: &VolumeState) -> BarCmd {
             };
         }
         let mut percent = f32::from(volume.percent);
-        let slider_w = (ui.available_width() - chrome::TILE_SIZE_DIP - 8.0).max(120.0);
+        // What the gear button and its gap leave — any more pushes the gear past the edge.
+        let gap = ui.spacing().item_spacing.x;
+        let slider_w = (ui.available_width() - chrome::TILE_SIZE_DIP - gap).max(120.0);
+        // The rail is `slider_width` whatever the allocation; it fills the slot beside the
+        // value box (`interact_size.x` wide) instead of sitting centred in it.
+        ui.spacing_mut().slider_width =
+            (slider_w - ui.spacing().interact_size.x - gap).max(60.0);
         if ui
             .add_sized(
                 Vec2::new(slider_w, 28.0),
@@ -10918,7 +10930,6 @@ fn paint_bt_panel(ui: &mut egui::Ui, status: &StatusChips, devices: &[BtDevice])
     }
 
     ui.separator();
-    ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
     egui::ScrollArea::vertical()
         .id_salt("bt-devices")
         .max_height(chrome::OVERFLOW_HEIGHT_DIP)
@@ -12348,7 +12359,6 @@ fn paint_update_panel(ui: &mut egui::Ui, state: &UpdateState) -> BarCmd {
                 }
             });
             ui.add_space(4.0);
-            ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
             egui::ScrollArea::vertical()
                 .id_salt("wu-pending-list")
                 .max_height(220.0)
@@ -14439,12 +14449,20 @@ struct MonitorGeom {
 fn monitor_geom(use_cursor: bool) -> Option<MonitorGeom> {
     unsafe {
         let mut cursor = POINT::default();
+        // Denied for as long as the secure desktop (lock screen, UAC) has the input — logged
+        // once per such stretch, not on every call (it filled the log by hundreds of MB).
+        static CURSOR_FAILING: AtomicBool = AtomicBool::new(false);
         let cursor_ok = match GetCursorPos(&mut cursor) {
-            Ok(()) => true,
+            Ok(()) => {
+                CURSOR_FAILING.store(false, AtomicOrdering::Relaxed);
+                true
+            }
             Err(err) => {
-                logutil::error(&format!(
-                    "GetCursorPos failed ({err}); placing on the primary monitor"
-                ));
+                if !CURSOR_FAILING.swap(true, AtomicOrdering::Relaxed) {
+                    logutil::error(&format!(
+                        "GetCursorPos failed ({err}); placing on the primary monitor"
+                    ));
+                }
                 false
             }
         };

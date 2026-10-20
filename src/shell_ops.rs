@@ -880,6 +880,17 @@ const MENU_HOST_CLASS: PCWSTR = w!("LiteShellMenuHost");
 /// messages to `IContextMenu2`/`IContextMenu3` — required for New / Send to cascades.
 /// `owner` is only used for foreground activation (may be an egui HWND).
 pub fn track_shell_menu(owner: HWND, menu: HMENU, ctx: Option<&IContextMenu>) -> u32 {
+    track_shell_menu_at(owner, menu, ctx, None)
+}
+
+/// [`track_shell_menu`] at screen point `at` (keyboard menu: Shift+F10 / Menu key); `None`
+/// = the cursor.
+pub fn track_shell_menu_at(
+    owner: HWND,
+    menu: HMENU,
+    ctx: Option<&IContextMenu>,
+    at: Option<windows::Win32::Foundation::POINT>,
+) -> u32 {
     unsafe {
         let host = ctx
             .map(|ctx| MenuHost {
@@ -894,8 +905,11 @@ pub fn track_shell_menu(owner: HWND, menu: HMENU, ctx: Option<&IContextMenu>) ->
         } else if ctx.is_some() {
             logutil::info("shell_ops: no IContextMenu2/3 forwarding — cascades may be empty");
         }
-        let mut pt = windows::Win32::Foundation::POINT::default();
-        let _ = GetCursorPos(&mut pt);
+        let pt = at.unwrap_or_else(|| {
+            let mut pt = windows::Win32::Foundation::POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            pt
+        });
         if !owner.0.is_null() {
             let _ = SetForegroundWindow(owner);
         }
