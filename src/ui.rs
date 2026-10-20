@@ -118,8 +118,8 @@ const PERSONALIZE_WIDTH_DIP: f32 = 540.0;
 const PERSONALIZE_HEIGHT_DIP: f32 = 820.0;
 const DISPLAY_WIDTH_DIP: f32 = 440.0;
 const DISPLAY_HEIGHT_DIP: f32 = 660.0;
-const UPDATE_WIDTH_DIP: f32 = 420.0;
-const UPDATE_HEIGHT_DIP: f32 = 560.0;
+const UPDATE_WIDTH_DIP: f32 = 480.0;
+const UPDATE_HEIGHT_DIP: f32 = 640.0;
 const RUN_WIDTH_DIP: f32 = 420.0;
 /// Alt+Tab overlay before its first showing; then it is the work area of the bar monitor.
 const SWITCHER_WIDTH_DIP: f32 = 720.0;
@@ -266,6 +266,8 @@ pub enum UpdateOutcome {
     Posture(windows_update::Posture),
     /// A mode pill / «Застосувати як адміністратор» finished; posture re-read after it.
     Applied(windows_update::ApplyOutcome, windows_update::Posture),
+    /// Download + install of the selected subset finished.
+    Installed(windows_update::InstallOutcome),
 }
 
 enum FlyoutCmd {
@@ -384,9 +386,15 @@ struct UpdateState {
     status: Option<windows_update::Status>,
     /// Pending updates from the last «Перевірити» search; `None` until one answered.
     pending: Option<u32>,
+    /// Concrete updates from the last successful list search.
+    updates: Vec<windows_update::PendingUpdate>,
+    /// Selected [`windows_update::PendingUpdate::id`] values for install.
+    selected: HashSet<String>,
     message: String,
     /// `UsoClient StartScan` + the last-search watch are running.
     scanning: bool,
+    /// Download + install of the selection is running.
+    installing: bool,
     /// The Settings chain for `ms-settings:windowsupdate` is running.
     opening_system: bool,
     /// AU policy + wuapi notification level; `None` until read.
@@ -407,6 +415,9 @@ enum UpdateCmd {
     SetMode(windows_update::AutoMode),
     /// UAC run of `--wu-policy` for the saved mode.
     ApplyElevated,
+    ToggleUpdate { id: String },
+    SelectAll(bool),
+    InstallSelected,
 }
 
 /// What the Personalize popout shows of the system background (H4). Desktop icon options
@@ -2859,7 +2870,7 @@ impl ShellApp {
                 self.start_popout_drag(PopoutId::Update);
                 return;
             }
-            UpdateCmd::Check if !state.scanning => {
+            UpdateCmd::Check if !state.scanning && !state.installing => {
                 state.scanning = true;
                 state.message = loc::t(
                     "Пошук оновлень… До півтори хвилини.",
@@ -2872,6 +2883,47 @@ impl ShellApp {
                     let result = windows_update::start_scan(before);
                     let _ = proxy.send_event(UserEvent::UpdateDone(UpdateOutcome::Scanned(result)));
                 });
+            }
+            UpdateCmd::ToggleUpdate { id } => {
+                if state.selected.contains(&id) {
+                    state.selected.remove(&id);
+                } else {
+                    state.selected.insert(id);
+                }
+            }
+            UpdateCmd::SelectAll(on) => {
+                if on {
+                    state.selected = state.updates.iter().map(|u| u.id.clone()).collect();
+                } else {
+                    state.selected.clear();
+                }
+            }
+            UpdateCmd::InstallSelected if !state.installing && !state.scanning => {
+                let ids: Vec<String> = state
+                    .updates
+                    .iter()
+                    .filter(|u| state.selected.contains(&u.id))
+                    .map(|u| u.id.clone())
+                    .collect();
+                if ids.is_empty() {
+                    state.message = loc::t(
+                        "Нічого не вибрано.",
+                        "Nothing selected.",
+                    )
+                    .to_string();
+                } else {
+                    state.installing = true;
+                    state.message = loc::owned(
+                        format!("Завантаження й встановлення {}…", ids.len()),
+                        format!("Downloading and installing {}…", ids.len()),
+                    );
+                    let proxy = self.proxy.clone();
+                    std::thread::spawn(move || {
+                        let outcome = windows_update::install_by_ids(&ids);
+                        let _ = proxy
+                            .send_event(UserEvent::UpdateDone(UpdateOutcome::Installed(outcome)));
+                    });
+                }
             }
             UpdateCmd::OpenSystem if !state.opening_system => {
                 state.opening_system = true;
@@ -2964,21 +3016,21 @@ impl ShellApp {
                     .to_string()
                 } else {
                     match &scan.pending {
-                        Pending::Count(0) => {
+                        Pending::List(list) if list.is_empty() => {
                             loc::t("Оновлень немає.", "No updates available.").to_string()
                         }
-                        Pending::Count(n) => format!(
+                        Pending::List(list) => format!(
                             "{} {}",
-                            windows_update::found_text(*n),
+                            windows_update::found_text(list.len() as u32),
                             if manual {
                                 loc::t(
-                                    "Автоматично не завантажуються — лише за вашою дією.",
-                                    "They are not downloaded automatically — only when you act.",
+                                    "Виберіть потрібні й натисніть «Встановити вибрані».",
+                                    "Select what you need and press “Install selected”.",
                                 )
                             } else {
                                 loc::t(
-                                    "Windows Update встановить їх за своїм розкладом.",
-                                    "Windows Update installs them on its own schedule.",
+                                    "Можна встановити вибрані зараз, або Windows зробить це за розкладом.",
+                                    "Install a selection now, or let Windows follow its schedule.",
                                 )
                             }
                         ),
@@ -2993,8 +3045,10 @@ impl ShellApp {
                         Pending::TimedOut | Pending::Failed(_) => background.to_string(),
                     }
                 };
-                if let Pending::Count(n) = scan.pending {
-                    state.pending = Some(n);
+                if let Pending::List(list) = scan.pending {
+                    state.pending = Some(list.len() as u32);
+                    state.selected = list.iter().map(|u| u.id.clone()).collect();
+                    state.updates = list;
                 }
                 state.status = Some(scan.status);
                 state.scanning = false;
@@ -3002,6 +3056,50 @@ impl ShellApp {
             UpdateOutcome::Scanned(Err(err)) => {
                 state.message = err;
                 state.scanning = false;
+            }
+            UpdateOutcome::Installed(outcome) => {
+                use windows_update::InstallOutcome;
+                state.installing = false;
+                let refresh_list = matches!(outcome, InstallOutcome::Done { .. });
+                state.message = match outcome {
+                    InstallOutcome::Done { installed, reboot } => {
+                        let base = loc::owned(
+                            format!("Встановлено: {installed}."),
+                            format!("Installed: {installed}."),
+                        );
+                        if reboot {
+                            format!(
+                                "{} {}",
+                                base,
+                                loc::t(
+                                    "Потрібне перезавантаження Windows (LiteShell його не робить).",
+                                    "Windows needs a restart (LiteShell will not reboot).",
+                                )
+                            )
+                        } else {
+                            base
+                        }
+                    }
+                    InstallOutcome::NothingToDo => loc::t(
+                        "Немає відповідних оновлень для встановлення (список застарів?). Натисніть «Перевірити».",
+                        "No matching updates to install (stale list?). Press “Check”.",
+                    )
+                    .to_string(),
+                    InstallOutcome::NeedsAdmin => loc::t(
+                        "Встановлення потребує прав адміністратора. Запустіть LiteShell від імені адміністратора або скористайтесь «Системні оновлення».",
+                        "Install needs administrator rights. Run LiteShell elevated or use “System updates”.",
+                    )
+                    .to_string(),
+                    InstallOutcome::Failed(err) => loc::owned(
+                        format!("Не вдалося встановити: {err}"),
+                        format!("Could not install: {err}"),
+                    ),
+                };
+                if refresh_list {
+                    state.updates.clear();
+                    state.selected.clear();
+                    state.pending = Some(0);
+                }
             }
             UpdateOutcome::System(opened) => {
                 state.opening_system = false;
@@ -12121,7 +12219,7 @@ fn paint_display_panel(ui: &mut egui::Ui, state: &DisplayState) -> BarCmd {
 }
 
 /// Thin «Оновлення Windows» (see `docs/windows-update-access.md`): wuapi dates, a scan via
-/// `UsoClient StartScan`, and the system Settings page when it can open. No install / restart.
+/// `UsoClient StartScan`, a selectable pending list, and install of the chosen subset only.
 fn paint_update_panel(ui: &mut egui::Ui, state: &UpdateState) -> BarCmd {
     let mut cmd: Option<UpdateCmd> = None;
     ui.set_width(ui.available_width());
@@ -12196,18 +12294,103 @@ fn paint_update_panel(ui: &mut egui::Ui, state: &UpdateState) -> BarCmd {
         ui.label(RichText::new(&state.message).color(chrome::text()).size(13.0));
     }
     ui.horizontal(|ui| {
-        if pill(ui, !state.scanning, loc::t("Перевірити", "Check"), true) {
+        if pill(
+            ui,
+            !state.scanning && !state.installing,
+            loc::t("Перевірити", "Check"),
+            true,
+        ) {
             cmd = Some(UpdateCmd::Check);
         }
         if pill(
             ui,
-            !state.opening_system,
+            !state.opening_system && !state.installing,
             loc::t("Системні оновлення", "System updates"),
             false,
         ) {
             cmd = Some(UpdateCmd::OpenSystem);
         }
     });
+
+    if !state.updates.is_empty() {
+        ui.add_space(8.0);
+        personalize_caption(ui, loc::t("Наявні оновлення", "Available updates"));
+        personalize_card(ui, |ui| {
+            let all_on = state.updates.iter().all(|u| state.selected.contains(&u.id));
+            ui.horizontal(|ui| {
+                if pill(
+                    ui,
+                    !state.installing && !state.scanning,
+                    if all_on {
+                        loc::t("Зняти всі", "Clear all")
+                    } else {
+                        loc::t("Вибрати всі", "Select all")
+                    },
+                    false,
+                ) {
+                    cmd = Some(UpdateCmd::SelectAll(!all_on));
+                }
+                let n = state
+                    .updates
+                    .iter()
+                    .filter(|u| state.selected.contains(&u.id))
+                    .count();
+                if pill(
+                    ui,
+                    n > 0 && !state.installing && !state.scanning,
+                    &loc::owned(
+                        format!("Встановити вибрані ({n})"),
+                        format!("Install selected ({n})"),
+                    ),
+                    true,
+                ) {
+                    cmd = Some(UpdateCmd::InstallSelected);
+                }
+            });
+            ui.add_space(4.0);
+            ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
+            egui::ScrollArea::vertical()
+                .id_salt("wu-pending-list")
+                .max_height(220.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    for update in &state.updates {
+                        let mut checked = state.selected.contains(&update.id);
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_enabled(!state.installing, egui::Checkbox::without_text(&mut checked))
+                                .changed()
+                            {
+                                cmd = Some(UpdateCmd::ToggleUpdate {
+                                    id: update.id.clone(),
+                                });
+                            }
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    RichText::new(&update.title)
+                                        .color(chrome::text())
+                                        .size(13.0),
+                                );
+                                ui.label(
+                                    RichText::new(update.subtitle())
+                                        .color(chrome::muted())
+                                        .size(11.0),
+                                );
+                            });
+                        });
+                        ui.add_space(4.0);
+                    }
+                });
+            ui.label(
+                RichText::new(loc::t(
+                    "Встановлюються лише позначені оновлення. Перезавантаження — вручну.",
+                    "Only checked updates are installed. Restart is manual.",
+                ))
+                .color(chrome::muted())
+                .size(12.0),
+            );
+        });
+    }
 
     // «Контроль автооновлень»: no automatic download / install unless the user picks Windows.
     ui.add_space(8.0);
@@ -12268,8 +12451,8 @@ fn paint_update_panel(ui: &mut egui::Ui, state: &UpdateState) -> BarCmd {
         }
         ui.label(
             RichText::new(loc::t(
-                "LiteShell не перезавантажує ПК і не встановлює оновлення сам.",
-                "LiteShell never restarts the PC or installs updates by itself.",
+                "LiteShell не перезавантажує ПК сам. Автозавантаження лишається під контролем політики вище.",
+                "LiteShell never restarts the PC by itself. Auto-download stays under the policy above.",
             ))
             .color(chrome::muted())
             .size(12.0),

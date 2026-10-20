@@ -39,7 +39,7 @@
   | «Як у Windows» (`windows`) | три значення видаляються (лише явним вибором) |
 - Пишуться лише відмінні значення. HKLM без підвищення → `ApplyOutcome::NeedsAdmin`; сторінка пише «потребує прав адміністратора» і показує «Застосувати як адміністратор» → UAC-запуск `liteshell.exe --wu-policy notify|disabled|windows` (хелпер у `main.rs` до single-instance mutex, exit 0 = діє, 1 = помилка, 2 = поганий аргумент). Скасований UAC — окреме повідомлення; тихих невдач немає.
 - Старт оболонки: `enforce_on_start` у фоновому потоці. Якщо політика вже така — `AlreadySet`; якщо Windows/хтось її змінив і LiteShell запущено з admin — повертає; без admin — рядок у лозі `start enforce notify not in force — HKLM policy needs administrator`. UAC при старті **не** показується. Режим `windows` при старті нічого не чіпає.
-- `wuauserv` / `UsoSvc` не чіпаємо; RestartDevice / тихе встановлення з цієї сторінки не викликаються. Кнопок «Завантажити» / «Встановити» поки немає. При `notify`/`disabled` повідомлення після «Перевірити» каже, що оновлення не завантажуються автоматично.
+- `wuauserv` / `UsoSvc` не чіпаємо; RestartDevice з цієї сторінки не викликається. Після «Перевірити» сторінка показує **список** pending-оновлень (назва, KB, розмір) з чекбоксами; «Встановити вибрані» → wuapi Download+Install лише позначених (без автоперезавантаження). При `notify`/`disabled` автозавантаження лишається вимкненим політикою.
 - Перевірка без admin: `cargo test windows_update::tests::live_hklm -- --ignored --nocapture` (очікувано `NeedsAdmin`, доки політику не застосовано через UAC). Логіку запису покриває `policy_round_trip_in_hkcu` (той самий writer на тимчасовому ключі HKCU).
 
 **Початковий план thin card:**

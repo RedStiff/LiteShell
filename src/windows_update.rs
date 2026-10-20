@@ -2,8 +2,9 @@
 //! Sole-shell has no Settings host for `ms-settings:windowsupdate`, so LiteShell shows a small
 //! card: when Windows Update last searched / installed (wuapi `IAutomaticUpdates2`) and a
 //! «Перевірити» button that asks the Update Orchestrator for a scan (`UsoClient StartScan`),
-//! then counts pending updates with a bounded wuapi search (`IsInstalled=0 and IsHidden=0`).
-//! `wuauserv` / `UsoSvc` stay as they are — this only talks to them. No restart / install here.
+//! then lists pending updates (`IsInstalled=0 and IsHidden=0`) so the user can install a
+//! chosen subset (wuapi download + install). No automatic reboot.
+//! `wuauserv` / `UsoSvc` stay as they are — this only talks to them.
 //! The UI is the floating chrome window in `ui.rs`.
 //!
 //! «Контроль автооновлень»: the user picks an [`AutoMode`] (saved in `settings.json`); LiteShell
@@ -34,9 +35,11 @@ use windows::Win32::System::Registry::{
 };
 use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
 use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+use windows::Win32::Foundation::DECIMAL;
 use windows::Win32::System::UpdateAgent::{
-    orcSucceeded, orcSucceededWithErrors, AutomaticUpdates, IAutomaticUpdates2, IUpdateSession,
-    UpdateSession, AutomaticUpdatesNotificationLevel,
+    orcSucceeded, orcSucceededWithErrors, AutomaticUpdates, AutomaticUpdatesNotificationLevel,
+    IAutomaticUpdates2, IUpdate, IUpdateCollection, IUpdateSession, UpdateCollection,
+    UpdateSession, irbAlwaysRequiresReboot, irbCanRequestReboot,
 };
 use windows::Win32::UI::Shell::{
     ShellExecuteExW, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
@@ -121,13 +124,65 @@ pub fn read_status() -> Status {
     status
 }
 
+/// One pending update from wuapi (safe to show / select in the UI).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingUpdate {
+    /// `IUpdateIdentity::UpdateID` — stable across searches.
+    pub id: String,
+    pub revision: i32,
+    pub title: String,
+    /// First KB article id if any (e.g. `5005565`), without a `KB` prefix.
+    pub kb: String,
+    pub size_bytes: Option<u64>,
+    pub downloaded: bool,
+    pub may_need_reboot: bool,
+}
+
+impl PendingUpdate {
+    pub fn size_label(&self) -> String {
+        match self.size_bytes {
+            Some(bytes) if bytes >= 1_048_576 => {
+                format!("{:.1} MB", bytes as f64 / 1_048_576.0)
+            }
+            Some(bytes) if bytes >= 1024 => format!("{} KB", bytes / 1024),
+            Some(bytes) => format!("{bytes} B"),
+            None => loc::t("розмір н/д", "size n/a").into(),
+        }
+    }
+
+    pub fn subtitle(&self) -> String {
+        let mut parts = Vec::new();
+        if !self.kb.is_empty() {
+            parts.push(format!("KB{}", self.kb));
+        }
+        parts.push(self.size_label());
+        if self.downloaded {
+            parts.push(loc::t("завантажено", "downloaded").into());
+        }
+        if self.may_need_reboot {
+            parts.push(loc::t("може потребувати перезавантаження", "may need a restart").into());
+        }
+        parts.join(" · ")
+    }
+}
+
 /// Pending updates after a scan, from the wuapi search.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Pending {
-    Count(u32),
+    /// Listed updates (count = `updates.len()`).
+    List(Vec<PendingUpdate>),
     /// The search did not answer in time; it keeps running detached.
     TimedOut,
     Failed(String),
+}
+
+impl Pending {
+    pub fn count(&self) -> Option<u32> {
+        match self {
+            Pending::List(list) => Some(list.len() as u32),
+            _ => None,
+        }
+    }
 }
 
 /// What «Перевірити» ended with.
@@ -137,6 +192,17 @@ pub struct ScanResult {
     /// The last-search date moved during the run — the orchestrator scan finished.
     pub landed: bool,
     pub pending: Pending,
+}
+
+/// Result of downloading + installing a user-selected subset.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InstallOutcome {
+    /// `installed` updates finished; `reboot` — Windows wants a restart (we never reboot).
+    Done { installed: u32, reboot: bool },
+    /// No matching pending updates (already installed / stale list).
+    NothingToDo,
+    NeedsAdmin,
+    Failed(String),
 }
 
 /// `UsoClient StartScan`, a short settle ([`SCAN_SETTLE`], ends early if the last-search date
@@ -172,23 +238,24 @@ pub fn start_scan(before: Option<String>) -> Result<ScanResult, String> {
     let pending = if status.unavailable {
         Pending::Failed("wuapi unavailable".into())
     } else {
-        let offline = count_pending(false, OFFLINE_TIMEOUT);
+        let offline = list_pending_bounded(false, OFFLINE_TIMEOUT);
         logutil::info(&format!(
-            "windows_update: offline pending={offline:?} landed={landed} t={:?}",
+            "windows_update: offline pending={:?} landed={landed} t={:?}",
+            offline.count(),
             started.elapsed()
         ));
         if needs_online(landed, &offline) {
             let left = deadline.saturating_duration_since(Instant::now());
-            let online = count_pending(true, left.max(SCAN_POLL));
+            let online = list_pending_bounded(true, left.max(SCAN_POLL));
             // The online search is a scan of its own — pick up the date it may have moved.
             let fresh = read_status();
             if !fresh.unavailable {
                 landed |= fresh.last_search != before;
                 status = fresh;
             }
-            match (&online, offline) {
-                // A cached count beats an online search that gave up.
-                (Pending::TimedOut | Pending::Failed(_), Pending::Count(n)) => Pending::Count(n),
+            match (&online, &offline) {
+                // A cached list beats an online search that gave up.
+                (Pending::TimedOut | Pending::Failed(_), Pending::List(_)) => offline,
                 _ => online,
             }
         } else {
@@ -210,33 +277,51 @@ pub fn start_scan(before: Option<String>) -> Result<ScanResult, String> {
 /// just-finished scan refreshed. Otherwise (stale zero, failure, timeout) ask the service.
 fn needs_online(landed: bool, offline: &Pending) -> bool {
     match offline {
-        Pending::Count(0) => !landed,
-        Pending::Count(_) => false,
+        Pending::List(list) if list.is_empty() => !landed,
+        Pending::List(_) => false,
         Pending::TimedOut | Pending::Failed(_) => true,
     }
 }
 
 /// wuapi `Search(PENDING_CRITERIA)` on its own thread, bounded by `timeout`.
-fn count_pending(online: bool, timeout: Duration) -> Pending {
+fn list_pending_bounded(online: bool, timeout: Duration) -> Pending {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
-        let result = search_pending(online);
+        let result = search_pending_list(online);
         if tx.send(result.clone()).is_err() {
             logutil::info(&format!(
-                "windows_update: late search (online={online}) result {result:?}"
+                "windows_update: late search (online={online}) result {:?}",
+                result.as_ref().map(|v| v.len())
             ));
         }
     });
     match rx.recv_timeout(timeout) {
-        Ok(Ok(count)) => Pending::Count(count),
+        Ok(Ok(list)) => Pending::List(list),
         Ok(Err(err)) => Pending::Failed(err),
         Err(_) => Pending::TimedOut,
     }
 }
 
-fn search_pending(online: bool) -> Result<u32, String> {
+fn search_pending_list(online: bool) -> Result<Vec<PendingUpdate>, String> {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let collection = search_collection(online)?;
+        let count = collection.Count().map_err(|err| format!("Updates.Count: {err}"))?;
+        let mut out = Vec::with_capacity(count.max(0) as usize);
+        for index in 0..count {
+            let update = collection
+                .get_Item(index)
+                .map_err(|err| format!("Updates.Item({index}): {err}"))?;
+            if let Some(entry) = pending_from_update(&update) {
+                out.push(entry);
+            }
+        }
+        Ok(out)
+    }
+}
+
+unsafe fn search_collection(online: bool) -> Result<IUpdateCollection, String> {
+    unsafe {
         let session: IUpdateSession =
             CoCreateInstance(&UpdateSession, None, CLSCTX_INPROC_SERVER | CLSCTX_LOCAL_SERVER)
                 .map_err(|err| format!("UpdateSession: {err}"))?;
@@ -252,11 +337,206 @@ fn search_pending(online: bool) -> Result<u32, String> {
         if code != orcSucceeded && code != orcSucceededWithErrors {
             return Err(format!("Search result code {}", code.0));
         }
-        let count = result
+        result
             .Updates()
-            .and_then(|updates| updates.Count())
-            .map_err(|err| format!("Updates.Count: {err}"))?;
-        Ok(count.max(0) as u32)
+            .map_err(|err| format!("Updates: {err}"))
+    }
+}
+
+unsafe fn pending_from_update(update: &IUpdate) -> Option<PendingUpdate> {
+    unsafe {
+        let identity = update.Identity().ok()?;
+        let id = identity.UpdateID().ok()?.to_string();
+        if id.is_empty() {
+            return None;
+        }
+        let revision = identity.RevisionNumber().unwrap_or(0);
+        let title = update
+            .Title()
+            .map(|t| t.to_string())
+            .unwrap_or_else(|_| id.clone());
+        let kb = update
+            .KBArticleIDs()
+            .ok()
+            .and_then(|kbs| {
+                let n = kbs.Count().ok()?;
+                (n > 0).then(|| kbs.get_Item(0).ok().map(|b| b.to_string())).flatten()
+            })
+            .unwrap_or_default();
+        let size_bytes = update.MaxDownloadSize().ok().and_then(decimal_to_u64);
+        let downloaded = update
+            .IsDownloaded()
+            .map(|v| v.as_bool())
+            .unwrap_or(false);
+        let may_need_reboot = update
+            .InstallationBehavior()
+            .ok()
+            .and_then(|b| b.RebootBehavior().ok())
+            .is_some_and(|b| b == irbAlwaysRequiresReboot || b == irbCanRequestReboot);
+        Some(PendingUpdate {
+            id,
+            revision,
+            title,
+            kb,
+            size_bytes,
+            downloaded,
+            may_need_reboot,
+        })
+    }
+}
+
+fn decimal_to_u64(value: DECIMAL) -> Option<u64> {
+    unsafe {
+        let scale = u32::from(value.Anonymous1.Anonymous.scale);
+        let sign = value.Anonymous1.Anonymous.sign;
+        if sign & 0x80 != 0 {
+            return None;
+        }
+        let lo = value.Anonymous2.Lo64;
+        if scale == 0 {
+            return Some(lo);
+        }
+        let factor = 10u64.checked_pow(scale)?;
+        Some(lo / factor)
+    }
+}
+
+/// Download and install the pending updates whose [`PendingUpdate::id`] is in `ids`.
+/// Blocking (can take many minutes) — always run off the UI thread. Never reboots.
+pub fn install_by_ids(ids: &[String]) -> InstallOutcome {
+    if ids.is_empty() {
+        return InstallOutcome::NothingToDo;
+    }
+    let wanted: std::collections::HashSet<&str> = ids.iter().map(String::as_str).collect();
+    logutil::info(&format!(
+        "windows_update: install_by_ids count={}",
+        wanted.len()
+    ));
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let collection = match search_collection(true).or_else(|err| {
+            logutil::info(&format!(
+                "windows_update: online search for install failed ({err}); trying offline"
+            ));
+            search_collection(false)
+        }) {
+            Ok(c) => c,
+            Err(err) => return InstallOutcome::Failed(err),
+        };
+        let selected: IUpdateCollection = match CoCreateInstance(
+            &UpdateCollection,
+            None,
+            CLSCTX_INPROC_SERVER | CLSCTX_LOCAL_SERVER,
+        ) {
+            Ok(c) => c,
+            Err(err) => return InstallOutcome::Failed(format!("UpdateCollection: {err}")),
+        };
+        let count = match collection.Count() {
+            Ok(n) => n,
+            Err(err) => return InstallOutcome::Failed(format!("Count: {err}")),
+        };
+        for index in 0..count {
+            let Ok(update) = collection.get_Item(index) else {
+                continue;
+            };
+            let Ok(identity) = update.Identity() else {
+                continue;
+            };
+            let Ok(id) = identity.UpdateID() else {
+                continue;
+            };
+            let id = id.to_string();
+            if !wanted.contains(id.as_str()) {
+                continue;
+            }
+            if let Ok(accepted) = update.EulaAccepted() {
+                if !accepted.as_bool() {
+                    if let Err(err) = update.AcceptEula() {
+                        return classify_install_err(format!("AcceptEula: {err}"));
+                    }
+                }
+            }
+            if let Err(err) = selected.Add(&update) {
+                return classify_install_err(format!("Add: {err}"));
+            }
+        }
+        let selected_count = selected.Count().unwrap_or(0);
+        if selected_count <= 0 {
+            return InstallOutcome::NothingToDo;
+        }
+        let session: IUpdateSession = match CoCreateInstance(
+            &UpdateSession,
+            None,
+            CLSCTX_INPROC_SERVER | CLSCTX_LOCAL_SERVER,
+        ) {
+            Ok(s) => s,
+            Err(err) => return InstallOutcome::Failed(format!("UpdateSession: {err}")),
+        };
+        let _ = session.SetClientApplicationID(&BSTR::from("LiteShell"));
+        let downloader = match session.CreateUpdateDownloader() {
+            Ok(d) => d,
+            Err(err) => return InstallOutcome::Failed(format!("CreateUpdateDownloader: {err}")),
+        };
+        if let Err(err) = downloader.SetUpdates(&selected) {
+            return classify_install_err(format!("Downloader.SetUpdates: {err}"));
+        }
+        match downloader.Download() {
+            Ok(result) => {
+                if let Ok(code) = result.ResultCode() {
+                    if code != orcSucceeded && code != orcSucceededWithErrors {
+                        return InstallOutcome::Failed(format!(
+                            "Download result code {}",
+                            code.0
+                        ));
+                    }
+                }
+            }
+            Err(err) => return classify_install_err(format!("Download: {err}")),
+        }
+        let installer = match session.CreateUpdateInstaller() {
+            Ok(i) => i,
+            Err(err) => return InstallOutcome::Failed(format!("CreateUpdateInstaller: {err}")),
+        };
+        if let Err(err) = installer.SetUpdates(&selected) {
+            return classify_install_err(format!("Installer.SetUpdates: {err}"));
+        }
+        match installer.Install() {
+            Ok(result) => {
+                let code = result.ResultCode().ok();
+                let reboot = result.RebootRequired().map(|v| v.as_bool()).unwrap_or(false);
+                if let Some(code) = code {
+                    if code != orcSucceeded && code != orcSucceededWithErrors {
+                        return InstallOutcome::Failed(format!(
+                            "Install result code {}",
+                            code.0
+                        ));
+                    }
+                }
+                logutil::info(&format!(
+                    "windows_update: install done n={selected_count} reboot={reboot}"
+                ));
+                InstallOutcome::Done {
+                    installed: selected_count as u32,
+                    reboot,
+                }
+            }
+            Err(err) => classify_install_err(format!("Install: {err}")),
+        }
+    }
+}
+
+fn classify_install_err(err: String) -> InstallOutcome {
+    let lower = err.to_ascii_lowercase();
+    if lower.contains("access is denied")
+        || lower.contains("0x80070005")
+        || lower.contains("e_accessdenied")
+        || lower.contains("0x80240044") // WU_E_NOT_AUTHORIZED
+    {
+        logutil::info(&format!("windows_update: install needs admin ({err})"));
+        InstallOutcome::NeedsAdmin
+    } else {
+        logutil::error(&format!("windows_update: install failed: {err}"));
+        InstallOutcome::Failed(err)
     }
 }
 
@@ -717,9 +997,20 @@ mod tests {
     #[test]
     fn offline_count_decides_online_fallback() {
         // The date never moved (this machine): a cached zero may be stale.
-        assert!(needs_online(false, &Pending::Count(0)));
-        assert!(!needs_online(true, &Pending::Count(0)));
-        assert!(!needs_online(false, &Pending::Count(3)));
+        assert!(needs_online(false, &Pending::List(vec![])));
+        assert!(!needs_online(true, &Pending::List(vec![])));
+        assert!(!needs_online(
+            false,
+            &Pending::List(vec![PendingUpdate {
+                id: "x".into(),
+                revision: 1,
+                title: "t".into(),
+                kb: String::new(),
+                size_bytes: None,
+                downloaded: false,
+                may_need_reboot: false,
+            }])
+        ));
         assert!(needs_online(true, &Pending::TimedOut));
         assert!(needs_online(false, &Pending::Failed("x".into())));
     }
