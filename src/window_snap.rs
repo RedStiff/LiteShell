@@ -59,6 +59,7 @@ pub fn apply(key: WindowKey) {
         WindowKey::MinimizeAll => minimize_all(None),
         WindowKey::MinimizeOthers => minimize_others(),
         WindowKey::RestoreMinimized => restore_minimized(),
+        WindowKey::ShowDesktop => show_desktop(),
         _ => {
             let fg = unsafe { GetForegroundWindow() };
             if !is_app_window(fg) {
@@ -382,10 +383,44 @@ fn app_windows() -> Vec<HWND> {
     list
 }
 
+/// An elevated process's window (Task Manager, an admin console): UIPI keeps LiteShell from
+/// minimizing it, so Win+D / Win+M neither try nor count it as still open.
+fn elevated(hwnd: HWND) -> bool {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
+    use windows::Win32::System::Threading::{
+        OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return false;
+        };
+        let mut token = HANDLE::default();
+        let mut elevation = TOKEN_ELEVATION::default();
+        let mut len = 0u32;
+        let ok = OpenProcessToken(process, TOKEN_QUERY, &mut token).is_ok()
+            && GetTokenInformation(
+                token,
+                TokenElevation,
+                Some(&mut elevation as *mut TOKEN_ELEVATION as *mut _),
+                std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+                &mut len,
+            )
+            .is_ok();
+        if !token.is_invalid() {
+            let _ = CloseHandle(token);
+        }
+        let _ = CloseHandle(process);
+        ok && elevation.TokenIsElevated != 0
+    }
+}
+
 fn minimize_all(keep: Option<HWND>) {
     let windows: Vec<HWND> = app_windows()
         .into_iter()
-        .filter(|h| Some(*h) != keep && style(*h) & WS_MINIMIZEBOX.0 != 0)
+        .filter(|h| Some(*h) != keep && style(*h) & WS_MINIMIZEBOX.0 != 0 && !elevated(*h))
         .collect();
     for hwnd in &windows {
         unsafe {
@@ -414,6 +449,19 @@ fn minimize_others() {
         restore_minimized();
     } else {
         minimize_all(Some(fg));
+    }
+}
+
+/// Win+D: minimize every open window; with none left open (the desktop is showing), bring
+/// back the ones Win+D / Win+M minimized — Explorer's show-desktop toggle.
+fn show_desktop() {
+    let open = app_windows()
+        .into_iter()
+        .any(|h| style(h) & WS_MINIMIZEBOX.0 != 0 && !elevated(h));
+    if open {
+        minimize_all(None);
+    } else {
+        restore_minimized();
     }
 }
 

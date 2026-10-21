@@ -25,14 +25,16 @@ pub struct FileEntry {
 /// Top-level roots shown when the browser opens (Win+E).
 pub fn roots() -> Vec<FileEntry> {
     let mut out = Vec::new();
-    // This PC first — Explorer parity for sole-shell (drives via thin Explorer open).
-    out.push(FileEntry {
-        name: loc::t("Цей ПК", "This PC").to_string(),
-        path: std::path::PathBuf::from("shell:MyComputerFolder"),
-        is_dir: true,
-        ejectable: false,
-    });
-    // Drives right under This PC — USB ones with «Вилучити» (the tray's Safely Remove is
+    if !own_folder_windows() {
+        // Explorer's This PC while folders still open there (`own_folder_windows` off).
+        out.push(FileEntry {
+            name: loc::t("Цей ПК", "This PC").to_string(),
+            path: std::path::PathBuf::from("shell:MyComputerFolder"),
+            is_dir: true,
+            ejectable: false,
+        });
+    }
+    // Otherwise this list is LiteShell's «Цей ПК»: drives first — USB ones with «Вилучити» (the tray's Safely Remove is
     // Explorer's).
     for drive in crate::removable::drives() {
         out.push(FileEntry {
@@ -104,6 +106,18 @@ pub fn list_dir(path: &Path) -> Result<Vec<FileEntry>, String> {
     Ok(entries)
 }
 
+/// `Settings::own_folder_windows`, readable from any thread (the desktop, the hook host).
+static OWN_FOLDER_WINDOWS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_own_folder_windows(on: bool) {
+    OWN_FOLDER_WINDOWS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Folders open in Files rather than in `explorer.exe`.
+pub fn own_folder_windows() -> bool {
+    OWN_FOLDER_WINDOWS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Shows the Files window at a folder (`ui.rs` posts `UserEvent::OpenFilesAt`).
 static FILES_OPENER: std::sync::OnceLock<Box<dyn Fn(PathBuf) + Send + Sync>> =
     std::sync::OnceLock::new();
@@ -112,7 +126,8 @@ pub fn set_opener(open: impl Fn(PathBuf) + Send + Sync + 'static) {
     let _ = FILES_OPENER.set(Box::new(open));
 }
 
-/// The Files window at `folder` — AutoPlay of a new USB drive.
+/// The Files window at `folder` (an empty path = the roots, LiteShell's «Цей ПК») —
+/// folders opened anywhere, AutoPlay of a new USB drive.
 pub fn open_at(folder: PathBuf) {
     if let Some(open) = FILES_OPENER.get() {
         open(folder);
@@ -122,7 +137,11 @@ pub fn open_at(folder: PathBuf) {
 pub fn open_path(path: &Path) {
     let s = path.to_string_lossy();
     if s.eq_ignore_ascii_case("shell:MyComputerFolder") {
-        taskbar::open_explorer_home();
+        if own_folder_windows() {
+            open_at(PathBuf::new());
+        } else {
+            taskbar::open_explorer_home();
+        }
         return;
     }
     if crate::open_with::open_file(path) {
@@ -195,11 +214,12 @@ mod tests {
     fn roots_resolve_some_known_folders() {
         let r = roots();
         assert!(r.len() >= 3, "expected several Known Folder roots, got {}", r.len());
-        assert!(r.iter().any(|e| {
-            e.path
-                .to_string_lossy()
-                .eq_ignore_ascii_case("shell:MyComputerFolder")
-        }));
+        // Drives are always there; Explorer's This PC row only while folders open in Explorer.
+        assert!(r.iter().any(|e| e.path.parent().is_none() && e.path.exists()));
+        assert_eq!(
+            r.iter().any(|e| is_shell_namespace(&e.path)),
+            !own_folder_windows()
+        );
         assert!(r
             .iter()
             .filter(|e| !is_shell_namespace(&e.path))

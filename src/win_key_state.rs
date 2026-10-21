@@ -66,6 +66,16 @@ pub enum WindowKey {
     MinimizeAll,
     /// Win+Shift+M — undo Win+M / Win+Home.
     RestoreMinimized,
+    /// Win+D — minimize every window; again (nothing left open) brings them back.
+    ShowDesktop,
+    /// Win+I — LiteShell's settings hub (no Settings app in sole-shell).
+    OpenSettings,
+    /// Win+P — the «Дисплей» window with the projection modes.
+    Project,
+    /// Win+Pause — System Properties.
+    SystemProperties,
+    /// Win+V — LiteShell's clipboard history.
+    ClipboardHistory,
     /// Win+Shift+← / Win+Shift+→.
     MonitorLeft,
     MonitorRight,
@@ -73,6 +83,11 @@ pub enum WindowKey {
 
 const VK_HOME: u16 = 0x24;
 const VK_M: u16 = 0x4D;
+const VK_D: u16 = 0x44;
+const VK_I: u16 = 0x49;
+const VK_P: u16 = 0x50;
+const VK_PAUSE: u16 = 0x13;
+const VK_V: u16 = 0x56;
 
 /// The window key of `vk` with Win held and these modifiers (Ctrl / Alt chords are not).
 fn window_key(vk: u16, shift: bool) -> Option<WindowKey> {
@@ -84,6 +99,11 @@ fn window_key(vk: u16, shift: bool) -> Option<WindowKey> {
         (VK_HOME, false) => WindowKey::MinimizeOthers,
         (VK_M, false) => WindowKey::MinimizeAll,
         (VK_M, true) => WindowKey::RestoreMinimized,
+        (VK_D, false) => WindowKey::ShowDesktop,
+        (VK_I, false) => WindowKey::OpenSettings,
+        (VK_P, false) => WindowKey::Project,
+        (VK_PAUSE, false) => WindowKey::SystemProperties,
+        (VK_V, false) => WindowKey::ClipboardHistory,
         (VK_LEFT, true) => WindowKey::MonitorLeft,
         (VK_RIGHT, true) => WindowKey::MonitorRight,
         _ => return None,
@@ -293,6 +313,44 @@ impl WinKeyMachine {
 
     pub fn alt_held(&self) -> bool {
         self.alt_bits != 0
+    }
+
+    /// Shift / Ctrl are never swallowed either, so the OS state is the truth for them too:
+    /// a key-up the hook missed (UAC, lock screen, a slow moment) left a bit set, and with
+    /// it every Win+letter stopped being LiteShell's and was replayed to the system (the
+    /// stock Quick Settings on Win+A). Drop the bits the OS says are up.
+    pub fn sync_modifiers(&mut self, shift_down: bool, ctrl_down: bool) {
+        if !shift_down {
+            self.shift_bits = 0;
+        }
+        if !ctrl_down {
+            self.ctrl_bits = 0;
+        }
+    }
+
+    /// LiteShell replayed Win to the system and still owes it the key-up (`ReplayChordWinUp`
+    /// on the Win release). `false` while nothing is owed.
+    pub fn owes_win_up(&self) -> bool {
+        self.win_replayed
+    }
+
+    /// Left Win is down as far as LiteShell knows (the OS never sees it — it is swallowed).
+    pub fn win_held(&self) -> bool {
+        self.lwin_held
+    }
+
+    /// No chord in progress — nothing held, no switcher, no key whose up is still owed.
+    /// The moment to re-install the hook without splitting a key press across two hooks.
+    pub fn idle(&self) -> bool {
+        !self.lwin_held
+            && !self.alt_tab
+            && !self.tab_down
+            && !self.snap_down
+            && !self.win_replayed
+            && self.window_vk.is_none()
+            && self.shift_bits == 0
+            && self.ctrl_bits == 0
+            && self.alt_bits == 0
     }
 
     /// `injected` must already include LLKHF_INJECTED / LOWER_IL / extraInfo magic.
@@ -724,7 +782,7 @@ impl WinKeyMachine {
                 self.saw_combo = true;
                 let repeat = self.window_vk == Some(vk);
                 self.window_vk = Some(vk);
-                let once = matches!(vk, VK_HOME | VK_M);
+                let once = matches!(vk, VK_HOME | VK_M | VK_D | VK_I | VK_P | VK_PAUSE | VK_V);
                 return KeyOutcome {
                     swallow: true,
                     cmds: if repeat && once {
@@ -769,6 +827,16 @@ impl WinKeyMachine {
                     cmds: vec![HostCmd::TaskNavigate(TaskNav::Cancel)],
                 };
             }
+        }
+
+        // Win+(modifiers)+A is never the system's: it opens the stock Quick Settings that
+        // LiteShell's own replaces (plain Win+A is handled above).
+        if is_down && self.lwin_held && vk == VK_A {
+            self.saw_combo = true;
+            return KeyOutcome {
+                swallow: true,
+                cmds: Vec::new(),
+            };
         }
 
         if is_down && self.lwin_held {
@@ -833,6 +901,23 @@ mod tests {
         );
         assert!(down(&mut m, VK_HOME, false).cmds.is_empty());
         up(&mut m, VK_HOME, false);
+        // Win+D: once per press, even held (a repeat would undo it).
+        assert_eq!(
+            down(&mut m, VK_D, false).cmds,
+            vec![HostCmd::Window(WindowKey::ShowDesktop)]
+        );
+        assert!(down(&mut m, VK_D, false).cmds.is_empty());
+        up(&mut m, VK_D, false);
+        for (vk, key) in [
+            (VK_I, WindowKey::OpenSettings),
+            (VK_P, WindowKey::Project),
+            (VK_PAUSE, WindowKey::SystemProperties),
+            (VK_V, WindowKey::ClipboardHistory),
+        ] {
+            assert_eq!(down(&mut m, vk, false).cmds, vec![HostCmd::Window(key)]);
+            assert!(down(&mut m, vk, false).cmds.is_empty());
+            assert!(up(&mut m, vk, false).swallow);
+        }
         down(&mut m, VK_LSHIFT, false);
         assert_eq!(
             down(&mut m, VK_M, false).cmds,
@@ -848,6 +933,28 @@ mod tests {
         // A chord, not a solo Win: no Start toggle on release.
         let release = up(&mut m, VK_LWIN, false);
         assert!(!release.cmds.contains(&HostCmd::ToggleMenu));
+    }
+
+    #[test]
+    fn a_missed_ctrl_up_no_longer_hands_win_a_to_the_system() {
+        let mut m = WinKeyMachine::new();
+        // Ctrl went down; its key-up never reached the hook.
+        down(&mut m, VK_LCONTROL, false);
+        down(&mut m, VK_LWIN, false);
+        // Not LiteShell's Win+A any more — but never the stock panel either.
+        let stale = down(&mut m, VK_A, false);
+        assert!(stale.swallow);
+        assert!(!stale.cmds.iter().any(|c| matches!(c, HostCmd::ReplayChord { .. })));
+        up(&mut m, VK_A, false);
+        up(&mut m, VK_LWIN, false);
+        // The OS says Ctrl is up: the bit goes, Win+A is LiteShell's again.
+        m.sync_modifiers(false, false);
+        down(&mut m, VK_LWIN, false);
+        assert_eq!(
+            down(&mut m, VK_A, false).cmds,
+            vec![HostCmd::ToggleQuickSettings]
+        );
+        assert!(!m.owes_win_up());
     }
 
     #[test]
@@ -952,10 +1059,10 @@ mod tests {
         let mut m = WinKeyMachine::new();
         down(&mut m, VK_LWIN, false);
         assert_eq!(
-            down(&mut m, 0x44, false).cmds,
-            vec![HostCmd::ReplayChord { vk: 0x44 }]
+            down(&mut m, 0x4A, false).cmds,
+            vec![HostCmd::ReplayChord { vk: 0x4A }]
         );
-        let second = down(&mut m, 0x44, false);
+        let second = down(&mut m, 0x4A, false);
         assert!(!second.swallow);
         assert!(second.cmds.is_empty());
     }
@@ -964,7 +1071,7 @@ mod tests {
     fn win_repeat_keydown_does_not_reset_chord() {
         let mut m = WinKeyMachine::new();
         down(&mut m, VK_LWIN, false);
-        down(&mut m, 0x44, false);
+        down(&mut m, 0x4A, false);
         let repeat = down(&mut m, VK_LWIN, false);
         assert!(repeat.swallow);
         assert!(repeat.cmds.contains(&HostCmd::DummyCancelStart));

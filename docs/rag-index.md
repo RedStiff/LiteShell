@@ -26,6 +26,8 @@
 | Бар, положення, Wi-Fi/BT, хаб Control Panel | [control-surface.md](./control-surface.md) |
 | Smoke-тест живого столу: знімки екрана, drag / click / клавіші через `SendInput`, згорнути й повернути чужі вікна (`clear` / `restore`) | `scripts/ui-probe.ps1` (довідка в шапці; хук LiteShell **ігнорує** інжектовані Win-чорди) |
 | Що бракує для повної заміни Explorer (буфер / клавіатура столу, OLE drag-drop, ролі, кліп попапів) | [explorer-replacement-gap.md](./explorer-replacement-gap.md) |
+| Власний кошик: заміри RAM / часу, `$I`-формат, порядок робіт | [recycle-bin-own-estimate.md](./recycle-bin-own-estimate.md) |
+| Ідеї з Seelen UI (медіа, тайлінг, лаунчер, віджети) — нативно, без WebView | [seelen-ideas.md](./seelen-ideas.md) |
 | Відкат на `net10.0-windows` + WinForms (Acer Predator Tool) | [fallback-net10-winforms.md](./fallback-net10-winforms.md) |
 
 ## Коли читати який файл
@@ -64,7 +66,9 @@ Win32 `LISTBOX`/`EDIT` попап — **невдалий обхід**, не ка
 ## Незмінні обмеження
 
 - Корінь: `d:\Projects\LiteShell`. Один нативний процес; без WebView/Edge, `wry`, Tauri, CEF.
-- Callback `LowLevelKeyboardProc`: без `SendInput`, без `SetForegroundWindow`, без файлового I/O, без mutex.
+- Callback `LowLevelKeyboardProc`: без `SendInput`, без `SetForegroundWindow`, без файлового I/O, без mutex. **Увесь потік хука** теж: `SendInput` — через потік-інжектор (`hotkey::send_inputs`), логи — `logutil::info_async`. `AllowSetForegroundWindow` — синхронно в колбеку (`grant_foreground`), не постом.
+- Ніякого `AttachThreadInput` з потоком чужого активного вікна для фокусу flyout-а: посеред Win-чорда це тримало key-up-и секундами (стокові Quick Settings, «залипла» клавіатура) — див. [explorer-replacement-gap.md](./explorer-replacement-gap.md) §4a.
+- winit — лише з `listen_device_events(DeviceEvents::Never)`: raw input клавіатури (дефолт `WhenFocused`) вимикає власний `WH_KEYBOARD_LL` процесу, поки вікно LiteShell на передньому плані.
 - Одиночна ліва Win ніколи не інжектить `VK_LWIN` (це відкриває рідний Пуск на наступних натисканнях).
 - UI stack на весь DE: winit + egui (не eframe hide, не LISTBOX). Бар завжди видимий; Start / Wi-Fi / Volume / BT / overflow — **окремі** HWND, не підміняють одне одного.
 - Зараз (шар A): таскбар — overlay `HWND_TOPMOST`; `SPI_SETWORKAREA` під бар з restore. `HKCU\...\Winlogon\Shell` = LiteShell — лише з фази **B1** (після B0 panic rollback); див. план B0–B5.

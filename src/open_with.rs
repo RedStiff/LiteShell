@@ -225,7 +225,10 @@ fn run_exe(exe: &Path, file: &Path) -> bool {
 /// Open a file LiteShell was asked to open (desktop, Files, Start). `false` = not handled
 /// here — the caller does its plain ShellExecute.
 pub fn open_file(path: &Path) -> bool {
-    if path.is_dir() {
+    // Folders and shell namespace places («Кошик» = `shell:RecycleBinFolder`, «Мережа»,
+    // `::{CLSID}`) are not files: no extension, but nothing to pick a program for.
+    let raw = path.to_string_lossy();
+    if path.is_dir() || raw.starts_with("shell:") || raw.starts_with("::") {
         return false;
     }
     let Some(ext) = extension(path) else {

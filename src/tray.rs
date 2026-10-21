@@ -48,6 +48,19 @@ const NIF_MESSAGE: u32 = 1;
 #[allow(dead_code)]
 const NIF_ICON: u32 = 2;
 const NIF_TIP: u32 = 4;
+/// Balloon notification (`szInfo` / `szInfoTitle` / `dwInfoFlags`).
+const NIF_INFO: u32 = 0x10;
+/// Wire offsets of the balloon fields (32-bit handles, as the other `TRAY_WIRE_*`).
+const TRAY_WIRE_INFO: usize = 288;
+const TRAY_WIRE_INFO_BYTES: usize = 512;
+const TRAY_WIRE_INFO_TITLE: usize = 804;
+const TRAY_WIRE_INFO_TITLE_BYTES: usize = 128;
+const TRAY_WIRE_INFO_FLAGS: usize = 932;
+/// Balloon callbacks to the icon's owner (`shellapi.h`).
+pub const NIN_BALLOONSHOW: u32 = WM_USER + 2;
+pub const NIN_BALLOONHIDE: u32 = WM_USER + 3;
+pub const NIN_BALLOONTIMEOUT: u32 = WM_USER + 4;
+pub const NIN_BALLOONUSERCLICK: u32 = WM_USER + 5;
 const COPYDATA_TRAY: usize = 1;
 const TRAY_MAGIC: u32 = 0x3475_3423;
 const NIN_SELECT: u32 = WM_USER;
@@ -628,6 +641,78 @@ fn post_notify_click(hwnd: isize, uid: u32, callback: u32, version: u32, right: 
         // Lets TrackPopupMenu dismiss cleanly when clicking away (MSDN tray sample).
         let _ = PostMessageW(Some(window), WM_NULL, WPARAM(0), LPARAM(0));
     }
+}
+
+/// A classic tray balloon (`NIF_INFO`) — Explorer drew these; LiteShell shows them as a
+/// toast by the status area (`ui.rs` `PopoutId::Balloon`).
+#[derive(Clone, Debug)]
+pub struct Balloon {
+    pub hwnd: isize,
+    pub uid: u32,
+    pub callback: u32,
+    pub version: u32,
+    /// The program: its tray tooltip, else its exe name.
+    pub app: String,
+    pub title: String,
+    /// Empty = the program takes its balloon back.
+    pub text: String,
+    /// `NIIF_INFO` 1 / `NIIF_WARNING` 2 / `NIIF_ERROR` 3, else 0.
+    pub kind: u32,
+}
+
+static BALLOON_SINK: OnceLock<Box<dyn Fn(Balloon) + Send + Sync>> = OnceLock::new();
+
+pub fn set_balloon_sink(sink: impl Fn(Balloon) + Send + Sync + 'static) {
+    let _ = BALLOON_SINK.set(Box::new(sink));
+}
+
+/// Tell the balloon's program what happened to it (`NIN_BALLOON*`).
+pub fn balloon_event(balloon: &Balloon, message: u32) {
+    let window = HWND(balloon.hwnd as *mut core::ffi::c_void);
+    if balloon.callback == 0 || !unsafe { IsWindow(Some(window)).as_bool() } {
+        return;
+    }
+    let mut cursor = windows::Win32::Foundation::POINT::default();
+    unsafe {
+        let _ = GetCursorPos(&mut cursor);
+        if message == NIN_BALLOONUSERCLICK {
+            let mut pid = 0u32;
+            let _ = GetWindowThreadProcessId(window, Some(&mut pid));
+            if pid != 0 {
+                let _ = AllowSetForegroundWindow(pid);
+            }
+        }
+    }
+    notify_icon_message(window, balloon.callback, balloon.uid, balloon.version, message, cursor);
+}
+
+fn u32_at(bytes: &[u8], at: usize) -> u32 {
+    bytes
+        .get(at..at + 4)
+        .and_then(|b| b.try_into().ok())
+        .map_or(0, u32::from_le_bytes)
+}
+
+/// The balloon of a NIM_ADD / NIM_MODIFY that carries `NIF_INFO`.
+fn wire_balloon(nid: &[u8], icon: &TrayIcon) -> Option<Balloon> {
+    if nid.len() < TRAY_WIRE_INFO_FLAGS + 4 {
+        return None;
+    }
+    let text = utf16z_from_bytes(&nid[TRAY_WIRE_INFO..TRAY_WIRE_INFO + TRAY_WIRE_INFO_BYTES]);
+    let title = utf16z_from_bytes(
+        &nid[TRAY_WIRE_INFO_TITLE..TRAY_WIRE_INFO_TITLE + TRAY_WIRE_INFO_TITLE_BYTES],
+    );
+    let kind = u32_at(nid, TRAY_WIRE_INFO_FLAGS) & 0x0F;
+    Some(Balloon {
+        hwnd: icon.hwnd,
+        uid: icon.uid,
+        callback: icon.callback,
+        version: icon.notify_version,
+        app: icon.title.clone(),
+        title,
+        text,
+        kind: if (1..=3).contains(&kind) { kind } else { 0 },
+    })
 }
 
 /// Pack tray callback wParam/lParam like Shell32 / zebar systray-util.
@@ -2138,6 +2223,7 @@ fn handle_copydata(lparam: LPARAM) {
     // Preserve callback / version across MODIFY when flags omit them.
     let mut prev_rgba = None;
     let mut prev_version = 0u32;
+    let mut prev_title = String::new();
     if let Ok(guard) = host_icons().lock() {
         if let Some(prev) = guard.get(&(hwnd, uid)) {
             if callback == 0 {
@@ -2145,13 +2231,19 @@ fn handle_copydata(lparam: LPARAM) {
             }
             prev_rgba = prev.rgba.clone();
             prev_version = prev.notify_version;
+            prev_title = prev.title.clone();
         }
     }
     if notify_version == 0 {
         notify_version = prev_version;
     }
 
-    let mut title = parsed.title;
+    // A MODIFY without NIF_TIP (a balloon, a new icon) keeps the tooltip it had.
+    let mut title = if flags & NIF_TIP == 0 && message == NIM_MODIFY && !prev_title.is_empty() {
+        prev_title
+    } else {
+        parsed.title
+    };
     if title.is_empty() && flags & NIF_TIP != 0 && nid.len() >= TRAY_WIRE_TIP + TRAY_WIRE_TIP_BYTES
     {
         title = utf16z_from_bytes(&nid[TRAY_WIRE_TIP..TRAY_WIRE_TIP + TRAY_WIRE_TIP_BYTES]);
@@ -2182,7 +2274,18 @@ fn handle_copydata(lparam: LPARAM) {
         source: "host",
     };
     remember_notify_target(&icon);
+    let balloon = (flags & NIF_INFO != 0).then(|| wire_balloon(nid, &icon)).flatten();
     upsert_icon(host_icons(), icon);
+    if let (Some(balloon), Some(sink)) = (balloon, BALLOON_SINK.get()) {
+        logutil::info(&format!(
+            "tray balloon hwnd={:#x} uid={} title={:?} len={}",
+            balloon.hwnd,
+            balloon.uid,
+            balloon.title.chars().take(40).collect::<String>(),
+            balloon.text.len()
+        ));
+        sink(balloon);
+    }
     if message == NIM_ADD {
         logutil::info(&format!(
             "tray NIM_ADD hwnd={hwnd:#x} uid={uid} cb={callback} ver={notify_version} tip={}",

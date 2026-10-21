@@ -41,6 +41,96 @@ pub fn open() {
     }
 }
 
+/// Win+P — how the screens are used (the stock «Проєкція» flyout is gone in sole-shell).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Projection {
+    PcOnly,
+    Duplicate,
+    Extend,
+    SecondOnly,
+}
+
+impl Projection {
+    pub const ALL: [Projection; 4] = [
+        Projection::PcOnly,
+        Projection::Duplicate,
+        Projection::Extend,
+        Projection::SecondOnly,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Projection::PcOnly => loc::t("Лише екран ПК", "PC screen only"),
+            Projection::Duplicate => loc::t("Дублювати", "Duplicate"),
+            Projection::Extend => loc::t("Розширити", "Extend"),
+            Projection::SecondOnly => loc::t("Лише другий екран", "Second screen only"),
+        }
+    }
+}
+
+/// The current topology, from the display database; `None` when it cannot be read.
+pub fn projection() -> Option<Projection> {
+    use windows::Win32::Devices::Display::{
+        GetDisplayConfigBufferSizes, QueryDisplayConfig, DISPLAYCONFIG_MODE_INFO,
+        DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_TOPOLOGY_CLONE, DISPLAYCONFIG_TOPOLOGY_EXTEND,
+        DISPLAYCONFIG_TOPOLOGY_EXTERNAL, DISPLAYCONFIG_TOPOLOGY_ID,
+        DISPLAYCONFIG_TOPOLOGY_INTERNAL, QDC_DATABASE_CURRENT,
+    };
+    let (mut paths, mut modes) = (0u32, 0u32);
+    unsafe {
+        if GetDisplayConfigBufferSizes(QDC_DATABASE_CURRENT, &mut paths, &mut modes).is_err() {
+            return None;
+        }
+        let mut path_info = vec![DISPLAYCONFIG_PATH_INFO::default(); paths as usize];
+        let mut mode_info = vec![DISPLAYCONFIG_MODE_INFO::default(); modes as usize];
+        let mut topology = DISPLAYCONFIG_TOPOLOGY_ID::default();
+        if QueryDisplayConfig(
+            QDC_DATABASE_CURRENT,
+            &mut paths,
+            path_info.as_mut_ptr(),
+            &mut modes,
+            mode_info.as_mut_ptr(),
+            Some(&mut topology),
+        )
+        .is_err()
+        {
+            return None;
+        }
+        match topology {
+            DISPLAYCONFIG_TOPOLOGY_INTERNAL => Some(Projection::PcOnly),
+            DISPLAYCONFIG_TOPOLOGY_CLONE => Some(Projection::Duplicate),
+            DISPLAYCONFIG_TOPOLOGY_EXTEND => Some(Projection::Extend),
+            DISPLAYCONFIG_TOPOLOGY_EXTERNAL => Some(Projection::SecondOnly),
+            _ => None,
+        }
+    }
+}
+
+/// Switch the topology the way `DisplaySwitch.exe` does (persisted by the system). Blocks
+/// while the screens re-mode — call off the UI thread.
+pub fn set_projection(projection: Projection) -> Result<(), String> {
+    use windows::Win32::Devices::Display::{
+        SetDisplayConfig, SDC_APPLY, SDC_TOPOLOGY_CLONE, SDC_TOPOLOGY_EXTEND,
+        SDC_TOPOLOGY_EXTERNAL, SDC_TOPOLOGY_INTERNAL,
+    };
+    let topology = match projection {
+        Projection::PcOnly => SDC_TOPOLOGY_INTERNAL,
+        Projection::Duplicate => SDC_TOPOLOGY_CLONE,
+        Projection::Extend => SDC_TOPOLOGY_EXTEND,
+        Projection::SecondOnly => SDC_TOPOLOGY_EXTERNAL,
+    };
+    let rc = unsafe { SetDisplayConfig(None, None, SDC_APPLY | topology) };
+    logutil::info(&format!("display_settings: projection {projection:?} rc={rc}"));
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(loc::owned(
+            format!("Не вдалося змінити проєкцію (код {rc}). Другий екран підключено?"),
+            format!("Could not change projection (code {rc}). Is a second screen connected?"),
+        ))
+    }
+}
+
 /// `DMDO_*` in UI order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Orientation {

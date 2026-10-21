@@ -191,6 +191,8 @@ const CMD_SORT_DATE: u32 = CMD_PIN + 3;
 const CMD_SHOW_ICONS: u32 = CMD_PIN + 4;
 /// LiteShell's «Відкрити за допомогою…» (`open_with.rs`) — the system one is dead.
 const CMD_OPEN_WITH: u32 = CMD_PIN + 5;
+/// View → Hidden items.
+const CMD_SHOW_HIDDEN: u32 = CMD_PIN + 6;
 
 /// One-shot desktop pack order (J2). Namespace icons always stay first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -376,6 +378,9 @@ struct DesktopState {
     system_accent: bool,
     /// When false, icons are not painted or hit-tested (J2); wallpaper still shows.
     show_desktop_icons: bool,
+    /// View → «Приховані елементи»: Hidden items (and dot-files) show; Hidden + System
+    /// (`desktop.ini`, protected OS files) never do — Explorer's default for that switch.
+    show_hidden_files: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -401,6 +406,8 @@ struct LayoutFile {
     system_accent: bool,
     /// Missing key = show icons (Explorer default).
     show_desktop_icons: bool,
+    /// Missing key = hidden items stay hidden (Explorer default).
+    show_hidden_files: bool,
 }
 
 impl Default for LayoutFile {
@@ -420,6 +427,7 @@ impl Default for LayoutFile {
             show_network: false,
             system_accent: false,
             show_desktop_icons: true,
+            show_hidden_files: false,
         }
     }
 }
@@ -503,6 +511,10 @@ fn state() -> &'static Mutex<DesktopState> {
             show_network: file.show_network,
             system_accent: file.system_accent,
             show_desktop_icons: file.show_desktop_icons,
+            show_hidden_files: {
+                SHOW_HIDDEN.store(file.show_hidden_files, Ordering::Relaxed);
+                file.show_hidden_files
+            },
         })
     })
 }
@@ -595,6 +607,17 @@ pub fn desktop_folder() -> Option<PathBuf> {
     crate::known_folders::known_folder(&FOLDERID_Desktop)
 }
 
+/// `C:\Users\Public\Desktop` — shortcuts installers put there «for all users». Explorer
+/// shows them on everyone's desktop, merged with the user's own Desktop folder. Writes there
+/// (delete, rename) need admin; the shell's file operation asks for it.
+fn public_desktop_folder() -> Option<PathBuf> {
+    crate::known_folders::known_folder(&windows::Win32::UI::Shell::FOLDERID_PublicDesktop)
+}
+
+/// Mirror of `DesktopState::show_hidden_files` for the folder scan, which runs without the
+/// state lock.
+static SHOW_HIDDEN: AtomicBool = AtomicBool::new(false);
+
 /// What the current desk shows: namespace icons (every desk) + the Desktop-folder items
 /// that are members of this desk (P4). Unclaimed folder items join the current desk.
 pub fn list_items() -> Vec<DesktopItem> {
@@ -634,24 +657,23 @@ fn namespace_items() -> Vec<DesktopItem> {
     out
 }
 
-/// Every visible item of the Desktop folder, folders first; `None` = folder unreadable
-/// (membership is then left alone — nothing is pruned on a transient failure).
+/// Every visible item of the Desktop folder and the Public Desktop, folders first; `None` =
+/// the user's Desktop folder unreadable (membership is then left alone — nothing is pruned
+/// on a transient failure). A Public item with the name of one of the user's is left out.
 fn scan_desktop_files() -> Option<Vec<DesktopItem>> {
     let root = desktop_folder()?;
-    let entries = std::fs::read_dir(&root).ok()?;
+    let show_hidden = SHOW_HIDDEN.load(Ordering::Relaxed);
     let mut files = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let attrs = {
-            use std::os::windows::fs::MetadataExt;
-            entry.metadata().map(|m| m.file_attributes()).unwrap_or(0)
-        };
-        if desktop_entry_hidden(&name, attrs) {
-            continue;
-        }
-        let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
-        files.push(DesktopItem { path, name, is_dir });
+    scan_folder_into(&root, show_hidden, &mut files).ok()?;
+    if let Some(public) = public_desktop_folder() {
+        let mut shared = Vec::new();
+        let _ = scan_folder_into(&public, show_hidden, &mut shared);
+        let own: HashSet<String> = files.iter().map(|f| f.name.to_lowercase()).collect();
+        files.extend(
+            shared
+                .into_iter()
+                .filter(|item| !own.contains(&item.name.to_lowercase())),
+        );
     }
     files.sort_by(|a, b| {
         b.is_dir
@@ -717,14 +739,40 @@ fn forget_membership(guard: &mut DesktopState, path: &Path) {
     }
 }
 
+fn scan_folder_into(
+    folder: &Path,
+    show_hidden: bool,
+    files: &mut Vec<DesktopItem>,
+) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(folder)?.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let attrs = {
+            use std::os::windows::fs::MetadataExt;
+            entry.metadata().map(|m| m.file_attributes()).unwrap_or(0)
+        };
+        if desktop_entry_hidden(&name, attrs, show_hidden) {
+            continue;
+        }
+        let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+        files.push(DesktopItem { path, name, is_dir });
+    }
+    Ok(())
+}
+
 /// Explorer parity: no dot-files, no `desktop.ini`, nothing Hidden / System
-/// (`desktop.ini` is Hidden|System, but a copied one may have lost the bits).
-fn desktop_entry_hidden(name: &str, attrs: u32) -> bool {
+/// (`desktop.ini` is Hidden|System, but a copied one may have lost the bits). With
+/// `show_hidden`, Hidden items and dot-files show; Hidden + System still never do.
+fn desktop_entry_hidden(name: &str, attrs: u32, show_hidden: bool) -> bool {
     const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
     const FILE_ATTRIBUTE_SYSTEM: u32 = 0x4;
-    name.starts_with('.')
-        || name.eq_ignore_ascii_case("desktop.ini")
-        || attrs & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM) != 0
+    if name.eq_ignore_ascii_case("desktop.ini") {
+        return true;
+    }
+    if show_hidden {
+        return attrs & FILE_ATTRIBUTE_SYSTEM != 0 && attrs & FILE_ATTRIBUTE_HIDDEN != 0;
+    }
+    name.starts_with('.') || attrs & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM) != 0
 }
 
 fn is_shell_namespace_item(item: &DesktopItem) -> bool {
@@ -874,6 +922,10 @@ fn register_shell_notify(hwnd: HWND) {
     // Recycle Bin is virtual — shell level only.
     let watches = [
         (&FOLDERID_Desktop, SHCNRF_ShellLevel | SHCNRF_InterruptLevel | SHCNRF_NewDelivery),
+        (
+            &windows::Win32::UI::Shell::FOLDERID_PublicDesktop,
+            SHCNRF_ShellLevel | SHCNRF_InterruptLevel | SHCNRF_NewDelivery,
+        ),
         (&FOLDERID_RecycleBinFolder, SHCNRF_ShellLevel | SHCNRF_NewDelivery),
     ];
     let mut pidls = SHELL_NOTIFY_PIDLS.lock().ok();
@@ -2292,6 +2344,16 @@ fn sort_icons(key: SortKey) {
     refresh_content(true);
 }
 
+fn toggle_show_hidden_files() {
+    if let Ok(mut guard) = state().lock() {
+        guard.show_hidden_files = !guard.show_hidden_files;
+        SHOW_HIDDEN.store(guard.show_hidden_files, Ordering::Relaxed);
+        persist_layout(&guard);
+        logutil::info(&format!("desktop: show_hidden_files={}", guard.show_hidden_files));
+    }
+    refresh_content(true);
+}
+
 fn toggle_show_desktop_icons() {
     if let Ok(mut guard) = state().lock() {
         guard.show_desktop_icons = !guard.show_desktop_icons;
@@ -2406,6 +2468,7 @@ fn persist_layout(guard: &DesktopState) {
         show_network: guard.show_network,
         system_accent: guard.system_accent,
         show_desktop_icons: guard.show_desktop_icons,
+        show_hidden_files: guard.show_hidden_files,
     };
     let path = layout_path();
     if let Some(parent) = path.parent() {
@@ -4788,6 +4851,18 @@ fn append_view_submenu(
             "Показати значки робочого столу",
             "Show desktop icons",
         );
+        let hidden_flags = if SHOW_HIDDEN.load(Ordering::Relaxed) {
+            MF_STRING | MF_CHECKED
+        } else {
+            MF_STRING
+        };
+        append_menu_loc(
+            view,
+            hidden_flags,
+            CMD_SHOW_HIDDEN as usize,
+            "Приховані елементи",
+            "Hidden items",
+        );
         let text = loc::wide("Вигляд", "View");
         if AppendMenuW(menu, MF_POPUP, view.0 as usize, PCWSTR(text.as_ptr())).is_err() {
             let _ = DestroyMenu(view);
@@ -4854,6 +4929,7 @@ fn handle_command(cmd: u32) {
         CMD_SORT_TYPE => sort_icons(SortKey::Type),
         CMD_SORT_DATE => sort_icons(SortKey::Date),
         CMD_SHOW_ICONS => toggle_show_desktop_icons(),
+        CMD_SHOW_HIDDEN => toggle_show_hidden_files(),
         CMD_DISPLAY => crate::shell_ops::open_display_settings(),
         CMD_PERSONALIZE => crate::shell_ops::open_personalization_settings(),
         CMD_SYSTEM => crate::shell_ops::open_system_settings(),
@@ -4894,20 +4970,29 @@ fn file_descriptor_format() -> u16 {
 }
 
 fn paste_clipboard_files() {
+    if let Some(root) = desktop_folder() {
+        paste_clipboard_into(&root);
+    }
+}
+
+/// Explorer's Ctrl+V into `folder` (the desktop, a Files folder): a Cut moves and empties
+/// the clipboard, a Copy copies (a name collision gets the OS « - копія»); RDP virtual files
+/// are staged in %TEMP% first.
+pub(crate) fn paste_clipboard_into(folder: &Path) {
     // OLE first: it carries `Preferred DropEffect`, so a Cut moves (Explorer parity).
     if let Some((paths, cut)) = crate::shell_clipboard::get_files() {
         if cut {
-            if move_paths_onto_desktop(&paths) {
+            if move_paths_into(folder, &paths) {
                 // Explorer empties the clipboard after pasting cut files.
                 crate::shell_clipboard::clear();
             }
         } else {
-            copy_paths_onto_desktop(&paths, "paste");
+            copy_paths_into(folder, &paths, "paste");
         }
         return;
     }
     if let Some(paths) = read_clipboard_hdrop_paths().filter(|p| !p.is_empty()) {
-        copy_paths_onto_desktop(&paths, "paste");
+        copy_paths_into(folder, &paths, "paste");
         return;
     }
     // No CF_HDROP (RDP): stage the virtual files in %TEMP%, then copy like real ones.
@@ -4916,7 +5001,7 @@ fn paste_clipboard_files() {
             if paths.is_empty() {
                 logutil::info("desktop B3: Paste — virtual files gave no content");
             } else {
-                copy_paths_onto_desktop(&paths, "paste (virtual)");
+                copy_paths_into(folder, &paths, "paste (virtual)");
             }
             let _ = std::fs::remove_dir_all(&staging);
         }
@@ -4956,7 +5041,9 @@ fn on_drop_files(hwnd: HWND, hdrop: HDROP) {
         return;
     }
     set_pending_place(Some((pt.x, pt.y)));
-    copy_paths_onto_desktop(&paths, "drop");
+    if let Some(root) = desktop_folder() {
+        copy_paths_into(&root, &paths, "drop");
+    }
     set_pending_place(None);
 }
 
@@ -4971,36 +5058,29 @@ fn shell_path_list(paths: &[PathBuf]) -> Vec<u16> {
     list
 }
 
-/// Copy `paths` into the Desktop folder with the shell's own engine: a name collision —
-/// a copy within the Desktop folder included — gets the OS « - копія» name, and the copy
-/// can be undone.
-fn copy_paths_onto_desktop(paths: &[PathBuf], via: &str) {
+/// Copy `paths` into `root` with the shell's own engine: a name collision — a copy within
+/// that folder included — gets the OS « - копія» name, and the copy can be undone.
+fn copy_paths_into(root: &Path, paths: &[PathBuf], via: &str) {
     use windows::Win32::UI::Shell::FO_COPY;
-    let Some(root) = desktop_folder() else {
-        return;
-    };
     let sources: Vec<PathBuf> = paths.iter().filter(|p| p.exists()).cloned().collect();
-    transfer_onto_desktop(&sources, &root, FO_COPY, via);
+    transfer_onto_desktop(&sources, root, FO_COPY, via);
 }
 
-/// Paste after Cut: move `paths` into the Desktop folder. Items already there stay put (a
+/// Paste after Cut: move `paths` into `root`. Items already there stay put (a
 /// cut + paste in place is a no-op, as in Explorer). True when nothing was aborted — the
 /// clipboard may then be emptied.
-fn move_paths_onto_desktop(paths: &[PathBuf]) -> bool {
+fn move_paths_into(root: &Path, paths: &[PathBuf]) -> bool {
     use windows::Win32::UI::Shell::FO_MOVE;
-    let Some(root) = desktop_folder() else {
-        return false;
-    };
     let sources: Vec<PathBuf> = paths
         .iter()
-        .filter(|p| p.exists() && !p.parent().is_some_and(|parent| same_dir(parent, &root)))
+        .filter(|p| p.exists() && !p.parent().is_some_and(|parent| same_dir(parent, root)))
         .cloned()
         .collect();
     if sources.is_empty() {
-        logutil::info("desktop B3: paste (move) — nothing to move, already on the desktop");
+        logutil::info("desktop B3: paste (move) — nothing to move, already in that folder");
         return true;
     }
-    transfer_onto_desktop(&sources, &root, FO_MOVE, "paste (move)")
+    transfer_onto_desktop(&sources, root, FO_MOVE, "paste (move)")
 }
 
 fn same_dir(a: &Path, b: &Path) -> bool {
@@ -5369,7 +5449,12 @@ fn open_item(item: &DesktopItem) {
     let path = item.path.to_string_lossy();
     logutil::info(&format!("desktop B3: open {}", path));
     if path.eq_ignore_ascii_case(SHELL_THIS_PC) {
-        taskbar::open_explorer_home();
+        // LiteShell's Files roots (drives + known folders) once Files owns folder windows.
+        if crate::files::own_folder_windows() {
+            crate::files::open_at(PathBuf::new());
+        } else {
+            taskbar::open_explorer_home();
+        }
         return;
     }
     if path.eq_ignore_ascii_case(SHELL_USER_FILES) {
@@ -5388,7 +5473,7 @@ fn open_item(item: &DesktopItem) {
 
 /// Delete to the Recycle Bin, or for good when `permanent`. `confirm` asks Yes/No first;
 /// without it a recycle is silent (drag onto «Кошик») — a permanent delete always asks.
-fn delete_items(owner: HWND, paths: &[PathBuf], permanent: bool, confirm: bool) {
+pub(crate) fn delete_items(owner: HWND, paths: &[PathBuf], permanent: bool, confirm: bool) {
     use windows::core::{BOOL, PCWSTR};
     use windows::Win32::UI::Shell::{
         SHFileOperationW, FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOCONFIRMMKDIR,
@@ -5694,15 +5779,21 @@ mod tests {
 
     #[test]
     fn desktop_hides_ini_dotfiles_and_hidden_system() {
-        assert!(desktop_entry_hidden("desktop.ini", 0));
-        assert!(desktop_entry_hidden("Desktop.INI", 0x20));
-        assert!(desktop_entry_hidden(".git", 0));
-        assert!(desktop_entry_hidden("notes.txt", 0x2));
-        assert!(desktop_entry_hidden("thumbs.db", 0x4));
-        assert!(desktop_entry_hidden("x.lnk", 0x6));
-        assert!(!desktop_entry_hidden("Chrome.lnk", 0x20));
-        assert!(!desktop_entry_hidden("desktop.ini.txt", 0));
-        assert!(!desktop_entry_hidden("Folder", 0x10));
+        assert!(desktop_entry_hidden("desktop.ini", 0, false));
+        assert!(desktop_entry_hidden("Desktop.INI", 0x20, false));
+        assert!(desktop_entry_hidden(".git", 0, false));
+        assert!(desktop_entry_hidden("notes.txt", 0x2, false));
+        assert!(desktop_entry_hidden("thumbs.db", 0x4, false));
+        assert!(desktop_entry_hidden("x.lnk", 0x6, false));
+        assert!(!desktop_entry_hidden("Chrome.lnk", 0x20, false));
+        assert!(!desktop_entry_hidden("desktop.ini.txt", 0, false));
+        assert!(!desktop_entry_hidden("Folder", 0x10, false));
+        // «Приховані елементи» on: Hidden and dot-files show, Hidden + System never.
+        assert!(!desktop_entry_hidden("notes.txt", 0x2, true));
+        assert!(!desktop_entry_hidden(".git", 0, true));
+        assert!(!desktop_entry_hidden("thumbs.db", 0x4, true));
+        assert!(desktop_entry_hidden("x.lnk", 0x6, true));
+        assert!(desktop_entry_hidden("desktop.ini", 0x20, true));
     }
 
     #[test]

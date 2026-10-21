@@ -127,6 +127,8 @@ function Test-Progman {
     return $found
 }
 
+# LiteShell keeps ShellHost.exe suspended (stock Quick Settings off); sihost restarts it fresh.
+Get-Process ShellHost -ErrorAction SilentlyContinue | Stop-Process -Force
 Get-Process explorer -ErrorAction SilentlyContinue | Stop-Process -Force
 Start-Sleep -Milliseconds 800
 

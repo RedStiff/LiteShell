@@ -496,7 +496,19 @@ pub fn runas(file: &str) {
     let _ = shell_execute("runas", file, None, "runas", SW_SHOWNORMAL.0, false);
 }
 
+/// Open a file / folder / URI. With `Settings::own_folder_windows`, a real folder opens in
+/// LiteShell's Files, not in an `explorer.exe` folder window: that window keeps the Explorer
+/// COM factory alive (150–250 MB, 60+ threads — docs/recycle-bin-own-estimate.md).
 pub fn shell_execute_open(file: &str) {
+    let path = std::path::Path::new(file);
+    if crate::files::own_folder_windows()
+        && !file.starts_with("shell:")
+        && !file.starts_with("::")
+        && path.is_dir()
+    {
+        crate::files::open_at(path.to_path_buf());
+        return;
+    }
     let _ = shell_execute("open", file, None, "open", SW_SHOWNORMAL.0, false);
 }
 

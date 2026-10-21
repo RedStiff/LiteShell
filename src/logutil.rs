@@ -15,10 +15,17 @@ pub fn icon_cache_dir() -> PathBuf {
     app_dir().join("icon_cache")
 }
 
+/// A log past this size is moved to `liteshell.old.log` at start (one old copy kept).
+const LOG_ROTATE_BYTES: u64 = 8 * 1024 * 1024;
+
 pub fn init() {
     let dir = app_dir();
     let _ = fs::create_dir_all(&dir);
     let _ = fs::create_dir_all(icon_cache_dir());
+    let log = dir.join(LOG_FILE_NAME);
+    if fs::metadata(&log).is_ok_and(|meta| meta.len() > LOG_ROTATE_BYTES) {
+        let _ = fs::rename(&log, dir.join("liteshell.old.log"));
+    }
     install_panic_hook();
     info("LiteShell starting");
 }
@@ -46,6 +53,33 @@ pub fn info(message: &str) {
 
 pub fn error(message: &str) {
     write_line("ERROR", message);
+}
+
+/// Log without touching the disk on this thread — a writer thread does it (the keyboard
+/// hook thread: file I/O there made Windows drop the hook, `LowLevelHooksTimeout`). The
+/// time stamp is taken here, so the line keeps its moment.
+pub fn info_async(message: String) {
+    use std::sync::mpsc::{channel, Sender};
+    use std::sync::{Mutex, OnceLock};
+    static WRITER: OnceLock<Mutex<Sender<String>>> = OnceLock::new();
+    let line = format!("{} [INFO] {message}", unix_millis());
+    let writer = WRITER.get_or_init(|| {
+        let (tx, rx) = channel::<String>();
+        let _ = std::thread::Builder::new()
+            .name("liteshell-log".into())
+            .spawn(move || {
+                let path = app_dir().join(LOG_FILE_NAME);
+                for line in rx {
+                    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) {
+                        let _ = writeln!(file, "{line}");
+                    }
+                }
+            });
+        Mutex::new(tx)
+    });
+    if let Ok(tx) = writer.lock() {
+        let _ = tx.send(line);
+    }
 }
 
 fn write_line(level: &str, message: &str) {

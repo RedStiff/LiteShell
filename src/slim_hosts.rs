@@ -1,7 +1,8 @@
 //! B5 — slim shell hosts via HKCU policies (no process kill, no binary delete).
 //! B5.1: Widgets / Feeds / Copilot (policy + AppBkgnd + soft-hide copilot.exe).
 //! B5.3: hide taskbar Search UI (SearchHost).
-//! B5.4: independence from ShellHost XAML tray — soft-hide surfaces, keep binary.
+//! B5.4: independence from ShellHost XAML tray — soft-hide surfaces, keep binary; the process
+//!       is suspended while LiteShell runs (stock Quick Settings / notification center off).
 //! B5.5: optional WSearch indexer slim (opt-in Setting; needs admin for service change).
 //! B5.6: Edge — StartupBoost / background mode / prelaunch off via HKCU policies +
 //!        soft-stop of background-only msedge (skipped while a visible Edge window exists).
@@ -9,7 +10,6 @@
 //! (policies return to "not configured"; user prefs return to OS defaults).
 
 use std::path::Path;
-use std::process::Stdio;
 
 use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, MAX_PATH, TRUE};
@@ -272,21 +272,65 @@ fn soft_stop_background_edge() {
         );
         return;
     }
-    // No visible Edge window was found, so /F cannot interrupt browsing;
+    // No visible Edge window was found, so stopping cannot interrupt browsing;
     // background-only processes have no HWND for a graceful close anyway.
-    let status = std::process::Command::new("taskkill")
-        .args(["/IM", "msedge.exe", "/T", "/F"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    match status {
-        Ok(s) if s.success() => logutil::info(
-            "slim_hosts: force-stopped background-only msedge (no visible window; policies prevent relaunch)",
-        ),
-        Ok(_) => logutil::info("slim_hosts: taskkill msedge reported no matching process (clean)"),
-        Err(err) => logutil::info(&format!("slim_hosts: taskkill msedge failed: {err}")),
+    // Off the UI thread, and no `taskkill /T`: building the process tree took ~35 s here,
+    // and the bar and the Win keys were dead for all of it at every start.
+    std::thread::spawn(|| {
+        let stopped = terminate_processes_named("msedge.exe");
+        if stopped > 0 {
+            logutil::info(&format!(
+                "slim_hosts: force-stopped {stopped} background-only msedge process(es) (no visible window; policies prevent relaunch)"
+            ));
+        } else {
+            logutil::info("slim_hosts: no background msedge running (clean)");
+        }
+    });
+}
+
+/// `TerminateProcess` every process with this exe name; how many went.
+fn terminate_processes_named(exe: &str) -> usize {
+    use windows::Win32::System::Threading::{TerminateProcess, PROCESS_TERMINATE};
+    let mut stopped = 0;
+    for pid in process_ids_named(exe) {
+        unsafe {
+            if let Ok(handle) = OpenProcess(PROCESS_TERMINATE, false, pid) {
+                if TerminateProcess(handle, 1).is_ok() {
+                    stopped += 1;
+                }
+                let _ = CloseHandle(handle);
+            }
+        }
     }
+    stopped
+}
+
+/// Pids of every process with this exe name (Toolhelp snapshot).
+fn process_ids_named(exe: &str) -> Vec<u32> {
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+    let mut pids = Vec::new();
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return pids;
+        };
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut more = Process32FirstW(snap, &mut entry).is_ok();
+        while more {
+            let end = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(0);
+            if String::from_utf16_lossy(&entry.szExeFile[..end]).eq_ignore_ascii_case(exe) {
+                pids.push(entry.th32ProcessID);
+            }
+            more = Process32NextW(snap, &mut entry).is_ok();
+        }
+        let _ = CloseHandle(snap);
+    }
+    pids
 }
 
 /// True when `exe` owns at least one visible top-level window.
@@ -320,8 +364,8 @@ unsafe extern "system" fn enum_visible_proc(hwnd: HWND, lparam: LPARAM) -> windo
     TRUE
 }
 
-/// B5.4 — LiteShell owns NotifyIcon UI (B2). Never TerminateProcess / rename ShellHost.exe
-/// (Quick Settings / XAML islands may still need the binary). Soft-hide visible
+/// B5.4 — LiteShell owns NotifyIcon UI (B2). Never rename ShellHost.exe; it is suspended
+/// while LiteShell runs and terminated (sihost restarts it) on release. Soft-hide visible
 /// ShellHost top-level windows; do **not** touch ShellExperienceHost.
 fn apply_shellhost_independence() {
     // Marker for our own diagnostics / future rollback tooling.
@@ -331,9 +375,68 @@ fn apply_shellhost_independence() {
         1,
     );
     let hidden = soft_hide_shellhost_windows();
+    let frozen = freeze_shellhost();
     logutil::info(&format!(
-        "slim_hosts: ShellHost/Copilot independence (B2 NIM); soft-hid {hidden} window(s); binary kept"
+        "slim_hosts: ShellHost/Copilot independence (B2 NIM); soft-hid {hidden} window(s), froze {frozen} ShellHost"
     ));
+}
+
+/// ShellHost pids LiteShell suspended (released — terminated — on exit).
+static FROZEN_SHELLHOST: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtSuspendProcess(process: windows::Win32::Foundation::HANDLE) -> i32;
+}
+
+/// Suspend every `ShellHost.exe` not yet suspended; how many were. ShellHost hosts the stock
+/// Quick Settings (`ControlCenterWindow`) and notification center and opens them on Win+A /
+/// Win+N whenever a key gets past LiteShell's hook (it does while a LiteShell window has the
+/// keyboard). Killing it is no use — sihost restarts it within a second; suspended, it stays
+/// alive and never opens anything. It has no keyboard hook, so typing is not slowed (checked:
+/// 20 keys in 3 ms). Its visible windows are hidden first so no frozen ghost is left on screen.
+pub fn freeze_shellhost() -> usize {
+    use windows::Win32::System::Threading::PROCESS_SUSPEND_RESUME;
+    let pids = process_ids_named("ShellHost.exe");
+    let mut frozen = FROZEN_SHELLHOST.lock().unwrap_or_else(|e| e.into_inner());
+    frozen.retain(|pid| pids.contains(pid));
+    let mut count = 0;
+    for pid in pids {
+        if frozen.contains(&pid) {
+            continue;
+        }
+        soft_hide_shellhost_windows();
+        unsafe {
+            if let Ok(handle) = OpenProcess(PROCESS_SUSPEND_RESUME, false, pid) {
+                if NtSuspendProcess(handle) >= 0 {
+                    frozen.push(pid);
+                    count += 1;
+                }
+                let _ = CloseHandle(handle);
+            }
+        }
+    }
+    count
+}
+
+/// Give the stock surfaces back: terminate the suspended ShellHost (resuming it would replay
+/// the Win+A / Win+N it queued while frozen); sihost starts a fresh one. LiteShell exit and
+/// Explorer restore.
+pub fn release_shellhost() {
+    let pids = std::mem::take(&mut *FROZEN_SHELLHOST.lock().unwrap_or_else(|e| e.into_inner()));
+    if pids.is_empty() {
+        return;
+    }
+    use windows::Win32::System::Threading::{TerminateProcess, PROCESS_TERMINATE};
+    for pid in &pids {
+        unsafe {
+            if let Ok(handle) = OpenProcess(PROCESS_TERMINATE, false, *pid) {
+                let _ = TerminateProcess(handle, 1);
+                let _ = CloseHandle(handle);
+            }
+        }
+    }
+    logutil::info(&format!("slim_hosts: released {} frozen ShellHost (sihost restarts it)", pids.len()));
 }
 
 /// Re-hide ShellHost surfaces that reappeared (safe on the UI reconcile tick).
@@ -455,6 +558,7 @@ pub fn restore_indexer() {
 /// One-shot revert for Explorer shell restore: declutter policies + indexer
 /// (only when the opt-in marker was set). Never deletes binaries.
 pub fn restore_all_for_explorer() {
+    release_shellhost();
     restore_declutter();
     if read_dword(w!("Software\\LiteShell\\SlimHosts"), w!("IndexerSlim")).is_some() {
         restore_indexer();

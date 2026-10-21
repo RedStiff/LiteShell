@@ -223,7 +223,20 @@ pub fn get_files() -> Option<(Vec<PathBuf>, bool)> {
     if !ensure_ole() {
         return None;
     }
-    let data = unsafe { OleGetClipboard() }.ok()?;
+    // A clipboard manager (Windows clipboard history, PowerToys) opens the clipboard on
+    // every change: for a moment it cannot be opened here (CLIPBRD_E_CANT_OPEN). Retry.
+    let mut data = None;
+    for attempt in 0..8 {
+        match unsafe { OleGetClipboard() } {
+            Ok(got) => {
+                data = Some(got);
+                break;
+            }
+            Err(_) if attempt < 7 => std::thread::sleep(std::time::Duration::from_millis(15)),
+            Err(_) => {}
+        }
+    }
+    let data = data?;
     let paths = hdrop_paths(&data);
     if paths.is_empty() {
         return None;
@@ -291,7 +304,9 @@ mod tests {
         }
         let before = sequence();
         clear();
-        assert!(get_files().is_none());
+        // Another program (a clipboard manager) may own the clipboard right after — what
+        // matters is that our files are gone.
+        assert!(get_files().is_none_or(|(got, _)| got != paths));
         assert_ne!(sequence(), before);
         let _ = std::fs::remove_dir_all(&dir);
     }

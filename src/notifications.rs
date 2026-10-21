@@ -23,6 +23,8 @@ pub enum AccessKind {
 pub struct ToastEntry {
     pub id: u32,
     pub app: String,
+    /// The sender (`shell:AppsFolder\<aumid>` starts it); may be empty.
+    pub aumid: String,
     pub body: String,
     pub when_label: String,
 }
@@ -57,6 +59,152 @@ pub fn list_toasts() -> ToastSnapshot {
 
 /// Result of a dismiss / clear. `Denied` = the listener refused removal (unpackaged
 /// apps without notification-listener access) — UI greys out × / Clear with a reason.
+/// A toast that just arrived, for LiteShell's own pop-up (`watch`).
+#[derive(Clone, Debug)]
+pub struct NewToast {
+    pub id: u32,
+    pub app: String,
+    /// The sender (`shell:AppsFolder\<aumid>` starts it); may be empty.
+    pub aumid: String,
+    /// The first text line.
+    pub title: String,
+    /// The other lines.
+    pub text: String,
+}
+
+/// How often the history is compared for new toasts. `NotificationChanged` is not raised
+/// for an unpackaged listener, so it is polled.
+const WATCH_MS: u64 = 2000;
+
+/// Pop up toasts as they arrive. In sole-shell nobody draws them — `ShellExperienceHost`
+/// does not run (checked: toasts land in the history, nothing shows) — so LiteShell
+/// watches the history and shows the new ones itself. Toasts already there at start, and
+/// those Windows would not show as a banner (notifications off, the app's banners off),
+/// do not pop up.
+pub fn watch(on_new: impl Fn(NewToast) + Send + 'static) {
+    let spawned = std::thread::Builder::new()
+        .name("liteshell-toasts".into())
+        .spawn(move || {
+            let _ = unsafe {
+                windows::Win32::System::Com::CoInitializeEx(
+                    None,
+                    windows::Win32::System::Com::COINIT_MULTITHREADED,
+                )
+            };
+            let mut seen: Option<std::collections::HashSet<u32>> = None;
+            loop {
+                if let Some(current) = current_toasts() {
+                    if let Some(old) = &seen {
+                        for (id, notif) in &current {
+                            if old.contains(id) {
+                                continue;
+                            }
+                            let Some(toast) = new_toast(notif) else {
+                                continue;
+                            };
+                            if banners_allowed(&toast.aumid) {
+                                logutil::info(&format!(
+                                    "notifications: new toast id={} from {}",
+                                    toast.id, toast.app
+                                ));
+                                on_new(toast);
+                            }
+                        }
+                    }
+                    seen = Some(current.iter().map(|(id, _)| *id).collect());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(WATCH_MS));
+            }
+        });
+    if let Err(err) = spawned {
+        logutil::error(&format!("notifications: watch thread failed: {err}"));
+    }
+}
+
+/// The toasts in the history now; `None` when the listener is not allowed / not there
+/// (never prompts — the first open of the notification list does).
+fn current_toasts() -> Option<Vec<(u32, UserNotification)>> {
+    let listener = UserNotificationListener::Current().ok()?;
+    if listener.GetAccessStatus().ok()? != UserNotificationListenerAccessStatus::Allowed {
+        return None;
+    }
+    let view = listener
+        .GetNotificationsAsync(NotificationKinds::Toast)
+        .ok()?
+        .get()
+        .ok()?;
+    let size = view.Size().unwrap_or(0);
+    let mut out = Vec::with_capacity(size as usize);
+    for index in 0..size {
+        if let Ok(notif) = view.GetAt(index) {
+            if let Ok(id) = notif.Id() {
+                out.push((id, notif));
+            }
+        }
+    }
+    Some(out)
+}
+
+fn new_toast(notif: &UserNotification) -> Option<NewToast> {
+    let entry = entry_from_notification(notif)?;
+    let aumid = entry.aumid.clone();
+    let mut lines = entry.body.split(" — ");
+    let title = lines.next().unwrap_or_default().to_string();
+    let text = lines.collect::<Vec<_>>().join("\n");
+    Some(NewToast {
+        id: entry.id,
+        app: entry.app,
+        aumid,
+        title,
+        text,
+    })
+}
+
+/// Start the program a toast came from (`shell:AppsFolder\<aumid>`) — what clicking the
+/// banner does, short of the toast's own arguments (the listener does not give them).
+pub fn launch_sender(aumid: &str) {
+    if aumid.is_empty() {
+        return;
+    }
+    let target = format!(r"shell:AppsFolder\{aumid}");
+    logutil::info(&format!("notifications: start sender {aumid}"));
+    crate::taskbar::shell_execute_open(&target);
+}
+
+/// Windows' own switches for banners: all notifications off
+/// (`NOC_GLOBAL_SETTING_TOASTS_ENABLED` = 0), the app off (`Enabled` = 0) or its banners off
+/// (`ShowBanner` = 0) under `Notifications\Settings\<aumid>`.
+fn banners_allowed(aumid: &str) -> bool {
+    const SETTINGS: &str = r"Software\Microsoft\Windows\CurrentVersion\Notifications\Settings";
+    if read_dword(SETTINGS, "NOC_GLOBAL_SETTING_TOASTS_ENABLED") == Some(0) {
+        return false;
+    }
+    if aumid.is_empty() {
+        return true;
+    }
+    let app = format!(r"{SETTINGS}\{aumid}");
+    read_dword(&app, "Enabled") != Some(0) && read_dword(&app, "ShowBanner") != Some(0)
+}
+
+fn read_dword(key: &str, value: &str) -> Option<u32> {
+    use windows::core::HSTRING;
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+    let mut data = 0u32;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    let rc = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            &HSTRING::from(key),
+            &HSTRING::from(value),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut data as *mut u32 as *mut _),
+            Some(&mut size),
+        )
+    };
+    rc.is_ok().then_some(data)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RemoveOutcome {
     Done,
@@ -195,6 +343,12 @@ fn entry_from_notification(notif: &UserNotification) -> Option<ToastEntry> {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "App".into());
     let body = toast_body(notif).unwrap_or_default();
+    let aumid = notif
+        .AppInfo()
+        .ok()
+        .and_then(|info| info.AppUserModelId().ok())
+        .map(|h| h.to_string())
+        .unwrap_or_default();
     let when_label = notif
         .CreationTime()
         .ok()
@@ -203,6 +357,7 @@ fn entry_from_notification(notif: &UserNotification) -> Option<ToastEntry> {
     Some(ToastEntry {
         id,
         app,
+        aumid,
         body,
         when_label,
     })

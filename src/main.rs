@@ -4,6 +4,7 @@ mod app_icon;
 mod appbar_host;
 mod attention;
 mod audio;
+mod clip_history;
 mod bar_logic;
 mod browser;
 mod catalog;

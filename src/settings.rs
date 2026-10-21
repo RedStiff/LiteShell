@@ -129,6 +129,14 @@ pub struct Settings {
     pub show_task_view: bool,
     #[serde(default = "default_true")]
     pub show_search: bool,
+    /// «Не турбувати»: new toasts go to the history (calendar) without popping up.
+    #[serde(default)]
+    pub toasts_quiet: bool,
+    /// Folders (desktop, Start, pins, «Цей ПК») open in LiteShell's Files instead of an
+    /// `explorer.exe` window. Off until Files is ready for everyday work (several windows,
+    /// icons, columns); the saving is in docs/recycle-bin-own-estimate.md.
+    #[serde(default)]
+    pub own_folder_windows: bool,
     #[serde(default)]
     pub auto_hide: bool,
     #[serde(default)]
@@ -213,6 +221,8 @@ impl Default for Settings {
             show_desktop: true,
             show_task_view: true,
             show_search: true,
+            toasts_quiet: false,
+            own_folder_windows: false,
             auto_hide: false,
             combine_buttons: CombineButtons::Never,
             show_on_all_displays: false,

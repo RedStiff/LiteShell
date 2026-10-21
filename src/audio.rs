@@ -24,6 +24,9 @@ impl Default for VolumeState {
     }
 }
 
+/// The last probe failure, so a lasting one is logged once.
+static LAST_PROBE_ERROR: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
 pub fn probe() -> VolumeState {
     match with_endpoint(|volume| unsafe {
         let scalar = volume.GetMasterVolumeLevelScalar().unwrap_or(0.0);
@@ -34,9 +37,23 @@ pub fn probe() -> VolumeState {
             error: None,
         })
     }) {
-        Ok(state) => state,
+        Ok(state) => {
+            if let Ok(mut last) = LAST_PROBE_ERROR.lock() {
+                if last.take().is_some() {
+                    logutil::info("audio probe: endpoint back");
+                }
+            }
+            state
+        }
         Err(err) => {
-            logutil::info(&format!("audio probe: {err}"));
+            // Logged when it changes: with no output device the probe fails on every
+            // status refresh (~20 thousand log lines).
+            if let Ok(mut last) = LAST_PROBE_ERROR.lock() {
+                if last.as_deref() != Some(err.as_str()) {
+                    logutil::info(&format!("audio probe: {err}"));
+                    *last = Some(err.clone());
+                }
+            }
             VolumeState {
                 percent: 0,
                 muted: false,
