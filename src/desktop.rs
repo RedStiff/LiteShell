@@ -38,8 +38,8 @@ use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
-    VK_A, VK_C, VK_CONTROL, VK_DELETE, VK_ESCAPE, VK_F2, VK_F5, VK_MENU, VK_N, VK_RETURN,
-    VK_SHIFT, VK_V, VK_X,
+    VK_A, VK_C, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F2, VK_F4, VK_F5, VK_HOME,
+    VK_LEFT, VK_MENU, VK_N, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_UP, VK_V, VK_X,
 };
 use windows::Win32::UI::Shell::{
     DragAcceptFiles, DragFinish, DragQueryFileW, DragQueryPoint, FOLDERID_Desktop, HDROP,
@@ -61,8 +61,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_COMMAND, WM_DESTROY, WM_DISPLAYCHANGE, WM_DROPFILES,
     WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
     WM_APP, WM_CLIPBOARDUPDATE, WM_CONTEXTMENU, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP,
-    WM_SETTINGCHANGE, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSW,
-    WS_EX_ACCEPTFILES, WS_EX_TOOLWINDOW, WS_POPUP,
+    WM_CHAR, WM_CLOSE, WM_DEVICECHANGE, WM_SETTINGCHANGE, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSW,
+    WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 use crate::chrome;
@@ -189,6 +189,8 @@ const CMD_SORT_TYPE: u32 = CMD_PIN + 2;
 const CMD_SORT_DATE: u32 = CMD_PIN + 3;
 /// View → Show desktop icons (J2).
 const CMD_SHOW_ICONS: u32 = CMD_PIN + 4;
+/// LiteShell's «Відкрити за допомогою…» (`open_with.rs`) — the system one is dead.
+const CMD_OPEN_WITH: u32 = CMD_PIN + 5;
 
 /// One-shot desktop pack order (J2). Namespace icons always stay first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -334,6 +336,12 @@ struct DesktopState {
     selected: HashSet<PathBuf>,
     /// Icon clicked last — the one F2 renames in a multi-selection.
     focused: Option<PathBuf>,
+    /// Fixed end of a Shift+click / Shift+arrow range (the other end is `focused`).
+    anchor: Option<PathBuf>,
+    /// The keyboard moved the focus: draw its focus frame until the next click.
+    keyboard_cues: bool,
+    /// Letters typed for type-ahead and when the last one came.
+    type_ahead: Option<(String, Instant)>,
     /// Icons put on the clipboard by Ctrl+X — drawn ghosted until the clipboard changes.
     cut: HashSet<PathBuf>,
     /// `GetClipboardSequenceNumber` right after the Cut; any other value ends the ghosting.
@@ -343,6 +351,9 @@ struct DesktopState {
     /// `TrackMouseEvent(TME_LEAVE)` armed so we get `WM_MOUSELEAVE`.
     tracking_leave: bool,
     drag: Option<DragState>,
+    /// The icon drag after it left for another program (`desktop_dragdrop::drag_out`): its
+    /// icons back on their origins, kept for a drop back onto the wallpaper (`self_drop`).
+    ole_drag: Option<DragState>,
     band: Option<RubberBand>,
     last_setting_refresh: Option<Instant>,
     /// Extra inset beyond SPI work area: bar HWND expands inward by this many px (wave).
@@ -469,11 +480,15 @@ fn state() -> &'static Mutex<DesktopState> {
             },
             selected: HashSet::new(),
             focused: None,
+            anchor: None,
+            keyboard_cues: false,
+            type_ahead: None,
             cut: HashSet::new(),
             cut_seq: 0,
             hovered: None,
             tracking_leave: false,
             drag: None,
+            ole_drag: None,
             band: None,
             last_setting_refresh: None,
             bar_edge: BarEdge::Bottom,
@@ -1090,7 +1105,7 @@ fn ensure_surface() {
 
         // Shell desktop: must accept activation for clicks. TOOLWINDOW hides from Alt-Tab.
         let created = CreateWindowExW(
-            WS_EX_TOOLWINDOW | WS_EX_ACCEPTFILES,
+            WS_EX_TOOLWINDOW,
             CLASS,
             w!("LiteShell Desktop"),
             WS_POPUP,
@@ -1106,8 +1121,11 @@ fn ensure_surface() {
         match created {
             Ok(hwnd) if !hwnd.0.is_null() => {
                 DESKTOP_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
-                // C2.4: accept Explorer / app file drops onto the wallpaper surface.
-                DragAcceptFiles(hwnd, true);
+                // C2.4: accept Explorer / app file drops onto the wallpaper surface — the
+                // shell's own drop targets through OLE; `WM_DROPFILES` only if that fails.
+                if !crate::desktop_dragdrop::register(hwnd) {
+                    DragAcceptFiles(hwnd, true);
+                }
                 // WM_CLIPBOARDUPDATE ends the ghosting of cut icons.
                 let _ = AddClipboardFormatListener(hwnd);
                 pin_desktop_zorder(hwnd);
@@ -2628,6 +2646,19 @@ unsafe extern "system" fn desktop_wndproc(
             }
             LRESULT(0)
         }
+        WM_SYSKEYDOWN if wparam.0 == VK_F4.0 as usize && alt_held() => {
+            // Alt+F4 on the desktop: the power menu, as Explorer — never a close of it.
+            if !key_repeat(lparam) {
+                show_power_menu(hwnd);
+            }
+            LRESULT(0)
+        }
+        // The desktop surface is never closed (DefWindowProc would destroy it).
+        WM_CLOSE => LRESULT(0),
+        WM_DEVICECHANGE => {
+            on_device_change(wparam, lparam);
+            LRESULT(1)
+        }
         WM_SYSKEYDOWN if wparam.0 == VK_RETURN.0 as usize && alt_held() => {
             // Alt+Enter — Properties of the focused filesystem icon.
             if !key_repeat(lparam) {
@@ -2637,6 +2668,27 @@ unsafe extern "system" fn desktop_wndproc(
         }
         WM_KEYDOWN if wparam.0 == VK_ESCAPE.0 as usize => {
             clear_selection(hwnd);
+            LRESULT(0)
+        }
+        WM_KEYDOWN if nav_key(wparam.0).is_some() => {
+            // Arrows / Home / End move the focus; Shift extends a range from the anchor,
+            // Ctrl moves the focus alone (Ctrl+Space then toggles it), as in Explorer.
+            if let Some(key) = nav_key(wparam.0) {
+                keyboard_nav(hwnd, key, shift_held(), ctrl_held());
+            }
+            LRESULT(0)
+        }
+        WM_KEYDOWN if wparam.0 == VK_SPACE.0 as usize && ctrl_held() => {
+            toggle_focused_selection(hwnd);
+            LRESULT(0)
+        }
+        WM_CHAR => {
+            // Type-ahead: letters select the icon whose name starts with them.
+            if let Some(ch) = char::from_u32(wparam.0 as u32) {
+                if !ch.is_control() && !ctrl_held() {
+                    type_ahead(hwnd, ch);
+                }
+            }
             LRESULT(0)
         }
         WM_KEYDOWN if wparam.0 == VK_F5.0 as usize => {
@@ -2693,6 +2745,7 @@ unsafe extern "system" fn desktop_wndproc(
             LRESULT(0)
         }
         WM_DESTROY => {
+            crate::desktop_dragdrop::revoke(hwnd);
             drop_paint_cache();
             deregister_shell_notify();
             if DESKTOP_HWND.load(Ordering::Relaxed) == hwnd.0 as isize {
@@ -2810,6 +2863,216 @@ fn clear_selection(hwnd: HWND) {
     }
 }
 
+/// A key that moves the keyboard focus between icons.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NavKey {
+    Left,
+    Right,
+    Up,
+    Down,
+    Home,
+    End,
+}
+
+fn nav_key(vk: usize) -> Option<NavKey> {
+    let vk = vk as u16;
+    Some(match vk {
+        v if v == VK_LEFT.0 => NavKey::Left,
+        v if v == VK_RIGHT.0 => NavKey::Right,
+        v if v == VK_UP.0 => NavKey::Up,
+        v if v == VK_DOWN.0 => NavKey::Down,
+        v if v == VK_HOME.0 => NavKey::Home,
+        v if v == VK_END.0 => NavKey::End,
+        _ => return None,
+    })
+}
+
+/// Indices of `cells` (icon top-lefts) in the desktop's reading order: down the first
+/// column, then the next — how Explorer counts desktop icons. A free-placed icon belongs
+/// to the column its left edge lies in.
+fn reading_order(cells: &[(i32, i32)], cell_w: i32) -> Vec<usize> {
+    let w = cell_w.max(1);
+    let mut order: Vec<usize> = (0..cells.len()).collect();
+    order.sort_by_key(|&i| (cells[i].0.div_euclid(w), cells[i].1, cells[i].0));
+    order
+}
+
+/// Where `key` moves the focus from icon `from`: the nearest icon that way, within 2:1 of
+/// the key's axis (an arrow at the end of a column stops, it does not jump to a neighbour
+/// diagonally). Home / End = first / last in reading order; no focus yet = the first.
+fn nav_target(cells: &[(i32, i32)], cell_w: i32, from: Option<usize>, key: NavKey) -> Option<usize> {
+    let order = reading_order(cells, cell_w);
+    let Some(from) = from.filter(|&i| i < cells.len()) else {
+        return order.first().copied();
+    };
+    let (dx, dy) = match key {
+        NavKey::Home => return order.first().copied(),
+        NavKey::End => return order.last().copied(),
+        NavKey::Left => (-1, 0),
+        NavKey::Right => (1, 0),
+        NavKey::Up => (0, -1),
+        NavKey::Down => (0, 1),
+    };
+    let (fx, fy) = cells[from];
+    cells
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| i != from)
+        .filter_map(|(i, &(x, y))| {
+            let (rx, ry) = (x - fx, y - fy);
+            let along = rx * dx + ry * dy;
+            let across = (rx * dy - ry * dx).abs();
+            (along > 0 && 2 * across <= along).then_some((along + 2 * across, i))
+        })
+        .min()
+        .map(|(_, i)| i)
+        .or(Some(from))
+}
+
+/// Icons from `a` to `b` (inclusive, either way round) in reading order.
+fn reading_range(order: &[usize], a: usize, b: usize) -> Vec<usize> {
+    let pa = order.iter().position(|&i| i == a);
+    let pb = order.iter().position(|&i| i == b);
+    match (pa, pb) {
+        (Some(pa), Some(pb)) => order[pa.min(pb)..=pa.max(pb)].to_vec(),
+        _ => vec![b],
+    }
+}
+
+/// Type-ahead: the icon (index into `names`, given in reading order) for `query`. One
+/// letter typed over and over cycles through the names starting with it, from the one
+/// after `current`; a longer query is searched from `current` itself, so typing on keeps
+/// the match. Case-insensitive; wraps.
+fn type_ahead_match(names: &[String], query: &str, current: Option<usize>) -> Option<usize> {
+    let query = query.to_lowercase();
+    let first = query.chars().next()?;
+    let repeated = query.chars().all(|c| c == first);
+    let (needle, skip) = if repeated {
+        (first.to_string(), 1)
+    } else {
+        (query.clone(), 0)
+    };
+    let n = names.len();
+    let start = current.map_or(0, |c| (c + skip) % n.max(1));
+    (0..n)
+        .map(|k| (start + k) % n)
+        .find(|&i| names[i].to_lowercase().starts_with(&needle))
+}
+
+/// Icon top-lefts and paths in `items` order (what the navigation helpers index).
+fn nav_cells(guard: &DesktopState) -> (Vec<(i32, i32)>, Vec<PathBuf>) {
+    guard
+        .items
+        .iter()
+        .map(|item| (item_position(guard, item), item.path.clone()))
+        .unzip()
+}
+
+fn keyboard_nav(hwnd: HWND, key: NavKey, shift: bool, ctrl: bool) {
+    if let Ok(mut guard) = state().lock() {
+        if !guard.show_desktop_icons || guard.items.is_empty() {
+            return;
+        }
+        let (cells, paths) = nav_cells(&guard);
+        let cell_w = guard.metrics.cell_w;
+        let from = guard
+            .focused
+            .as_ref()
+            .and_then(|f| paths.iter().position(|p| p == f));
+        let Some(to) = nav_target(&cells, cell_w, from, key) else {
+            return;
+        };
+        let target = paths[to].clone();
+        if shift {
+            let anchor = guard
+                .anchor
+                .as_ref()
+                .and_then(|a| paths.iter().position(|p| p == a))
+                .or(from)
+                .unwrap_or(to);
+            guard.anchor = Some(paths[anchor].clone());
+            let order = reading_order(&cells, cell_w);
+            let range: HashSet<PathBuf> = reading_range(&order, anchor, to)
+                .into_iter()
+                .map(|i| paths[i].clone())
+                .collect();
+            if ctrl {
+                guard.selected.extend(range);
+            } else {
+                guard.selected = range;
+            }
+        } else if !ctrl {
+            guard.selected.clear();
+            guard.selected.insert(target.clone());
+            guard.anchor = Some(target.clone());
+        }
+        guard.focused = Some(target);
+        guard.keyboard_cues = true;
+    }
+    unsafe {
+        let _ = InvalidateRect(Some(hwnd), None, false);
+    }
+}
+
+/// Ctrl+Space — toggle the focused icon in the selection.
+fn toggle_focused_selection(hwnd: HWND) {
+    if let Ok(mut guard) = state().lock() {
+        let Some(path) = guard.focused.clone() else {
+            return;
+        };
+        if !guard.selected.remove(&path) {
+            guard.selected.insert(path.clone());
+        }
+        guard.anchor = Some(path);
+        guard.keyboard_cues = true;
+    }
+    unsafe {
+        let _ = InvalidateRect(Some(hwnd), None, false);
+    }
+}
+
+/// Pause after which typing starts a new type-ahead query.
+const TYPE_AHEAD_RESET: Duration = Duration::from_millis(1000);
+
+fn type_ahead(hwnd: HWND, ch: char) {
+    if let Ok(mut guard) = state().lock() {
+        if !guard.show_desktop_icons || guard.items.is_empty() {
+            return;
+        }
+        let mut query = match guard.type_ahead.take() {
+            Some((query, at)) if at.elapsed() < TYPE_AHEAD_RESET => query,
+            _ => String::new(),
+        };
+        // A space only counts inside a name, never as the first letter.
+        if query.is_empty() && ch == ' ' {
+            return;
+        }
+        query.push(ch);
+        let (cells, paths) = nav_cells(&guard);
+        let order = reading_order(&cells, guard.metrics.cell_w);
+        let names: Vec<String> = order
+            .iter()
+            .map(|&i| display_label(&guard.items[i]))
+            .collect();
+        let current = guard
+            .focused
+            .as_ref()
+            .and_then(|f| order.iter().position(|&i| &paths[i] == f));
+        if let Some(hit) = type_ahead_match(&names, &query, current) {
+            let path = paths[order[hit]].clone();
+            guard.selected.clear();
+            guard.selected.insert(path.clone());
+            guard.anchor = Some(path.clone());
+            guard.focused = Some(path);
+            guard.keyboard_cues = true;
+        }
+        guard.type_ahead = Some((query, Instant::now()));
+    }
+    unsafe {
+        let _ = InvalidateRect(Some(hwnd), None, false);
+    }
+}
+
 fn open_selection() {
     let items: Vec<DesktopItem> = state()
         .lock()
@@ -2878,18 +3141,45 @@ fn on_lbutton_down(hwnd: HWND, x: i32, y: i32) {
     }
     let hit = item_at(x, y);
     let ctrl = ctrl_held();
+    let shift = shift_held();
     if let Ok(mut guard) = state().lock() {
         guard.band = None;
+        guard.keyboard_cues = false;
         match hit {
             Some(item) => {
                 let path = item.path.clone();
-                if ctrl {
+                if shift {
+                    // Shift+click — the range from the anchor (Ctrl+Shift adds it).
+                    let (cells, paths) = nav_cells(&guard);
+                    let to = paths.iter().position(|p| p == &path);
+                    let anchor = guard
+                        .anchor
+                        .as_ref()
+                        .or(guard.focused.as_ref())
+                        .and_then(|a| paths.iter().position(|p| p == a));
+                    if let Some(to) = to {
+                        let anchor = anchor.unwrap_or(to);
+                        let order = reading_order(&cells, guard.metrics.cell_w);
+                        let range: HashSet<PathBuf> = reading_range(&order, anchor, to)
+                            .into_iter()
+                            .map(|i| paths[i].clone())
+                            .collect();
+                        guard.anchor = Some(paths[anchor].clone());
+                        if ctrl {
+                            guard.selected.extend(range);
+                        } else {
+                            guard.selected = range;
+                        }
+                    }
+                } else if ctrl {
                     if !guard.selected.remove(&path) {
                         guard.selected.insert(path.clone());
                     }
+                    guard.anchor = Some(path.clone());
                 } else if !guard.selected.contains(&path) {
                     guard.selected.clear();
                     guard.selected.insert(path.clone());
+                    guard.anchor = Some(path.clone());
                 }
                 guard.focused = Some(path.clone());
                 let (ix, iy) = item_position(&guard, &item);
@@ -2955,6 +3245,20 @@ fn ensure_mouse_leave_track(hwnd: HWND) {
 }
 
 fn on_mouse_move(hwnd: HWND, x: i32, y: i32) {
+    // An icon drag that reaches another program's window becomes a shell drag. Hit-tested
+    // outside the state lock: `WindowFromPoint` may ask our own bar (same thread).
+    let dragging = state()
+        .lock()
+        .is_ok_and(|guard| guard.drag.as_ref().is_some_and(|drag| drag.moved));
+    if dragging && over_foreign_window(hwnd, x, y) && begin_drag_out(hwnd) {
+        return;
+    }
+    // Folder / program / Recycle Bin icon the drag would drop into — outlined.
+    let drop_item = if dragging {
+        drag_drop_item(hwnd, x, y)
+    } else {
+        None
+    };
     let mut dirty = false;
     if let Ok(mut guard) = state().lock() {
         if let Some(band) = guard.band.as_mut() {
@@ -2999,7 +3303,7 @@ fn on_mouse_move(hwnd: HWND, x: i32, y: i32) {
                     guard.grid(),
                 )
             };
-            let _ = guard.hovered.take();
+            guard.hovered = drop_item;
             for (key, (ox, oy)) in origins {
                 let pos = clamp_pos((ox + dx, oy + dy), &grid);
                 guard.positions.insert(key, pos);
@@ -3026,11 +3330,25 @@ fn on_lbutton_up(hwnd: HWND, x: i32, y: i32) {
     }
     // Before the state lock: the bar lives on the UI thread, which reads this state too.
     let over_bar = cursor_over_liteshell_bar();
+    // A folder / program / archive icon under the cursor takes the files (the Recycle Bin
+    // keeps its own silent path below). Bound before the lock: it is a shell call.
+    let drop_item = if over_bar {
+        None
+    } else {
+        drag_drop_item(hwnd, x, y).filter(|path| {
+            !path.to_string_lossy().eq_ignore_ascii_case(SHELL_RECYCLE_BIN)
+        })
+    };
     let mut save = false;
     let mut dropped_on_bar: Vec<String> = Vec::new();
     let mut dropped_on_bin: Vec<PathBuf> = Vec::new();
+    let mut dropped_into: Vec<PathBuf> = Vec::new();
     if let Ok(mut guard) = state().lock() {
         guard.band = None;
+        // The drop-target outline of the drag.
+        if guard.drag.as_ref().is_some_and(|drag| drag.moved) {
+            let _ = guard.hovered.take();
+        }
         let mut moved = HashSet::new();
         if let Some(drag) = guard.drag.take() {
             // «Кошик» under the cursor — unless it is one of the dragged icons itself.
@@ -3061,6 +3379,16 @@ fn on_lbutton_up(hwnd: HWND, x: i32, y: i32) {
                         dropped_on_bin.push(path);
                     }
                 }
+            } else if drag.moved && drop_item.is_some() {
+                // Into a folder / program: the icons go back; the moved files vanish from
+                // the desktop through the shell notify.
+                for (key, origin) in drag.origins {
+                    let path = PathBuf::from(&key);
+                    guard.positions.insert(key, origin);
+                    if !is_shell_namespace_path(&path) {
+                        dropped_into.push(path);
+                    }
+                }
             } else if drag.moved && over_bar {
                 // I3: a drop on the bar pins — the icons go back where they were.
                 for (key, origin) in drag.origins {
@@ -3083,6 +3411,21 @@ fn on_lbutton_up(hwnd: HWND, x: i32, y: i32) {
             persist_layout(&guard);
         }
     }
+    if let (Some(item), false) = (drop_item.as_ref(), dropped_into.is_empty()) {
+        let mut pt = POINT { x, y };
+        unsafe {
+            let _ = windows::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut pt);
+            let _ = InvalidateRect(Some(hwnd), None, false);
+            let _ = UpdateWindow(hwnd);
+        }
+        let effect = crate::desktop_dragdrop::drop_on_item(hwnd, &dropped_into, item, pt);
+        logutil::info(&format!(
+            "desktop dragdrop: {} item(s) into {} effect={:?}",
+            dropped_into.len(),
+            item.display(),
+            effect.map(|e| e.0)
+        ));
+    }
     for path in dropped_on_bar {
         if pinnable_path(Path::new(&path)) {
             logutil::info(&format!("desktop I3: pin from desktop drag {path}"));
@@ -3101,6 +3444,174 @@ fn on_lbutton_up(hwnd: HWND, x: i32, y: i32) {
     }
     unsafe {
         let _ = InvalidateRect(Some(hwnd), None, false);
+    }
+}
+
+/// Client point `(x, y)` lies over a window of another process (not the desktop, not the
+/// LiteShell bar or popouts — those keep the in-desktop drag: pin on the bar, I3).
+fn over_foreign_window(hwnd: HWND, x: i32, y: i32) -> bool {
+    use windows::Win32::Graphics::Gdi::ClientToScreen;
+    use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor};
+    let mut pt = POINT { x, y };
+    unsafe {
+        let _ = ClientToScreen(hwnd, &mut pt);
+        let target = WindowFromPoint(pt);
+        if target.0.is_null() {
+            return false;
+        }
+        let root = GetAncestor(target, GA_ROOT);
+        let root = if root.0.is_null() { target } else { root };
+        root != hwnd && window_pid(root) != GetCurrentProcessId()
+    }
+}
+
+/// Hand the running icon drag to OLE (`SHDoDragDrop`): the icons go back to their origins,
+/// the files travel as a shell data object. Blocks until the drop. `false` = nothing to
+/// drag out (only namespace icons) — the in-desktop drag goes on.
+fn begin_drag_out(hwnd: HWND) -> bool {
+    let paths: Vec<PathBuf> = {
+        let Ok(mut guard) = state().lock() else {
+            return false;
+        };
+        let Some(drag) = guard.drag.as_ref() else {
+            return false;
+        };
+        let paths: Vec<PathBuf> = drag
+            .origins
+            .keys()
+            .map(PathBuf::from)
+            .filter(|p| !is_shell_namespace_path(p))
+            .collect();
+        if paths.is_empty() {
+            return false;
+        }
+        let Some(drag) = guard.drag.take() else {
+            return false;
+        };
+        for (key, origin) in &drag.origins {
+            guard.positions.insert(key.clone(), *origin);
+        }
+        let _ = guard.hovered.take();
+        guard.ole_drag = Some(drag);
+        paths
+    };
+    unsafe {
+        let _ = ReleaseCapture();
+        let _ = InvalidateRect(Some(hwnd), None, false);
+        let _ = UpdateWindow(hwnd);
+    }
+    logutil::info(&format!(
+        "desktop dragdrop: drag out — {} item(s)",
+        paths.len()
+    ));
+    let effect = crate::desktop_dragdrop::drag_out(hwnd, &paths);
+    if let Ok(mut guard) = state().lock() {
+        guard.ole_drag = None;
+    }
+    // A move shows up through the shell notify; a link / copy leaves the icons as they are.
+    logutil::info(&format!(
+        "desktop dragdrop: drag out done effect={:?}",
+        effect.map(|e| e.0)
+    ));
+    unsafe {
+        let _ = InvalidateRect(Some(hwnd), None, false);
+    }
+    true
+}
+
+/// What a drag over client point `(x, y)` would drop on. An icon of our own running drag
+/// is not a target for itself.
+pub(crate) fn drop_spot_at(x: i32, y: i32) -> crate::desktop_dragdrop::DropSpot {
+    use crate::desktop_dragdrop::DropSpot;
+    let Ok(guard) = state().lock() else {
+        return DropSpot::Background;
+    };
+    if !guard.show_desktop_icons {
+        return DropSpot::Background;
+    }
+    // The dragged icons follow the cursor (in-desktop drag) or wait on their origins (shell
+    // drag): look under them, topmost first.
+    let dragged = guard.drag.as_ref().or(guard.ole_drag.as_ref());
+    guard
+        .items
+        .iter()
+        .rev()
+        .filter(|item| {
+            !dragged.is_some_and(|drag| {
+                drag.origins
+                    .contains_key(item.path.to_string_lossy().as_ref())
+            })
+        })
+        .find(|item| {
+            let (ix, iy) = item_position(&guard, item);
+            x >= ix && x < ix + guard.metrics.cell_w && y >= iy && y < iy + guard.metrics.cell_h
+        })
+        .map_or(DropSpot::Background, |item| DropSpot::Item(item.path.clone()))
+}
+
+/// The icon an in-desktop drag at `(x, y)` would drop into: one that takes drops (folder,
+/// program, archive, Recycle Bin), not one of the dragged icons.
+fn drag_drop_item(hwnd: HWND, x: i32, y: i32) -> Option<PathBuf> {
+    match drop_spot_at(x, y) {
+        crate::desktop_dragdrop::DropSpot::Item(path)
+            if crate::desktop_dragdrop::accepts_drops(hwnd, &path) =>
+        {
+            Some(path)
+        }
+        _ => None,
+    }
+}
+
+/// Outline the icon a drag would drop into (`None` clears it).
+pub(crate) fn set_drop_highlight(path: Option<PathBuf>) {
+    let changed = state()
+        .lock()
+        .map(|mut guard| {
+            let changed = guard.hovered != path;
+            guard.hovered = path;
+            changed
+        })
+        .unwrap_or(false);
+    if let (true, Some(h)) = (changed, hwnd()) {
+        unsafe {
+            let _ = InvalidateRect(Some(h), None, false);
+        }
+    }
+}
+
+/// New items from a drop onto the wallpaper land on the drop point (F4.2). Not cleared
+/// after the drop: the shell may copy on its own thread; the point expires by itself.
+pub(crate) fn arm_drop_place(x: i32, y: i32) {
+    set_pending_place(Some((x, y)));
+}
+
+/// Our own drag came back onto the wallpaper: move the icons there, as the in-desktop drag
+/// would have — no file operation.
+pub(crate) fn self_drop(x: i32, y: i32) {
+    if let Ok(mut guard) = state().lock() {
+        let Some(drag) = guard.ole_drag.take() else {
+            return;
+        };
+        let (dx, dy) = (x - drag.start.0, y - drag.start.1);
+        let grid = guard.grid();
+        for (key, (ox, oy)) in &drag.origins {
+            guard
+                .positions
+                .insert(key.clone(), clamp_pos((ox + dx, oy + dy), &grid));
+        }
+        let moved: HashSet<String> = drag.origins.into_keys().collect();
+        if guard.auto_arrange {
+            let items = guard.items.clone();
+            pack_icons_to_grid(&mut guard, &items);
+        } else if guard.align_to_grid {
+            snap_positions_to_grid(&mut guard, &moved);
+        }
+        persist_layout(&guard);
+    }
+    if let Some(h) = hwnd() {
+        unsafe {
+            let _ = InvalidateRect(Some(h), None, false);
+        }
     }
 }
 
@@ -3293,6 +3804,8 @@ fn paint_items(hdc: HDC) {
             }
             let cut = guard.cut.clone();
             let hovered = guard.hovered.clone();
+            // Dotted focus frame only after keyboard navigation, as Windows keyboard cues.
+            let focus_frame = guard.focused.clone().filter(|_| guard.keyboard_cues);
             let banding = guard.band.is_some();
             let band = guard.band.as_ref().map(|b| norm_rect(b.origin, b.current));
             let accent = selection_color(guard.system_accent);
@@ -3304,6 +3817,15 @@ fn paint_items(hdc: HDC) {
                     draw_selection(hdc, cx, cy, &metrics, accent);
                 } else if !banding && hovered.as_ref() == Some(&item.path) {
                     draw_hover(hdc, cx, cy, &metrics, accent);
+                }
+                if focus_frame.as_ref() == Some(&item.path) {
+                    let frame = RECT {
+                        left: cx + 1,
+                        top: cy + 1,
+                        right: cx + metrics.cell_w - 1,
+                        bottom: cy + metrics.cell_h - 1,
+                    };
+                    let _ = windows::Win32::Graphics::Gdi::DrawFocusRect(hdc, &frame);
                 }
                 let alpha = if cut.contains(&item.path) { CUT_ICON_ALPHA } else { 255 };
                 draw_item_icon(hdc, &mut guard, item, cx, cy, alpha);
@@ -3705,6 +4227,93 @@ fn label_text(name: &str, is_dir: bool) -> String {
         .unwrap_or_else(|| name.to_string())
 }
 
+/// `WM_DEVICECHANGE`: a USB stick / card plugged in → the Files window at it (AutoPlay is
+/// Explorer's). Volume arrival is broadcast to every top-level window — the desktop gets it.
+fn on_device_change(wparam: WPARAM, lparam: LPARAM) {
+    const DBT_DEVICEARRIVAL: usize = 0x8000;
+    const DBT_DEVTYP_VOLUME: u32 = 2;
+    /// `DEV_BROADCAST_VOLUME`.
+    #[repr(C)]
+    struct Volume {
+        size: u32,
+        device_type: u32,
+        reserved: u32,
+        unit_mask: u32,
+        flags: u16,
+    }
+    if wparam.0 != DBT_DEVICEARRIVAL || lparam.0 == 0 {
+        return;
+    }
+    let volume = unsafe { &*(lparam.0 as *const Volume) };
+    if volume.device_type != DBT_DEVTYP_VOLUME {
+        return;
+    }
+    let drives = crate::removable::drives();
+    for i in 0..26u32 {
+        if volume.unit_mask & (1 << i) == 0 {
+            continue;
+        }
+        let root = PathBuf::from(format!("{}:\\", (b'A' + i as u8) as char));
+        let removable = drives.iter().any(|d| d.ejectable && d.root == root);
+        logutil::info(&format!(
+            "desktop B3: volume {} arrived removable={removable}",
+            root.display()
+        ));
+        if removable {
+            crate::files::open_at(root);
+        }
+    }
+}
+
+const POWER_SHUTDOWN: usize = 1;
+const POWER_RESTART: usize = 2;
+const POWER_SLEEP: usize = 3;
+const POWER_SIGN_OUT: usize = 4;
+const POWER_LOCK: usize = 5;
+
+/// Alt+F4 on the desktop — Explorer's «Завершення роботи Windows»: the power choices as a
+/// menu in the middle of the bar monitor's work area.
+fn show_power_menu(hwnd: HWND) {
+    use windows::Win32::UI::WindowsAndMessaging::MF_DEFAULT;
+    let Ok(menu) = (unsafe { CreatePopupMenu() }) else {
+        return;
+    };
+    append_menu_loc(menu, MF_STRING | MF_DEFAULT, POWER_SHUTDOWN, "Завершити роботу", "Shut down");
+    append_menu_loc(menu, MF_STRING, POWER_RESTART, "Перезавантажити", "Restart");
+    append_menu_loc(menu, MF_STRING, POWER_SLEEP, "Сон", "Sleep");
+    append_menu_loc(menu, MF_SEPARATOR, 0, "", "");
+    append_menu_loc(menu, MF_STRING, POWER_SIGN_OUT, "Вийти", "Sign out");
+    append_menu_loc(menu, MF_STRING, POWER_LOCK, "Заблокувати", "Lock");
+    let mut work = RECT::default();
+    unsafe {
+        let _ = SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            Some((&mut work as *mut RECT).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        );
+    }
+    let at = POINT {
+        x: work.left + (work.right - work.left) / 2,
+        y: work.top + (work.bottom - work.top) / 3,
+    };
+    let cmd = crate::shell_ops::track_shell_menu_at(hwnd, menu, None, Some(at)) as usize;
+    unsafe {
+        let _ = DestroyMenu(menu);
+    }
+    logutil::info(&format!("desktop B3: Alt+F4 power menu → {cmd}"));
+    match cmd {
+        POWER_SHUTDOWN => taskbar::open_cmd("shutdown.exe", "/s /t 0"),
+        POWER_RESTART => taskbar::open_cmd("shutdown.exe", "/r /t 0"),
+        POWER_SIGN_OUT => taskbar::open_cmd("shutdown.exe", "/l"),
+        POWER_LOCK => taskbar::open_cmd("rundll32.exe", "user32.dll,LockWorkStation"),
+        POWER_SLEEP => unsafe {
+            let _ = windows::Win32::System::Power::SetSuspendState(false, false, false);
+        },
+        _ => {}
+    }
+}
+
 fn append_menu_loc(
     menu: windows::Win32::UI::WindowsAndMessaging::HMENU,
     flags: windows::Win32::UI::WindowsAndMessaging::MENU_ITEM_FLAGS,
@@ -3824,6 +4433,20 @@ fn show_context_menu(
                 None => insert_rename_item(menu, &labels),
             }
         }
+        // One file (not a folder, program or namespace icon): LiteShell's picker.
+        let open_with_target = match (hit, shell_items.as_slice()) {
+            (Some(_), [path]) if path.is_file() && !pinnable_path(path) => Some(path.clone()),
+            _ => None,
+        };
+        if open_with_target.is_some() {
+            append_menu_loc(
+                menu,
+                MF_STRING,
+                CMD_OPEN_WITH as usize,
+                "Відкрити за допомогою…",
+                "Open with…",
+            );
+        }
         // I3: LiteShell Pin / Unpin for a single shortcut or exe (never a namespace icon).
         let pin_target = match (hit, shell_items.as_slice()) {
             (Some(_), [path]) if pinnable_path(path) => Some(path.to_string_lossy().into_owned()),
@@ -3907,6 +4530,11 @@ fn show_context_menu(
             CMD_RENAME => {
                 if let Some(path) = hit_path.as_ref() {
                     rename_item(hwnd, path);
+                }
+            }
+            CMD_OPEN_WITH => {
+                if let Some(path) = open_with_target.as_ref() {
+                    crate::open_with::show_picker(path);
                 }
             }
             CMD_PROPERTIES => {
@@ -4751,6 +5379,10 @@ fn open_item(item: &DesktopItem) {
             return;
         }
     }
+    // A packaged default or no association: the app's alias or LiteShell's picker.
+    if crate::open_with::open_file(&item.path) {
+        return;
+    }
     let _ = taskbar::shell_execute_open(&path);
 }
 
@@ -5143,6 +5775,60 @@ mod tests {
             ]
         );
         assert!(parse_file_group_descriptor(&[1, 0]).is_empty());
+    }
+
+    /// 2 columns × 3 rows, cell 80×100, given out of reading order.
+    fn grid_cells() -> Vec<(i32, i32)> {
+        vec![(80, 0), (0, 0), (0, 100), (80, 100), (0, 200)]
+    }
+
+    #[test]
+    fn reading_order_goes_down_columns() {
+        assert_eq!(reading_order(&grid_cells(), 80), vec![1, 2, 4, 0, 3]);
+    }
+
+    #[test]
+    fn arrows_move_along_the_grid_and_stop_at_edges() {
+        let cells = grid_cells();
+        assert_eq!(nav_target(&cells, 80, Some(1), NavKey::Down), Some(2));
+        assert_eq!(nav_target(&cells, 80, Some(1), NavKey::Right), Some(0));
+        assert_eq!(nav_target(&cells, 80, Some(3), NavKey::Left), Some(2));
+        assert_eq!(nav_target(&cells, 80, Some(0), NavKey::Down), Some(3));
+        // Bottom of the right column: no icon straight below — no diagonal jump.
+        assert_eq!(nav_target(&cells, 80, Some(3), NavKey::Down), Some(3));
+        assert_eq!(nav_target(&cells, 80, Some(1), NavKey::Up), Some(1));
+    }
+
+    #[test]
+    fn home_end_and_no_focus_use_reading_order() {
+        let cells = grid_cells();
+        assert_eq!(nav_target(&cells, 80, None, NavKey::Down), Some(1));
+        assert_eq!(nav_target(&cells, 80, Some(3), NavKey::Home), Some(1));
+        assert_eq!(nav_target(&cells, 80, Some(1), NavKey::End), Some(3));
+        assert_eq!(nav_target(&[], 80, None, NavKey::Home), None);
+    }
+
+    #[test]
+    fn range_spans_reading_order_either_way() {
+        let order = reading_order(&grid_cells(), 80);
+        assert_eq!(reading_range(&order, 2, 0), vec![2, 4, 0]);
+        assert_eq!(reading_range(&order, 0, 2), vec![2, 4, 0]);
+        assert_eq!(reading_range(&order, 9, 2), vec![2]);
+    }
+
+    #[test]
+    fn type_ahead_cycles_one_letter_and_extends_longer_queries() {
+        let names: Vec<String> = ["Blender", "Brave", "Chrome", "bat.txt"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(type_ahead_match(&names, "b", None), Some(0));
+        assert_eq!(type_ahead_match(&names, "b", Some(0)), Some(1));
+        assert_eq!(type_ahead_match(&names, "bb", Some(1)), Some(3));
+        assert_eq!(type_ahead_match(&names, "bb", Some(3)), Some(0));
+        assert_eq!(type_ahead_match(&names, "br", Some(0)), Some(1));
+        assert_eq!(type_ahead_match(&names, "CH", None), Some(2));
+        assert_eq!(type_ahead_match(&names, "z", None), None);
     }
 
     #[test]

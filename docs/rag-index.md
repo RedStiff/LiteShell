@@ -24,6 +24,7 @@
 | Claude Desktop ↔ VS Code/CLI session bridge | [claude-desktop-sessions.md](./claude-desktop-sessions.md) |
 | Cairo overlay vs повний swap | [deploy-modes.md](./deploy-modes.md) |
 | Бар, положення, Wi-Fi/BT, хаб Control Panel | [control-surface.md](./control-surface.md) |
+| Smoke-тест живого столу: знімки екрана, drag / click / клавіші через `SendInput`, згорнути й повернути чужі вікна (`clear` / `restore`) | `scripts/ui-probe.ps1` (довідка в шапці; хук LiteShell **ігнорує** інжектовані Win-чорди) |
 | Що бракує для повної заміни Explorer (буфер / клавіатура столу, OLE drag-drop, ролі, кліп попапів) | [explorer-replacement-gap.md](./explorer-replacement-gap.md) |
 | Відкат на `net10.0-windows` + WinForms (Acer Predator Tool) | [fallback-net10-winforms.md](./fallback-net10-winforms.md) |
 

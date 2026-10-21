@@ -18,6 +18,8 @@ pub struct FileEntry {
     pub name: String,
     pub path: PathBuf,
     pub is_dir: bool,
+    /// A USB / removable drive in the roots — offers «Вилучити».
+    pub ejectable: bool,
 }
 
 /// Top-level roots shown when the browser opens (Win+E).
@@ -28,7 +30,18 @@ pub fn roots() -> Vec<FileEntry> {
         name: loc::t("Цей ПК", "This PC").to_string(),
         path: std::path::PathBuf::from("shell:MyComputerFolder"),
         is_dir: true,
+        ejectable: false,
     });
+    // Drives right under This PC — USB ones with «Вилучити» (the tray's Safely Remove is
+    // Explorer's).
+    for drive in crate::removable::drives() {
+        out.push(FileEntry {
+            name: drive.name,
+            path: drive.root,
+            is_dir: true,
+            ejectable: drive.ejectable,
+        });
+    }
     push_known(&mut out, loc::t("Робочий стіл", "Desktop"), &FOLDERID_Desktop);
     push_known(
         &mut out,
@@ -61,6 +74,7 @@ fn push_known(out: &mut Vec<FileEntry>, name: &str, id: &windows::core::GUID) {
             name: name.to_string(),
             path,
             is_dir: true,
+            ejectable: false,
         });
     }
 }
@@ -75,7 +89,12 @@ pub fn list_dir(path: &Path) -> Result<Vec<FileEntry>, String> {
             continue;
         }
         let is_dir = item.file_type().map(|t| t.is_dir()).unwrap_or(false);
-        entries.push(FileEntry { name, path, is_dir });
+        entries.push(FileEntry {
+            name,
+            path,
+            is_dir,
+            ejectable: false,
+        });
     }
     entries.sort_by(|a, b| match (a.is_dir, b.is_dir) {
         (true, false) => std::cmp::Ordering::Less,
@@ -85,10 +104,28 @@ pub fn list_dir(path: &Path) -> Result<Vec<FileEntry>, String> {
     Ok(entries)
 }
 
+/// Shows the Files window at a folder (`ui.rs` posts `UserEvent::OpenFilesAt`).
+static FILES_OPENER: std::sync::OnceLock<Box<dyn Fn(PathBuf) + Send + Sync>> =
+    std::sync::OnceLock::new();
+
+pub fn set_opener(open: impl Fn(PathBuf) + Send + Sync + 'static) {
+    let _ = FILES_OPENER.set(Box::new(open));
+}
+
+/// The Files window at `folder` — AutoPlay of a new USB drive.
+pub fn open_at(folder: PathBuf) {
+    if let Some(open) = FILES_OPENER.get() {
+        open(folder);
+    }
+}
+
 pub fn open_path(path: &Path) {
     let s = path.to_string_lossy();
     if s.eq_ignore_ascii_case("shell:MyComputerFolder") {
         taskbar::open_explorer_home();
+        return;
+    }
+    if crate::open_with::open_file(path) {
         return;
     }
     taskbar::shell_execute_open(&s);
@@ -130,6 +167,7 @@ pub fn breadcrumbs(cwd: &Path) -> Vec<FileEntry> {
             name,
             path: path.clone(),
             is_dir: true,
+            ejectable: false,
         });
         cur = path.parent().map(|p| p.to_path_buf());
         if path.parent() == Some(path.as_path()) {

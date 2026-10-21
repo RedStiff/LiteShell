@@ -50,6 +50,46 @@ pub enum ShotKind {
     Snip,
 }
 
+/// Window keys Explorer owned (`window_snap.rs` carries them out).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowKey {
+    /// Win+← / Win+→.
+    SnapLeft,
+    SnapRight,
+    /// Win+↑.
+    Maximize,
+    /// Win+↓.
+    RestoreOrMinimize,
+    /// Win+Home — minimize every other window; again brings them back.
+    MinimizeOthers,
+    /// Win+M.
+    MinimizeAll,
+    /// Win+Shift+M — undo Win+M / Win+Home.
+    RestoreMinimized,
+    /// Win+Shift+← / Win+Shift+→.
+    MonitorLeft,
+    MonitorRight,
+}
+
+const VK_HOME: u16 = 0x24;
+const VK_M: u16 = 0x4D;
+
+/// The window key of `vk` with Win held and these modifiers (Ctrl / Alt chords are not).
+fn window_key(vk: u16, shift: bool) -> Option<WindowKey> {
+    Some(match (vk, shift) {
+        (VK_LEFT, false) => WindowKey::SnapLeft,
+        (VK_RIGHT, false) => WindowKey::SnapRight,
+        (VK_UP, false) => WindowKey::Maximize,
+        (VK_DOWN, false) => WindowKey::RestoreOrMinimize,
+        (VK_HOME, false) => WindowKey::MinimizeOthers,
+        (VK_M, false) => WindowKey::MinimizeAll,
+        (VK_M, true) => WindowKey::RestoreMinimized,
+        (VK_LEFT, true) => WindowKey::MonitorLeft,
+        (VK_RIGHT, true) => WindowKey::MonitorRight,
+        _ => return None,
+    })
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TaskMods {
     pub shift: bool,
@@ -147,6 +187,8 @@ pub enum HostCmd {
     /// PrtSc (fragment) / Alt+PrtSc / Win+PrtSc / Win+Shift+S (whole screen) — LiteShell
     /// owns screen capture.
     Screenshot(ShotKind),
+    /// Win+arrows / Home / M — snap, maximize, minimize (Explorer's own hotkeys).
+    Window(WindowKey),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -198,6 +240,8 @@ pub struct WinKeyMachine {
     tab_down: bool,
     /// PrtSc swallowed, so its repeat and key-up stay swallowed.
     snap_down: bool,
+    /// Arrow / Home / M swallowed with Win as a window key, so its key-up stays swallowed.
+    window_vk: Option<u16>,
 }
 
 impl WinKeyMachine {
@@ -664,6 +708,34 @@ impl WinKeyMachine {
             }
         }
 
+        if is_up && self.window_vk == Some(vk) {
+            self.window_vk = None;
+            return KeyOutcome {
+                swallow: true,
+                cmds: Vec::new(),
+            };
+        }
+        // Win+arrows / Home / M — no Explorer to handle them in sole-shell. Not while Win+T
+        // keyboard focus on the task buttons owns the arrows. Held arrows repeat, as Win+→
+        // stepping on to the next monitor does in Windows; Home / M act once.
+        if is_down && self.lwin_held && !self.task_nav && self.ctrl_bits == 0 && self.alt_bits == 0
+        {
+            if let Some(key) = window_key(vk, self.shift_bits != 0) {
+                self.saw_combo = true;
+                let repeat = self.window_vk == Some(vk);
+                self.window_vk = Some(vk);
+                let once = matches!(vk, VK_HOME | VK_M);
+                return KeyOutcome {
+                    swallow: true,
+                    cmds: if repeat && once {
+                        Vec::new()
+                    } else {
+                        vec![HostCmd::Window(key)]
+                    },
+                };
+            }
+        }
+
         let mut dropped_nav = false;
         if self.task_nav && is_down {
             let menu_key = vk == VK_APPS || (vk == VK_F10 && self.shift_bits != 0);
@@ -739,6 +811,65 @@ mod tests {
 
     fn up(m: &mut WinKeyMachine, vk: u16, injected: bool) -> KeyOutcome {
         m.on_key(vk, false, true, injected)
+    }
+
+    #[test]
+    fn win_arrows_home_and_m_are_window_keys() {
+        let mut m = WinKeyMachine::new();
+        down(&mut m, VK_LWIN, false);
+        let left = down(&mut m, VK_LEFT, false);
+        assert!(left.swallow);
+        assert_eq!(left.cmds, vec![HostCmd::Window(WindowKey::SnapLeft)]);
+        assert!(!left.would_inject_lwin());
+        // A held arrow repeats the step; its key-up stays ours.
+        assert_eq!(
+            down(&mut m, VK_LEFT, false).cmds,
+            vec![HostCmd::Window(WindowKey::SnapLeft)]
+        );
+        assert!(up(&mut m, VK_LEFT, false).swallow);
+        assert_eq!(
+            down(&mut m, VK_HOME, false).cmds,
+            vec![HostCmd::Window(WindowKey::MinimizeOthers)]
+        );
+        assert!(down(&mut m, VK_HOME, false).cmds.is_empty());
+        up(&mut m, VK_HOME, false);
+        down(&mut m, VK_LSHIFT, false);
+        assert_eq!(
+            down(&mut m, VK_M, false).cmds,
+            vec![HostCmd::Window(WindowKey::RestoreMinimized)]
+        );
+        up(&mut m, VK_M, false);
+        assert_eq!(
+            down(&mut m, VK_RIGHT, false).cmds,
+            vec![HostCmd::Window(WindowKey::MonitorRight)]
+        );
+        up(&mut m, VK_RIGHT, false);
+        up(&mut m, VK_LSHIFT, false);
+        // A chord, not a solo Win: no Start toggle on release.
+        let release = up(&mut m, VK_LWIN, false);
+        assert!(!release.cmds.contains(&HostCmd::ToggleMenu));
+    }
+
+    #[test]
+    fn win_shift_m_with_generic_shift_restores() {
+        let mut m = WinKeyMachine::new();
+        down(&mut m, VK_LWIN, false);
+        down(&mut m, VK_SHIFT, false);
+        assert_eq!(
+            down(&mut m, VK_M, false).cmds,
+            vec![HostCmd::Window(WindowKey::RestoreMinimized)]
+        );
+    }
+
+    #[test]
+    fn win_ctrl_arrows_stay_desk_switches() {
+        let mut m = WinKeyMachine::new();
+        down(&mut m, VK_LWIN, false);
+        down(&mut m, VK_LCONTROL, false);
+        assert_eq!(
+            down(&mut m, VK_LEFT, false).cmds,
+            vec![HostCmd::DeskDelta { delta: -1 }]
+        );
     }
 
     #[test]

@@ -2005,6 +2005,19 @@ unsafe extern "system" fn tray_host_wndproc(
                     ));
                 }
             }
+            // dwData 0 = `SHAppBarMessage` — the taskbar's part of the AppBar protocol.
+            if lparam.0 != 0 {
+                #[repr(C)]
+                struct Cds {
+                    dw_data: usize,
+                    cb_data: u32,
+                    lp_data: *const u8,
+                }
+                let cds = unsafe { &*(lparam.0 as *const Cds) };
+                if cds.dw_data == 0 {
+                    return LRESULT(crate::appbar_host::handle(cds.lp_data, cds.cb_data as usize));
+                }
+            }
             handle_copydata(lparam);
             LRESULT(1)
         }

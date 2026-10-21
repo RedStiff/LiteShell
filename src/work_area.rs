@@ -177,6 +177,22 @@ pub fn explorer_taskbar_present() -> bool {
     (rc.right - rc.left) >= 8 && (rc.bottom - rc.top) >= 8
 }
 
+/// The LiteShell bar as other programs ask the shell for it (`appbar_host`).
+#[derive(Clone, Copy, Debug)]
+pub struct BarPlacement {
+    pub hwnd: isize,
+    pub rect: RECT,
+    pub edge: BarEdge,
+    pub auto_hide: bool,
+}
+
+static BAR_PLACEMENT: Mutex<Option<BarPlacement>> = Mutex::new(None);
+
+/// Where the bar is now — `None` until the first layout.
+pub fn bar_placement() -> Option<BarPlacement> {
+    BAR_PLACEMENT.lock().ok().and_then(|guard| *guard)
+}
+
 pub fn apply_for_bar_mode(
     hwnd: Option<HWND>,
     monitor: RECT,
@@ -184,6 +200,14 @@ pub fn apply_for_bar_mode(
     edge: BarEdge,
     auto_hide: bool,
 ) {
+    if let (Some(hwnd), Ok(mut guard)) = (hwnd, BAR_PLACEMENT.lock()) {
+        *guard = Some(BarPlacement {
+            hwnd: hwnd.0 as isize,
+            rect: bar,
+            edge,
+            auto_hide,
+        });
+    }
     save_current();
     let explorer_bar = explorer_taskbar_present();
     let native = if explorer_bar {
@@ -377,6 +401,20 @@ fn native_taskbar_pos() -> (isize, RECT) {
     };
     unsafe {
         let _ = SHAppBarMessage(ABM_GETTASKBARPOS, &mut data);
+    }
+    // Sole-shell: our own `Shell_TrayWnd` answers (`appbar_host`) with the LiteShell bar —
+    // that is no native taskbar.
+    if !data.hWnd.0.is_null() {
+        let mut pid = 0u32;
+        unsafe {
+            windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(
+                data.hWnd,
+                Some(&mut pid),
+            );
+        }
+        if pid == unsafe { windows::Win32::System::Threading::GetCurrentProcessId() } {
+            return (0, RECT::default());
+        }
     }
     (data.hWnd.0 as isize, data.rc)
 }

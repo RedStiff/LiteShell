@@ -115,7 +115,7 @@ fn set_hglobal(data: &IDataObject, cf: u16, bytes: &[u8]) -> windows::core::Resu
 }
 
 /// Absolute PIDL of `path`; freed by the caller with `CoTaskMemFree`.
-fn parse_pidl(path: &Path) -> Option<*mut ITEMIDLIST> {
+pub(crate) fn parse_pidl(path: &Path) -> Option<*mut ITEMIDLIST> {
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
     let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
     unsafe { SHParseDisplayName(PCWSTR(wide.as_ptr()), None, &mut pidl, 0, None) }.ok()?;
@@ -138,6 +138,14 @@ fn build_data_object(paths: &[PathBuf]) -> windows::core::Result<IDataObject> {
     // flushed clipboard always carries it.
     set_hglobal(&data, CF_HDROP.0, &hdrop_bytes(paths))?;
     Ok(data)
+}
+
+/// The same data object as Ctrl+C puts on the clipboard — for a shell drag (`SHDoDragDrop`).
+pub fn data_object(paths: &[PathBuf]) -> windows::core::Result<IDataObject> {
+    if !ensure_ole() {
+        return Err(windows::core::Error::from_win32());
+    }
+    build_data_object(paths)
 }
 
 /// Put `paths` on the clipboard; `cut` marks them for a move (Explorer's Ctrl+X). The

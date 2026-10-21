@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 
 mod app_icon;
+mod appbar_host;
 mod attention;
 mod audio;
 mod bar_logic;
@@ -11,6 +12,8 @@ mod chrome;
 mod classic_chrome;
 mod cpl;
 mod desktop;
+mod desktop_dragdrop;
+mod drag_snap;
 mod display_settings;
 mod explorer_bar;
 mod explorer_factory;
@@ -25,8 +28,10 @@ mod loc;
 mod logutil;
 mod msa_cut;
 mod notifications;
+mod open_with;
 mod personalization;
 mod pins;
+mod removable;
 mod popout_geom;
 mod screenshot;
 mod desks;
@@ -47,6 +52,7 @@ mod tray_agent;
 mod ui;
 mod win_key_state;
 mod window_accent;
+mod window_snap;
 mod windows_update;
 mod winx;
 mod work_area;

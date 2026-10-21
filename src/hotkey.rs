@@ -20,7 +20,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_SYSKEYDOWN, WM_SYSKEYUP, WM_USER, WNDCLASSW,
 };
 
-use crate::win_key_state::{HostCmd, ShotKind, TaskMods, TaskNav, WinKeyMachine};
+use crate::win_key_state::{HostCmd, ShotKind, TaskMods, TaskNav, WinKeyMachine, WindowKey};
 
 /// Marks SendInput events so the hook never treats them as physical Win.
 const INJECT_MAGIC: usize = 0x4C495445;
@@ -64,6 +64,7 @@ pub enum HotkeyWake {
     AltTabCancel,
     OpenDesksOverview,
     Screenshot(ShotKind),
+    Window(WindowKey),
 }
 
 thread_local! {
@@ -227,7 +228,14 @@ unsafe extern "system" fn low_level_keyboard_proc(
     }
 }
 
+/// `dwExtraInfo` of keys `scripts/ui-probe.ps1 chord` sends: handled as physical keys, so a
+/// smoke test reaches the Win chords. Never from a lower-integrity process.
+const PROBE_MAGIC: usize = 0x4C53_5052;
+
 fn is_injected(info: &KBDLLHOOKSTRUCT) -> bool {
+    if info.dwExtraInfo == PROBE_MAGIC && !info.flags.contains(LLKHF_LOWER_IL_INJECTED) {
+        return false;
+    }
     info.flags.contains(LLKHF_INJECTED)
         || info.flags.contains(LLKHF_LOWER_IL_INJECTED)
         || info.dwExtraInfo == INJECT_MAGIC
@@ -329,6 +337,7 @@ fn apply_host_cmd(cmd: &HostCmd) {
             }
             wake_ui(HotkeyWake::Screenshot(*kind));
         }
+        HostCmd::Window(key) => wake_ui(HotkeyWake::Window(*key)),
     }
 }
 

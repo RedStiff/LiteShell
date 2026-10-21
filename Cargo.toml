@@ -29,6 +29,8 @@ raw-window-handle = "0.6"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 winit = "0.30.7"
+# `#[implement]` (COM objects: the desktop's OLE drop target) expands to `windows_core::…`.
+windows-core = "0.61"
 windows = { version = "0.61", features = [
     "ApplicationModel",
     "Foundation",
@@ -36,6 +38,7 @@ windows = { version = "0.61", features = [
     "UI_Notifications",
     "UI_Notifications_Management",
     "Win32_Devices_Bluetooth",
+    "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Foundation",
     "Win32_Globalization",
     "Win32_Devices_Display",
@@ -54,6 +57,8 @@ windows = { version = "0.61", features = [
     "Win32_System_Diagnostics_Debug",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_Environment",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_System_Ole",
@@ -65,6 +70,7 @@ windows = { version = "0.61", features = [
     "Win32_System_Threading",
     "Win32_System_Time",
     "Win32_System_UpdateAgent",
+    "Win32_UI_Accessibility",
     "Win32_UI_Controls",
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",

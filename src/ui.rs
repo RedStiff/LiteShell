@@ -55,6 +55,7 @@ use crate::audio::{self, VolumeState};
 use crate::bar_logic;
 use crate::catalog::{self, StartGroup, StartItem};
 use crate::notifications::{self, AccessKind, RemoveOutcome, ToastEntry};
+use crate::open_with;
 use crate::category_moves;
 use crate::chrome;
 use crate::cpl;
@@ -75,7 +76,7 @@ use crate::switcher;
 use crate::status::{self, BtDevice, StatusChips, WifiNetwork};
 use crate::taskbar::{self, TaskEntry};
 use crate::tray::{self, TrayIcon};
-use crate::win_key_state::{ShotKind, TaskMods, TaskNav};
+use crate::win_key_state::{ShotKind, TaskMods, TaskNav, WindowKey};
 use crate::windows_update;
 use crate::winx;
 use crate::work_area;
@@ -137,6 +138,8 @@ const BAR_HOVER_OUTLINE_PAD: f32 = 3.0;
 const RUN_HEIGHT_DIP: f32 = 80.0;
 const RUN_HISTORY_MAX: usize = 12;
 const CPL_WIDTH_DIP: f32 = 480.0;
+const OPEN_WITH_WIDTH_DIP: f32 = 440.0;
+const OPEN_WITH_HEIGHT_DIP: f32 = 640.0;
 const CPL_HEIGHT_DIP: f32 = 640.0;
 const WINX_WIDTH_DIP: f32 = 300.0;
 const WINX_HEIGHT_DIP: f32 = 560.0;
@@ -221,6 +224,8 @@ pub enum UserEvent {
     AltTabCancel,
     /// Win+Tab / bar task view — desks overview.
     OpenDesksOverview,
+    /// Win+arrows / Home / M — snap, maximize, minimize the foreground window (`window_snap`).
+    Window(WindowKey),
     /// ЛКМ on the desktop (empty area or icon) — close bar flyouts / context menus.
     DismissFlyouts,
     /// Another app's HWND was activated (shell hook) — dismiss flyouts if it is not ours.
@@ -244,6 +249,10 @@ pub enum UserEvent {
     DisplayDone(DisplayOutcome),
     /// CPL «Оновлення Windows» / `ms-settings:windowsupdate*`.
     OpenUpdate,
+    /// A file to open with LiteShell's «Відкрити за допомогою» window.
+    OpenWith(PathBuf),
+    /// The Files window at a folder (AutoPlay of a USB drive).
+    OpenFilesAt(PathBuf),
     /// A Windows Update worker (status / scan / Settings) finished.
     UpdateDone(UpdateOutcome),
     /// I3 — pin / unpin asked for by the desktop (drag onto the bar, ПКМ).
@@ -349,6 +358,8 @@ enum PopoutId {
     Run,
     Switcher,
     DesksOverview,
+    /// LiteShell's «Відкрити за допомогою» (`open_with.rs`).
+    OpenWith,
 }
 
 /// What the Display window shows (I2); refreshed on open and after every mode change.
@@ -380,6 +391,17 @@ enum DisplayCmd {
     Apply,
     Keep,
     Revert,
+}
+
+/// What the «Відкрити за допомогою» window shows (`open_with.rs`).
+#[derive(Clone, Default)]
+struct OpenWithState {
+    path: PathBuf,
+    handlers: Vec<open_with::HandlerInfo>,
+    /// «Завжди відкривати … цією програмою».
+    always: bool,
+    /// The last pick failed to start.
+    failed: bool,
 }
 
 /// What the Update window shows; `status` is `None` until the first wuapi read lands.
@@ -608,12 +630,19 @@ enum BarCmd {
     FilesDelete(std::path::PathBuf),
     FilesRename(std::path::PathBuf),
     FilesProperties(std::path::PathBuf),
+    /// «Вилучити» on a USB drive in the Files roots (`removable::eject`).
+    FilesEject(std::path::PathBuf),
     /// E5 — native shell menu for a Files row (`Some`) or the cwd background (`None`).
     FilesShellMenu(Option<std::path::PathBuf>),
     OpenWinX,
     OpenControlPanel,
     CplClose,
     CplDrag,
+    OpenWithLaunch(usize),
+    OpenWithBrowse,
+    OpenWithAlways(bool),
+    OpenWithClose,
+    OpenWithDrag,
     Personalize(PersonalizeCmd),
     Display(DisplayCmd),
     Update(UpdateCmd),
@@ -661,6 +690,7 @@ pub fn run(groups: Vec<StartGroup>) {
             hotkey::HotkeyWake::AltTabCancel => UserEvent::AltTabCancel,
             hotkey::HotkeyWake::OpenDesksOverview => UserEvent::OpenDesksOverview,
             hotkey::HotkeyWake::Screenshot(kind) => UserEvent::Screenshot(kind),
+            hotkey::HotkeyWake::Window(key) => UserEvent::Window(key),
         };
         let _ = wake_proxy.send_event(user);
     }));
@@ -668,6 +698,18 @@ pub fn run(groups: Vec<StartGroup>) {
     crate::attention::set_redraw(Arc::new(move || {
         let _ = attention_proxy.send_event(UserEvent::RequestRedraw(None));
     }));
+    let files_proxy = proxy.clone();
+    crate::files::set_opener(move |path| {
+        let _ = files_proxy.send_event(UserEvent::OpenFilesAt(path));
+    });
+    let open_with_proxy = proxy.clone();
+    open_with::set_opener(move |path| {
+        let _ = open_with_proxy.send_event(UserEvent::OpenWith(path));
+    });
+    // The system Open With is dead in sole-shell — LiteShell's own window replaces it.
+    open_with::install_suppressor();
+    // Aero Snap is Explorer's: LiteShell's own drag snapping and layout picker.
+    crate::drag_snap::install();
     let personalize_proxy = proxy.clone();
     personalization::set_opener(move || {
         let _ = personalize_proxy.send_event(UserEvent::OpenPersonalize);
@@ -941,6 +983,9 @@ struct ShellApp {
     popout_sizes: popout_geom::PopoutSizes,
     popout_sizes_dirty: bool,
     run_win: Option<PopoutWin>,
+    open_with_win: Option<PopoutWin>,
+    /// The file and handlers the «Відкрити за допомогою» window shows.
+    open_with: Option<OpenWithState>,
     run_text: String,
     run_focus: bool,
     run_history: Vec<String>,
@@ -1099,6 +1144,8 @@ impl ShellApp {
             files_entries: Vec::new(),
             files_menu_fallback: None,
             run_win: None,
+            open_with_win: None,
+            open_with: None,
             run_text: String::new(),
             run_focus: false,
             run_history: load_run_history(),
@@ -1374,6 +1421,13 @@ impl ShellApp {
             UPDATE_HEIGHT_DIP,
             PopoutAnchor::Free,
         );
+        self.open_with_win = self.make_popout(
+            event_loop,
+            "LiteShellOpenWith",
+            OPEN_WITH_WIDTH_DIP,
+            OPEN_WITH_HEIGHT_DIP,
+            PopoutAnchor::Free,
+        );
 
         self.run_win = self.make_popout(
             event_loop,
@@ -1622,6 +1676,7 @@ impl ShellApp {
             PopoutId::Display => self.display.as_ref(),
             PopoutId::Update => self.update_win.as_ref(),
             PopoutId::Run => self.run_win.as_ref(),
+            PopoutId::OpenWith => self.open_with_win.as_ref(),
             PopoutId::Switcher => self.switcher_win.as_ref(),
             PopoutId::DesksOverview => self.desks_win.as_ref(),
         }
@@ -1646,6 +1701,7 @@ impl ShellApp {
             PopoutId::Display => self.display.as_mut(),
             PopoutId::Update => self.update_win.as_mut(),
             PopoutId::Run => self.run_win.as_mut(),
+            PopoutId::OpenWith => self.open_with_win.as_mut(),
             PopoutId::Switcher => self.switcher_win.as_mut(),
             PopoutId::DesksOverview => self.desks_win.as_mut(),
         }
@@ -1686,6 +1742,7 @@ impl ShellApp {
             PopoutId::Display,
             PopoutId::Update,
             PopoutId::Run,
+            PopoutId::OpenWith,
             PopoutId::Switcher,
             PopoutId::DesksOverview,
         ] {
@@ -1762,6 +1819,7 @@ impl ShellApp {
             PopoutId::Display,
             PopoutId::Update,
             PopoutId::Run,
+            PopoutId::OpenWith,
             PopoutId::Switcher,
             PopoutId::DesksOverview,
         ] {
@@ -1822,6 +1880,7 @@ impl ShellApp {
             PopoutId::Display,
             PopoutId::Update,
             PopoutId::Run,
+            PopoutId::OpenWith,
             PopoutId::Switcher,
             PopoutId::DesksOverview,
         ] {
@@ -2844,6 +2903,62 @@ impl ShellApp {
             let _ = proxy.send_event(UserEvent::UpdateDone(UpdateOutcome::Posture(posture)));
         });
         self.show_popout(PopoutId::Update, event_loop);
+    }
+
+    /// LiteShell's «Відкрити за допомогою» for `path` (`open_with.rs`).
+    fn open_open_with(&mut self, path: PathBuf, event_loop: &ActiveEventLoop) {
+        if self.bar.is_none() {
+            logutil::info("open_with ignored: windows not created yet");
+            return;
+        }
+        let handlers = open_with::handlers(&path);
+        logutil::info(&format!(
+            "ui open with {} — {} handler(s)",
+            path.display(),
+            handlers.len()
+        ));
+        self.open_with = Some(OpenWithState {
+            path,
+            handlers,
+            always: false,
+            failed: false,
+        });
+        if self.popout_visible(PopoutId::OpenWith) {
+            self.request_popout_redraw(PopoutId::OpenWith);
+            self.activate_popout_foreground(PopoutId::OpenWith);
+            return;
+        }
+        self.show_popout(PopoutId::OpenWith, event_loop);
+    }
+
+    /// A row of the window (`Some(index)`) or «Інша програма…» (`None`).
+    fn open_with_launch(&mut self, index: Option<usize>, event_loop: &ActiveEventLoop) {
+        let Some(state) = self.open_with.clone() else {
+            return;
+        };
+        let ok = match index {
+            Some(index) => open_with::launch(index, &state.path, state.always),
+            None => {
+                let owner = self.popout(PopoutId::OpenWith).and_then(PopoutWin::hwnd);
+                open_with::browse(owner, &state.path, state.always)
+            }
+        };
+        if ok {
+            self.hide_popout(PopoutId::OpenWith, event_loop);
+        } else if index.is_some() {
+            if let Some(state) = self.open_with.as_mut() {
+                state.failed = true;
+            }
+            self.request_popout_redraw(PopoutId::OpenWith);
+        }
+    }
+
+    fn request_popout_redraw(&self, id: PopoutId) {
+        if let Some(pop) = self.popout(id) {
+            if pop.visible {
+                pop.surface.window().request_redraw();
+            }
+        }
     }
 
     fn request_update_redraw(&self) {
@@ -4039,6 +4154,7 @@ impl ShellApp {
             PopoutId::Personalize => (440.0, 360.0, 1400.0, 1600.0),
             PopoutId::ControlPanel => (360.0, 320.0, 1200.0, 1600.0),
             PopoutId::Run => (RUN_WIDTH_DIP, RUN_HEIGHT_DIP, RUN_WIDTH_DIP, RUN_HEIGHT_DIP),
+            PopoutId::OpenWith => (OPEN_WITH_WIDTH_DIP, 200.0, OPEN_WITH_WIDTH_DIP, OPEN_WITH_HEIGHT_DIP),
             PopoutId::Switcher => (
                 SWITCHER_WIDTH_DIP,
                 SWITCHER_HEIGHT_DIP,
@@ -5083,6 +5199,11 @@ impl ShellApp {
         } else {
             DisplayState::default()
         };
+        let open_with_state = if id == PopoutId::OpenWith {
+            self.open_with.clone()
+        } else {
+            None
+        };
         let update = if id == PopoutId::Update {
             UpdateState {
                 mode: self.settings.windows_update_mode,
@@ -5214,6 +5335,9 @@ impl ShellApp {
                                     PopoutId::DesksOverview => {
                                         paint_desks_overview(ui, &desks_entries, desk_now)
                                     }
+                                    PopoutId::OpenWith => open_with_state
+                                        .as_ref()
+                                        .map_or(BarCmd::None, |state| paint_open_with_panel(ui, state)),
                                     PopoutId::Run => paint_run_panel(
                                         ui,
                                         &mut run_text,
@@ -6009,6 +6133,22 @@ impl ShellApp {
                     self.files_reload(event_loop);
                 }
             }
+            BarCmd::FilesEject(root) => {
+                // Windows asks the programs first — off the UI thread, then a message.
+                std::thread::spawn(move || {
+                    let text = match crate::removable::eject(&root) {
+                        Ok(()) => loc::owned(
+                            format!("Пристрій {} можна від'єднати.", root.display()),
+                            format!("{} can be removed now.", root.display()),
+                        ),
+                        Err(why) => loc::owned(
+                            format!("Не вдалося вилучити {}: {why}", root.display()),
+                            format!("Could not remove {}: {why}", root.display()),
+                        ),
+                    };
+                    crate::shell_ops::info_owned(None, &text, "LiteShell");
+                });
+            }
             BarCmd::FilesProperties(path) => {
                 crate::shell_ops::show_properties(&path);
             }
@@ -6026,6 +6166,16 @@ impl ShellApp {
                 self.open_control_panel(event_loop);
             }
             BarCmd::CplClose => self.hide_popout(PopoutId::ControlPanel, event_loop),
+            BarCmd::OpenWithLaunch(index) => self.open_with_launch(Some(index), event_loop),
+            BarCmd::OpenWithBrowse => self.open_with_launch(None, event_loop),
+            BarCmd::OpenWithAlways(always) => {
+                if let Some(state) = self.open_with.as_mut() {
+                    state.always = always;
+                }
+                self.request_popout_redraw(PopoutId::OpenWith);
+            }
+            BarCmd::OpenWithClose => self.hide_popout(PopoutId::OpenWith, event_loop),
+            BarCmd::OpenWithDrag => self.start_popout_drag(PopoutId::OpenWith),
             BarCmd::CplDrag => self.start_popout_drag(PopoutId::ControlPanel),
             BarCmd::SetLiteShellShell => {
                 match crate::shell_swap::set_liteshell_shell() {
@@ -6299,6 +6449,7 @@ impl ShellApp {
             PopoutId::Display,
             PopoutId::Update,
             PopoutId::Run,
+            PopoutId::OpenWith,
             PopoutId::Switcher,
             PopoutId::DesksOverview,
         ] {
@@ -6329,6 +6480,7 @@ impl ShellApp {
             PopoutId::Display,
             PopoutId::Update,
             PopoutId::Run,
+            PopoutId::OpenWith,
             PopoutId::Switcher,
             PopoutId::DesksOverview,
         ] {
@@ -6484,6 +6636,7 @@ impl ApplicationHandler<UserEvent> for ShellApp {
                     PopoutId::Display => self.display = None,
                     PopoutId::Update => self.update_win = None,
                     PopoutId::Run => self.run_win = None,
+                    PopoutId::OpenWith => self.open_with_win = None,
                     PopoutId::Switcher => self.switcher_win = None,
                     PopoutId::DesksOverview => self.desks_win = None,
                 }
@@ -6593,6 +6746,7 @@ impl ApplicationHandler<UserEvent> for ShellApp {
                 }
             }
             UserEvent::OpenDesksOverview => self.open_desks_overview(event_loop),
+            UserEvent::Window(key) => crate::window_snap::apply(key),
             UserEvent::Screenshot(kind) => self.take_screenshot(event_loop, kind),
             UserEvent::RequestRedraw(source) => {
                 self.request_bar_redraw();
@@ -6628,6 +6782,13 @@ impl ApplicationHandler<UserEvent> for ShellApp {
                 self.open_display(event_loop);
             }
             UserEvent::DisplayDone(outcome) => self.on_display_done(outcome),
+            UserEvent::OpenWith(path) => self.open_open_with(path, event_loop),
+            UserEvent::OpenFilesAt(path) => {
+                self.open_files_browser(event_loop);
+                if self.popout_visible(PopoutId::Files) {
+                    self.files_enter(path, event_loop);
+                }
+            }
             UserEvent::OpenUpdate => {
                 self.task_nav = None;
                 self.open_update(event_loop);
@@ -6698,6 +6859,7 @@ impl ApplicationHandler<UserEvent> for ShellApp {
             PopoutId::Display,
             PopoutId::Update,
             PopoutId::Run,
+            PopoutId::OpenWith,
             PopoutId::Switcher,
             PopoutId::DesksOverview,
         ] {
@@ -9883,14 +10045,20 @@ fn paint_files_panel(
                     .insert_temp(Id::new("files-address-cwd"), path_text.clone());
             });
         }
+        // The button's own width, not a guess: a field wider than what it leaves pushed
+        // the whole window content past the right edge (rows and buttons cut off).
+        const GO_W_DIP: f32 = 96.0;
+        let gap = ui.spacing().item_spacing.x;
         let edit = ui.add(
             egui::TextEdit::singleline(&mut draft)
-                .desired_width(ui.available_width() - 72.0)
+                // `desired_width` is the text area; the field's margin (4 DIP a side) adds on.
+                .desired_width((ui.available_width() - GO_W_DIP - gap - 8.0).max(80.0))
                 .hint_text(loc::t("Шлях…", "Path…")),
         );
         ui.memory_mut(|m| m.data.insert_temp(addr_id, draft.clone()));
         let go = ui
-            .add(
+            .add_sized(
+                Vec2::new(GO_W_DIP, 28.0),
                 Button::new(loc::t("Перейти", "Go"))
                     .fill(chrome::elevated())
                     .sense(Sense::click()),
@@ -9948,13 +10116,40 @@ fn paint_files_panel(
                 } else {
                     entry.name.clone()
                 };
-                let row = ui.add(
-                    Button::new(RichText::new(label).color(chrome::text()))
-                        .fill(chrome::elevated())
-                        .min_size(Vec2::new(ui.available_width(), 30.0))
-                        .sense(Sense::click())
-                        .corner_radius(chrome::row_rounding()),
-                );
+                // A USB drive: room on the right for its «Вилучити» button.
+                const EJECT_DIP: f32 = 34.0;
+                let row_w = if entry.ejectable {
+                    ui.available_width() - EJECT_DIP - ui.spacing().item_spacing.x
+                } else {
+                    ui.available_width()
+                };
+                let (row, eject) = ui
+                    .horizontal(|ui| {
+                        let row = ui.add(
+                            Button::new(RichText::new(label).color(chrome::text()))
+                                .fill(chrome::elevated())
+                                .min_size(Vec2::new(row_w, 30.0))
+                                .sense(Sense::click())
+                                .corner_radius(chrome::row_rounding()),
+                        );
+                        let eject = entry.ejectable.then(|| {
+                            ui.add_sized(
+                                Vec2::new(EJECT_DIP, 30.0),
+                                Button::new(RichText::new("⏏").color(chrome::text()))
+                                    .fill(chrome::elevated())
+                                    .corner_radius(chrome::row_rounding()),
+                            )
+                            .on_hover_text(loc::t(
+                                "Безпечно вилучити пристрій",
+                                "Safely remove the device",
+                            ))
+                        });
+                        (row, eject)
+                    })
+                    .inner;
+                if eject.is_some_and(|button| button.clicked()) {
+                    cmd = BarCmd::FilesEject(entry.path.clone());
+                }
                 let tip = loc::t(
                     "Клік — відкрити · ПКМ — меню",
                     "Click — open · Right-click — menu",
@@ -12053,6 +12248,130 @@ fn paint_run_panel(
                 cmd = BarCmd::RunCommand(text.clone());
             }
         });
+    cmd
+}
+
+/// «Відкрити за допомогою» (`open_with.rs`): the file, its handlers (packaged apps without
+/// an execution alias greyed — they cannot start in sole-shell), «Інша програма…», and
+/// «Завжди» for the extension.
+fn paint_open_with_panel(ui: &mut egui::Ui, state: &OpenWithState) -> BarCmd {
+    let mut cmd = BarCmd::None;
+    ui.set_width(ui.available_width());
+    match floating_header(ui, loc::t("Відкрити за допомогою", "Open with")) {
+        FloatingHeader::Close => cmd = BarCmd::OpenWithClose,
+        FloatingHeader::Drag => cmd = BarCmd::OpenWithDrag,
+        FloatingHeader::None => {}
+    }
+    let file = state
+        .path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| state.path.display().to_string());
+    ui.label(RichText::new(file).color(chrome::text()).size(15.0).strong());
+    if state.failed {
+        ui.colored_label(
+            chrome::muted(),
+            loc::t(
+                "Програма не запустилася — оберіть іншу.",
+                "The program did not start — pick another one.",
+            ),
+        );
+    }
+    // Room below the list: the «Завжди» row, the buttons and their gaps.
+    const FOOTER_DIP: f32 = 96.0;
+    let list_h = (floating_body_height(ui, OPEN_WITH_HEIGHT_DIP) - FOOTER_DIP).max(120.0);
+    egui::ScrollArea::vertical()
+        .id_salt("liteshell-open-with")
+        .max_height(list_h)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            if state.handlers.is_empty() {
+                ui.colored_label(
+                    chrome::muted(),
+                    loc::t(
+                        "Windows не знає програм для цього типу файлів.",
+                        "Windows knows no programs for this file type.",
+                    ),
+                );
+            }
+            let mut section: Option<bool> = None;
+            for (index, handler) in state.handlers.iter().enumerate() {
+                let rank = handler.available && handler.recommended;
+                if section != Some(rank) {
+                    personalize_caption(
+                        ui,
+                        if rank {
+                            loc::t("Рекомендовані", "Recommended")
+                        } else {
+                            loc::t("Інші програми", "Other programs")
+                        },
+                    );
+                    section = Some(rank);
+                }
+                let mut text = egui::text::LayoutJob::default();
+                text.append(
+                    &handler.name,
+                    0.0,
+                    egui::TextFormat::simple(FontId::proportional(14.0), chrome::text()),
+                );
+                if !handler.detail.is_empty() {
+                    text.append(
+                        &format!("\n{}", handler.detail),
+                        0.0,
+                        egui::TextFormat::simple(FontId::proportional(11.0), chrome::muted()),
+                    );
+                }
+                text.wrap = egui::text::TextWrapping::truncate_at_width(ui.available_width() - 24.0);
+                let row = ui.add_enabled(
+                    handler.available,
+                    Button::new(text)
+                        .fill(chrome::elevated())
+                        .corner_radius(chrome::row_rounding())
+                        .min_size(Vec2::new(ui.available_width(), 36.0)),
+                );
+                let row = if handler.available {
+                    row
+                } else {
+                    row.on_disabled_hover_text(loc::t(
+                        "Застосунок Store без аліасу запуску — без оболонки Explorer не стартує.",
+                        "A Store app without an execution alias — it cannot start without the Explorer shell.",
+                    ))
+                };
+                if row.clicked() {
+                    cmd = BarCmd::OpenWithLaunch(index);
+                }
+            }
+        });
+    ui.add_space(4.0);
+    let ext = state
+        .path
+        .extension()
+        .map(|ext| format!(".{}", ext.to_string_lossy().to_lowercase()))
+        .unwrap_or_default();
+    let mut always = state.always;
+    if !ext.is_empty()
+        && ui
+            .checkbox(
+                &mut always,
+                loc::owned(
+                    format!("Завжди відкривати файли {ext} цією програмою (у LiteShell)"),
+                    format!("Always open {ext} files with this program (in LiteShell)"),
+                ),
+            )
+            .changed()
+    {
+        cmd = BarCmd::OpenWithAlways(always);
+    }
+    ui.horizontal(|ui| {
+        if chrome_pill_on(ui, loc::t("Інша програма…", "Another program…"), false, chrome::elevated())
+            .clicked()
+        {
+            cmd = BarCmd::OpenWithBrowse;
+        }
+        if chrome_pill_on(ui, loc::t("Скасувати", "Cancel"), false, chrome::elevated()).clicked() {
+            cmd = BarCmd::OpenWithClose;
+        }
+    });
     cmd
 }
 
