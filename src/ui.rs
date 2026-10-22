@@ -206,6 +206,8 @@ pub enum UserEvent {
     ToggleMenu,
     /// PrtSc (fragment) / Alt+PrtSc / Win+PrtSc / Win+Shift+S (whole screen) (`screenshot.rs`).
     Screenshot(ShotKind),
+    /// A screenshot landed in the clipboard (and maybe a PNG): the «Знімок екрана» banner.
+    ShotDone(crate::screenshot::ShotDone),
     OpenSearch,
     /// Win+R / Win+X «Запуск» — the Run popout.
     OpenRun,
@@ -510,7 +512,14 @@ struct PersonalizeState {
 /// Pages of the Personalize window (K3): desktop look / bar options.
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 enum PersonalizeTab {
+    /// Wallpaper and background colour.
     Look,
+    /// Desktop icons and selection.
+    Desktop,
+    /// Theme, colours, opacity, window borders, tiling.
+    Appearance,
+    /// The desktop widget.
+    Widgets,
     Taskbar,
 }
 
@@ -642,6 +651,7 @@ enum BarCmd {
     /// Personalize on its «Панель» page (K3) — from the bar tools menu.
     OpenBarSettings,
     OpenTaskMgr,
+    OpenRecycleBin,
     OpenLiteShellDir,
     OpenSound,
     OpenWifiSettings,
@@ -729,6 +739,36 @@ enum BarCmd {
     ReplaceSettings(settings::Settings),
 }
 
+/// `liteshell.exe --files [folder]`: only the Files window, in a process of its own — no bar,
+/// desktop, keyboard hook or tray. Closing the window ends the process.
+pub fn run_files_host(path: Option<PathBuf>) {
+    let event_loop = match EventLoop::<UserEvent>::with_user_event().build() {
+        Ok(event_loop) => event_loop,
+        Err(err) => {
+            logutil::error(&format!("files host: EventLoop build failed: {err}"));
+            return;
+        }
+    };
+    event_loop.listen_device_events(winit::event_loop::DeviceEvents::Never);
+    let proxy = event_loop.create_proxy();
+    let files_proxy = proxy.clone();
+    crate::files::set_opener(move |path| {
+        let _ = files_proxy.send_event(UserEvent::OpenFilesAt(path));
+    });
+    let open_with_proxy = proxy.clone();
+    open_with::set_opener(move |path| {
+        let _ = open_with_proxy.send_event(UserEvent::OpenWith(path));
+    });
+    logutil::info(&format!("files host: start at {path:?}"));
+    let mut app = ShellApp::new(Vec::new(), proxy);
+    app.files_host = true;
+    app.files_host_start = Some(path.unwrap_or_default());
+    if let Err(err) = event_loop.run_app(&mut app) {
+        logutil::error(&format!("files host: event loop exited: {err}"));
+    }
+    logutil::info("files host: exit");
+}
+
 pub fn run(groups: Vec<StartGroup>) {
     let event_loop = match EventLoop::<UserEvent>::with_user_event().build() {
         Ok(event_loop) => event_loop,
@@ -779,6 +819,14 @@ pub fn run(groups: Vec<StartGroup>) {
     let media_proxy = proxy.clone();
     crate::media::start(move || {
         let _ = media_proxy.send_event(UserEvent::RequestRedraw(None));
+    });
+    let shot_proxy = proxy.clone();
+    crate::screenshot::set_done_sink(move |done| {
+        let _ = shot_proxy.send_event(UserEvent::ShotDone(done));
+    });
+    let sysstat_proxy = proxy.clone();
+    crate::sysstat::start(move || {
+        let _ = sysstat_proxy.send_event(UserEvent::RequestRedraw(None));
     });
     let toast_proxy = proxy.clone();
     notifications::watch(move |toast| {
@@ -1072,6 +1120,10 @@ struct ShellApp {
     files_scroll_to: Option<usize>,
     /// Ctrl / Shift / Alt as the Files window last heard them (`ModifiersChanged`).
     files_mods: winit::keyboard::ModifiersState,
+    /// This process is the Files host (`--files`): only the Files window, nothing of the shell.
+    files_host: bool,
+    /// Where the host opens (empty = the roots), taken at `resumed`.
+    files_host_start: Option<PathBuf>,
     /// The column the Files list is sorted by, and descending.
     files_sort: (crate::files::SortKey, bool),
     personalize: Option<PopoutWin>,
@@ -1092,6 +1144,8 @@ struct ShellApp {
     balloon: Option<(tray::Balloon, Instant)>,
     /// The toast on show in the balloon window: its id and sender (a click starts it).
     toast_sender: Option<(u32, String)>,
+    /// The screenshot banner showing: its uid and the PNG a click opens.
+    shot_open: Option<(u32, std::path::PathBuf)>,
     /// Toasts that came while another was on show — each gets its turn.
     toast_queue: VecDeque<notifications::NewToast>,
     run_text: String,
@@ -1258,6 +1312,8 @@ impl ShellApp {
             files_focus: None,
             files_scroll_to: None,
             files_mods: winit::keyboard::ModifiersState::empty(),
+            files_host: false,
+            files_host_start: None,
             files_sort: (crate::files::SortKey::Name, false),
             run_win: None,
             open_with_win: None,
@@ -1267,6 +1323,7 @@ impl ShellApp {
             balloon_win: None,
             balloon: None,
             toast_sender: None,
+            shot_open: None,
             toast_queue: VecDeque::new(),
             run_text: String::new(),
             run_focus: false,
@@ -1361,6 +1418,8 @@ impl ShellApp {
                 let s = settings::load();
                 crate::browser::set_redirect_enabled(s.redirect_edge_to_default_browser);
                 crate::files::set_own_folder_windows(s.own_folder_windows);
+                chrome::set_bar_scale(s.bar_scale);
+                chrome::set_bar_island(s.bar_island);
                 s
             },
             bt_devices: Vec::new(),
@@ -1403,7 +1462,7 @@ impl ShellApp {
 
         let bar_attrs = WindowAttributes::default()
             .with_title("LiteShellBar")
-            .with_inner_size(LogicalSize::new(800.0, chrome::BAR_HEIGHT_DIP))
+            .with_inner_size(LogicalSize::new(800.0, chrome::bar_height()))
             .with_resizable(false)
             .with_decorations(false)
             .with_visible(false)
@@ -1662,10 +1721,15 @@ impl ShellApp {
             .with_resizable(resize_limits.is_some())
             .with_decorations(false)
             .with_visible(false)
-            .with_window_level(WindowLevel::AlwaysOnTop)
-            .with_skip_taskbar(true)
+            // The Files host's window is an app window (bar button, Alt+Tab, not on top).
+            .with_window_level(if self.files_host { WindowLevel::Normal } else { WindowLevel::AlwaysOnTop })
+            .with_skip_taskbar(!self.files_host)
             .with_corner_preference(CornerPreference::Round)
-            .with_undecorated_shadow(true);
+            .with_undecorated_shadow(true)
+            // Floating windows the user sizes (Files, Personalize…): «Видимість вікон» is the
+            // alpha of their background only — the content stays opaque (needs the alpha GL
+            // config of `GlutinWindowContext`).
+            .with_transparent(resize_limits.is_some());
         if free {
             // Its title bar is a real one to the system (M1) — but never maximise / snap.
             attrs = attrs.with_enabled_buttons(WindowButtons::CLOSE);
@@ -2032,7 +2096,11 @@ impl ShellApp {
             PopoutId::DesksOverview,
         ] {
             if let Some(pop) = self.popout(id) {
-                chrome::apply_style(&pop.surface.egui_glow.egui_ctx);
+                if pop.surface.transparent {
+                    chrome::apply_style_alpha(&pop.surface.egui_glow.egui_ctx, self.settings.popout_opacity);
+                } else {
+                    chrome::apply_style(&pop.surface.egui_glow.egui_ctx);
+                }
                 if let Some(hwnd) = pop.surface.hwnd().filter(|_| immersive) {
                     apply_immersive_dark(hwnd, chrome::is_dark());
                 }
@@ -2042,8 +2110,10 @@ impl ShellApp {
 
     /// N2 — layered alpha on Free floating windows. The bar is not layered: its body
     /// alpha is painted (`chrome::bar_body`) so icons stay opaque.
+    /// The floating windows' opacity is their background fill now (`panel_fill`): repaint,
+    /// and drop the old whole-window alpha a window may still carry.
     fn apply_opacity_all(&mut self) {
-        let free_a = self.settings.popout_opacity;
+        let free_a = 1.0;
         for id in [
             PopoutId::Files,
             PopoutId::Personalize,
@@ -2055,6 +2125,10 @@ impl ShellApp {
                 if let Some(hwnd) = pop.surface.hwnd() {
                     apply_hwnd_opacity(hwnd, free_a);
                 }
+                if pop.surface.transparent {
+                    chrome::apply_style_alpha(&pop.surface.egui_glow.egui_ctx, self.settings.popout_opacity);
+                }
+                pop.surface.window().request_redraw();
             }
         }
     }
@@ -2260,7 +2334,44 @@ impl ShellApp {
             self.clear_thumb_preview();
             self.hide_dismissible_popouts(event_loop);
         }
-        crate::screenshot::spawn(kind, foreground.0 as isize, hid);
+        crate::screenshot::spawn(kind, foreground.0 as isize, hid, self.settings.screenshot_save);
+    }
+
+    /// «Знімок екрана»: size, clipboard, where the PNG went; a click opens the PNG.
+    fn show_shot_banner(&mut self, done: crate::screenshot::ShotDone, event_loop: &ActiveEventLoop) {
+        if !self.settings.screenshot_notify || self.settings.toasts_quiet {
+            return;
+        }
+        // Not a tray balloon (`callback` 0) and an id no toast uses.
+        const SHOT_BALLOON_UID: u32 = 0x5C5C_0001;
+        let mut text = format!(
+            "{} × {} · {}",
+            done.width,
+            done.height,
+            loc::t("скопійовано в буфер", "copied to the clipboard")
+        );
+        if let Some(name) = done.path.as_ref().and_then(|p| p.file_name()) {
+            text.push_str(&format!(
+                "\n{} {}",
+                loc::t("Збережено:", "Saved:"),
+                name.to_string_lossy()
+            ));
+        }
+        self.toast_sender = None;
+        self.shot_open = done.path.map(|path| (SHOT_BALLOON_UID, path));
+        self.show_balloon(
+            tray::Balloon {
+                hwnd: 0,
+                uid: SHOT_BALLOON_UID,
+                callback: 0,
+                version: 0,
+                app: "LiteShell".into(),
+                title: loc::t("Знімок екрана", "Screenshot").into(),
+                text,
+                kind: 0,
+            },
+            event_loop,
+        );
     }
 
     fn hide_dismissible_popouts(&mut self, event_loop: &ActiveEventLoop) {
@@ -3553,8 +3664,38 @@ impl ShellApp {
         }
     }
 
+    /// The Files host's only windows: Files and «Відкрити за допомогою».
+    fn resume_files_host(&mut self, event_loop: &ActiveEventLoop) {
+        if self.files.is_none() {
+            self.files = self.make_resizable_popout(
+                event_loop,
+                "LiteShellFiles",
+                PopoutId::Files,
+                self.popout_sizes.files_size,
+                (FILES_WIDTH_DIP, FILES_HEIGHT_DIP),
+            );
+            self.open_with_win = self.make_popout(
+                event_loop,
+                "LiteShellOpenWith",
+                OPEN_WITH_WIDTH_DIP,
+                OPEN_WITH_HEIGHT_DIP,
+                PopoutAnchor::Free,
+            );
+        }
+        if self.files.is_none() {
+            logutil::error("files host: no window — exit");
+            event_loop.exit();
+            return;
+        }
+        let start = self.files_host_start.take().unwrap_or_default();
+        self.open_files_browser(event_loop);
+        if !start.as_os_str().is_empty() {
+            self.files_enter(start, event_loop);
+        }
+    }
+
     fn open_files_browser(&mut self, event_loop: &ActiveEventLoop) {
-        if self.bar.is_none() {
+        if self.bar.is_none() && !self.files_host {
             if self.create_failed {
                 logutil::error("Win+E ignored: windows were never created");
                 return;
@@ -4463,6 +4604,12 @@ impl ShellApp {
     }
 
     fn hide_popout(&mut self, id: PopoutId, event_loop: &ActiveEventLoop) {
+        // The Files host lives for its Files window.
+        if self.files_host && id == PopoutId::Files {
+            logutil::info("files host: window closed — exit");
+            event_loop.exit();
+            return;
+        }
         if id == PopoutId::Display {
             self.display_revert();
         }
@@ -4793,7 +4940,7 @@ impl ShellApp {
             logutil::error("place_bar: monitor rect failed");
             return;
         };
-        let overflow = (bar_logic::wave_overflow_dip(chrome::TILE_SIZE_DIP, chrome::BAR_HEIGHT_DIP)
+        let overflow = (bar_logic::wave_overflow_dip(chrome::tile_size(), chrome::bar_height())
             * scale)
             .round() as i32;
         let edge = match self.settings.edge {
@@ -4868,10 +5015,20 @@ impl ShellApp {
             self.settings.auto_hide,
             self.auto_hide_revealed,
         ));
+        // «Плаваючий острів»: reserve the island's margin on its inner side too, so maximized
+        // windows stop that far short of it rather than touching it.
+        let gap = (chrome::bar_island_margin() * scale).round() as i32;
+        let mut reserve = bar_rect;
+        match self.settings.edge {
+            BarEdge::Bottom => reserve.top -= gap,
+            BarEdge::Top => reserve.bottom += gap,
+            BarEdge::Left => reserve.right += gap,
+            BarEdge::Right => reserve.left -= gap,
+        }
         work_area::apply_for_bar_mode(
             bar_hwnd,
             monitor,
-            bar_rect,
+            reserve,
             self.settings.edge,
             self.settings.auto_hide,
         );
@@ -4925,7 +5082,7 @@ impl ShellApp {
         while self.extra_bars.len() < others.len() {
             let attrs = WindowAttributes::default()
                 .with_title("LiteShellBar")
-                .with_inner_size(LogicalSize::new(800.0, chrome::BAR_HEIGHT_DIP))
+                .with_inner_size(LogicalSize::new(800.0, chrome::bar_height()))
                 .with_resizable(false)
                 .with_decorations(false)
                 .with_visible(false)
@@ -4971,7 +5128,7 @@ impl ShellApp {
                 continue;
             };
             let overflow =
-                (bar_logic::wave_overflow_dip(chrome::TILE_SIZE_DIP, chrome::BAR_HEIGHT_DIP)
+                (bar_logic::wave_overflow_dip(chrome::tile_size(), chrome::bar_height())
                     * scale)
                     .round() as i32;
             let edge = match edge_setting {
@@ -5653,7 +5810,7 @@ impl ShellApp {
             }
             let skip = self.our_hwnds();
             let overflow = taskbar::list_overflow(&skip);
-            let px = chrome::BAR_ICON_SIZE as i32;
+            let px = chrome::bar_icon_size() as i32;
             let mut overflow_fail = HashSet::new();
             if let Some(pop) = self.overflow.as_ref() {
                 let ctx = pop.surface.egui_glow.egui_ctx.clone();
@@ -5793,6 +5950,7 @@ impl ShellApp {
             None
         };
         let (cmd, hide, used) = {
+            let popout_opacity = self.settings.popout_opacity;
             let Some(pop) = self.popout_mut(id) else {
                 self.wallpaper_picker = picker;
                 return;
@@ -5806,10 +5964,28 @@ impl ShellApp {
             } else {
                 Margin::same(chrome::PAD_PANEL)
             };
+            // The outline that stays when the background goes (transparent windows).
+            let panel_stroke = if pop.surface.transparent {
+                Stroke::new(1.0_f32, chrome::muted())
+            } else {
+                Stroke::NONE
+            };
+            // A transparent window shows its own corners: round them as DWM rounds the frame.
+            let panel_radius = if pop.surface.transparent {
+                egui::CornerRadius::same(chrome::RADIUS_DWM)
+            } else {
+                chrome::panel_rounding()
+            };
+            let panel_fill = if pop.surface.transparent {
+                chrome::bar_body(popout_opacity)
+            } else {
+                chrome::panel()
+            };
+            let surface_alpha = if pop.surface.transparent { popout_opacity } else { 1.0 };
             let mut cmd = BarCmd::None;
             let mut hide = false;
             let mut used = Vec2::ZERO;
-            if let Err(err) = pop.surface.run_and_swap(|ctx| {
+            if let Err(err) = chrome::with_surface_alpha(surface_alpha, || pop.surface.run_and_swap(|ctx| {
                 let files_escape_up =
                     id == PopoutId::Files && files_cwd.is_some() && ctx.input(|i| i.key_pressed(Key::Escape));
                 // Esc leaves the wallpaper / colour picker, not the window.
@@ -5822,9 +5998,10 @@ impl ShellApp {
                 egui::CentralPanel::default()
                     .frame(
                         Frame::new()
-                            .fill(chrome::panel())
+                            .fill(panel_fill)
                             .inner_margin(margin)
-                            .corner_radius(chrome::panel_rounding())
+                            .corner_radius(panel_radius)
+                            .stroke(panel_stroke)
                             .shadow(chrome::panel_shadow()),
                     )
                     .show(ctx, |ui| {
@@ -5956,7 +6133,7 @@ impl ShellApp {
                             })
                             .inner;
                     });
-            }) {
+            })) {
                 logutil::error(&err);
             }
             (cmd, hide, used)
@@ -6048,7 +6225,7 @@ impl ShellApp {
             OverflowPanel::Windows => {
                 let (w, h) = bar_logic::windows_overflow_size(
                     bar_hidden.len(),
-                    chrome::TILE_SIZE_DIP,
+                    chrome::tile_size(),
                     8.0,
                     chrome::WINDOWS_OVERFLOW_HEADER_DIP,
                     chrome::WINDOWS_OVERFLOW_MAX_VISIBLE,
@@ -6128,7 +6305,7 @@ impl ShellApp {
             && self.overflow_panel == OverflowPanel::Tray;
         let seat_overflow_open = self.popout_visible(PopoutId::Overflow)
             && self.overflow_panel == OverflowPanel::Windows;
-        let px = chrome::BAR_ICON_SIZE as i32;
+        let px = chrome::bar_icon_size() as i32;
         // Slower poll once LiteShell owns the tray host — cuts EnumWindows/clone churn.
         let tray_interval = if self.settings.corner_tray.is_empty() {
             Duration::from_secs(2)
@@ -6807,6 +6984,11 @@ impl ShellApp {
                         notifications::launch_sender(&aumid);
                     }
                 }
+                if let Some((id, path)) = self.shot_open.take() {
+                    if toast == Some(id) {
+                        taskbar::open_uri(&path.to_string_lossy());
+                    }
+                }
                 self.end_balloon(tray::NIN_BALLOONUSERCLICK, event_loop);
             }
             BarCmd::BalloonClose => self.end_balloon(tray::NIN_BALLOONTIMEOUT, event_loop),
@@ -6903,6 +7085,10 @@ impl ShellApp {
                 self.dismiss_for_launch(event_loop);
                 taskbar::open_uri("taskmgr");
             }
+            BarCmd::OpenRecycleBin => {
+                self.dismiss_for_launch(event_loop);
+                taskbar::open_uri("shell:RecycleBinFolder");
+            }
             BarCmd::OpenLiteShellDir => {
                 self.dismiss_for_launch(event_loop);
                 let dir = crate::logutil::app_dir();
@@ -6947,10 +7133,20 @@ impl ShellApp {
                     self.settings.show_on_all_displays != next.show_on_all_displays;
                 let hide_native_changed =
                     self.settings.hide_native_taskbar != next.hide_native_taskbar;
+                let bar_size_changed = (self.settings.bar_scale - next.bar_scale).abs() > f32::EPSILON
+                    || self.settings.bar_island != next.bar_island;
+                if bar_size_changed {
+                    chrome::set_bar_scale(next.bar_scale);
+                    chrome::set_bar_island(next.bar_island);
+                }
                 let theme_changed = self.settings.theme != next.theme
                     || self.settings.panel_rgb != next.panel_rgb
                     || self.settings.accent_from_wallpaper != next.accent_from_wallpaper;
-                let bar_look_changed = (self.settings.bar_opacity - next.bar_opacity).abs()
+                let bar_look_changed = self.settings.bar_blocks != next.bar_blocks
+                    || self.settings.status_order != next.status_order
+                    || self.settings.launcher_order != next.launcher_order
+                    || self.settings.apps_align != next.apps_align
+                    || (self.settings.bar_opacity - next.bar_opacity).abs()
                     > f32::EPSILON
                     || self.settings.edge_accent_enabled != next.edge_accent_enabled
                     || self.settings.edge_accent_rgb != next.edge_accent_rgb;
@@ -7008,6 +7204,13 @@ impl ShellApp {
                 if hide_native_changed {
                     crate::explorer_bar::sync_with_setting(self.settings.hide_native_taskbar);
                     self.last_bar_geom = None;
+                }
+                if bar_size_changed {
+                    // New thickness: the bar window, the reserved work area and the flyouts
+                    // beside it all follow on the next geometry pass.
+                    self.last_bar_geom = None;
+                    self.need_sync_extra_bars = true;
+                    self.request_bar_redraw();
                 }
                 if declutter_on {
                     crate::slim_hosts::apply_taskbar_declutter();
@@ -7156,6 +7359,10 @@ const BOOT_TOGGLE_GRACE: Duration = Duration::from_millis(500);
 
 impl ApplicationHandler<UserEvent> for ShellApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.files_host {
+            self.resume_files_host(event_loop);
+            return;
+        }
         event_loop.set_control_flow(self.wait_flow());
         self.attach_displays(event_loop);
         // N7 — startup sweep: accent border on our windows and the already open ones.
@@ -7475,6 +7682,7 @@ impl ApplicationHandler<UserEvent> for ShellApp {
             ),
             UserEvent::Window(key) => crate::window_snap::apply(key),
             UserEvent::Screenshot(kind) => self.take_screenshot(event_loop, kind),
+            UserEvent::ShotDone(done) => self.show_shot_banner(done, event_loop),
             UserEvent::RequestRedraw(source) => {
                 self.request_bar_redraw();
                 self.request_live_popouts(source);
@@ -7582,12 +7790,27 @@ impl ApplicationHandler<UserEvent> for ShellApp {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.files_host {
+            event_loop.set_control_flow(ControlFlow::Wait);
+            return;
+        }
         self.note_last_app_hwnd();
         self.tick_foreground(event_loop);
         event_loop.set_control_flow(self.wait_flow());
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        // The Files host owns nothing of the shell: no work area, taskbar, accent borders or
+        // frozen ShellHost to give back — only its own windows (and the size the user chose).
+        if self.files_host {
+            self.save_popout_sizes();
+            for id in [PopoutId::Files, PopoutId::OpenWith] {
+                if let Some(pop) = self.popout_mut(id) {
+                    pop.surface.destroy();
+                }
+            }
+            return;
+        }
         crate::slim_hosts::release_shellhost();
         self.close_wallpaper_picker();
         self.save_popout_sizes();
@@ -8727,6 +8950,11 @@ fn paint_bar(
         .frame(
             Frame::new()
                 .fill(chrome::bar_body(settings.bar_opacity))
+                .corner_radius(if settings.bar_island {
+                    egui::CornerRadius::same(chrome::BAR_ISLAND_RADIUS)
+                } else {
+                    egui::CornerRadius::ZERO
+                })
                 // Cross-axis pad keeps hover expansion+stroke inside the HWND;
                 // along-axis pad keeps launcher/cluster edges from clipping too.
                 .inner_margin(if edge.is_vertical() {
@@ -8826,8 +9054,8 @@ fn paint_start_button(ui: &mut egui::Ui, cmd: &mut BarCmd) {
 
 fn paint_task_view_button(ui: &mut egui::Ui, cmd: &mut BarCmd) {
     let button = ui.add_sized(
-        Vec2::splat(chrome::TILE_SIZE_DIP),
-        Button::new(chrome::glyph_text(chrome::GLYPH_TASK_VIEW))
+        Vec2::splat(chrome::tile_size()),
+        Button::new(chrome::bar_glyph_text(chrome::GLYPH_TASK_VIEW))
             .fill(Color32::TRANSPARENT)
                         .sense(Sense::click())
                         .corner_radius(chrome::row_rounding()),
@@ -8853,8 +9081,8 @@ fn paint_task_view_button(ui: &mut egui::Ui, cmd: &mut BarCmd) {
 
 fn paint_search_button(ui: &mut egui::Ui, cmd: &mut BarCmd) {
     let button = ui.add_sized(
-        Vec2::splat(chrome::TILE_SIZE_DIP),
-        Button::new(chrome::glyph_text(chrome::GLYPH_SEARCH))
+        Vec2::splat(chrome::tile_size()),
+        Button::new(chrome::bar_glyph_text(chrome::GLYPH_SEARCH))
             .fill(Color32::TRANSPARENT)
             .sense(Sense::click())
             .corner_radius(chrome::row_rounding()),
@@ -8867,8 +9095,70 @@ fn paint_search_button(ui: &mut egui::Ui, cmd: &mut BarCmd) {
     }
 }
 
+/// Length of `module` along the bar (DIP, at the bar's scale; 0 = hidden): the same budget the
+/// old fixed blocks had, now per module so any module fits whichever block holds it.
+fn module_len(
+    module: crate::settings::StatusModule,
+    settings: &Settings,
+    status: &StatusChips,
+    corner_n: usize,
+    vertical: bool,
+) -> f32 {
+    use crate::settings::StatusModule as M;
+    let s = chrome::bar_scale();
+    let tile = chrome::tile_size();
+    let chip = if vertical { bar_logic::STATUS_CHIP_DIP + 4.0 } else { bar_logic::STATUS_CHIP_DIP } * s;
+    match module {
+        M::Start => tile + 4.0,
+        M::Search if settings.show_search => tile + 4.0,
+        M::TaskView if settings.show_task_view => tile + 4.0 + DESK_INDICATOR_DIP,
+        M::Clock => {
+            let date = if settings.show_date { 16.0 } else { 0.0 };
+            (if vertical { 40.0 } else { 88.0 } + date) * s
+        }
+        M::Language if settings.show_language => {
+            (if vertical { bar_logic::STATUS_CHIP_DIP } else { 48.0 }) * s
+        }
+        M::Overflow if settings.show_overflow => chip,
+        M::Wifi if settings.show_wifi => chip,
+        M::Bluetooth if settings.show_bluetooth => chip,
+        M::Volume if settings.show_volume => chip,
+        M::Battery if settings.show_battery && status.battery.present => chip,
+        M::Corner => corner_n.min(8) as f32 * chip,
+        M::Media if settings.show_media && crate::media::brief().is_some() => {
+            if vertical { chip } else { chip + MEDIA_LABEL_DIP * s }
+        }
+        M::System if settings.show_system => {
+            if vertical { chip + 8.0 * s } else { SYSTEM_LABEL_DIP * s }
+        }
+        M::Recycle if settings.show_recycle => chip,
+        _ => 0.0,
+    }
+}
+
+/// Track title / artist beside the bar's ⏯ (horizontal bar).
+const MEDIA_LABEL_DIP: f32 = 150.0;
+/// «ЦП 12 % · 8,1 ГБ» (horizontal bar).
+const SYSTEM_LABEL_DIP: f32 = 112.0;
+
+/// A block's length: its modules plus the padding the blocks always had.
+fn block_len(
+    modules: &[crate::settings::StatusModule],
+    settings: &Settings,
+    status: &StatusChips,
+    corner_n: usize,
+    vertical: bool,
+) -> f32 {
+    modules
+        .iter()
+        .map(|m| module_len(*m, settings, status, corner_n, vertical))
+        .sum::<f32>()
+        + 8.0 * chrome::bar_scale()
+}
+
+#[allow(dead_code)]
 fn launcher_side_buttons_dip(settings: &Settings) -> f32 {
-    let tile = chrome::TILE_SIZE_DIP + 4.0;
+    let tile = chrome::tile_size() + 4.0;
     let mut extra = 0.0;
     if settings.show_search {
         extra += tile;
@@ -8878,16 +9168,6 @@ fn launcher_side_buttons_dip(settings: &Settings) -> f32 {
         extra += tile + DESK_INDICATOR_DIP;
     }
     extra
-}
-
-fn paint_launcher_buttons(ui: &mut egui::Ui, settings: &Settings, cmd: &mut BarCmd) {
-    paint_start_button(ui, cmd);
-    if settings.show_search {
-        paint_search_button(ui, cmd);
-    }
-    if settings.show_task_view {
-        paint_task_view_button(ui, cmd);
-    }
 }
 
 fn paint_bar_horizontal(
@@ -8914,26 +9194,20 @@ fn paint_bar_horizontal(
 ) {
     let full = ui.max_rect();
     ui.allocate_rect(full, Sense::hover());
-    let tile = chrome::TILE_SIZE_DIP;
+    let tile = chrome::tile_size();
     let pitch = tile + 2.0;
-    let start_w = tile + 12.0 + launcher_side_buttons_dip(settings);
     let corner_n = corner_tray_icons(tray_icons, &settings.corner_tray).len().min(8);
-    let status_w = bar_logic::status_cluster_width(
-        settings.show_date,
-        settings.show_language,
-        settings.show_overflow,
-        settings.show_volume,
-        settings.show_bluetooth,
-        settings.show_wifi,
-        settings.show_battery && status.battery.present,
-        corner_n,
-    ) + if settings.show_desktop {
+    let (launcher_mods, status_mods) = settings.bar_modules();
+    crate::sysstat::set_wanted(settings.show_system, settings.show_recycle);
+    let start_w = block_len(&launcher_mods, settings, status, corner_n, false);
+    let status_w = block_len(&status_mods, settings, status, corner_n, false) + if settings.show_desktop {
         bar_logic::SHOW_DESKTOP_DIP
     } else {
         0.0
     };
-    let bands = bar_logic::dock_bands(full.width(), start_w, status_w, 8.0);
-    let thick = chrome::BAR_HEIGHT_DIP.min(full.height());
+    let bands = bar_logic::dock_bands_ordered(full.width(), start_w, status_w, 8.0, bar_order_ids(settings));
+    note_bar_spans(&bands);
+    let thick = chrome::bar_height().min(full.height());
     let strip_top = if settings.edge == BarEdge::Bottom {
         full.bottom() - thick
     } else {
@@ -8975,18 +9249,40 @@ fn paint_bar_horizontal(
     let extra_if_centered = if show_ellipsis {
         0.0
     } else {
-        bar_logic::strip_lead_space(
-            hotseat_rect.width(),
+        apps_lead(
+            settings,
+            bar_logic::strip_lead_space(
+                hotseat_rect.width(),
             shown.len() + usize::from(show_ellipsis),
             tile,
             2.0,
+            ),
         )
     };
 
     ui.scope_builder(UiBuilder::new().max_rect(launcher_rect), |ui| {
         ui.set_clip_rect(launcher_rect.expand(BAR_HOVER_OUTLINE_PAD));
         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-            paint_launcher_buttons(ui, settings, cmd);
+            paint_status_cluster(
+                ui,
+                clock,
+                status,
+                volume,
+                wifi_open,
+                vol_open,
+                bt_open,
+                overflow_open,
+                calendar_open,
+                lang_open,
+                battery_open,
+                settings,
+                lang,
+                cmd,
+                false,
+                tray_icons,
+                textures,
+                &launcher_mods,
+            );
         });
     });
     ui.scope_builder(UiBuilder::new().max_rect(hotseat_rect), |ui| {
@@ -9026,11 +9322,30 @@ fn paint_bar_horizontal(
                 false,
                 tray_icons,
                 textures,
+                &status_mods,
             );
         });
     });
     if let Some(strip) = desktop_strip {
         paint_show_desktop(ui, strip, cmd);
+    }
+}
+
+/// `Settings::bar_order` as `dock_bands_ordered` takes it.
+fn bar_order_ids(settings: &Settings) -> [u8; 3] {
+    settings.bar_order().map(|block| match block {
+        crate::settings::BarBlock::Launcher => 0,
+        crate::settings::BarBlock::Apps => 1,
+        crate::settings::BarBlock::Status => 2,
+    })
+}
+
+/// Lead space before the app buttons for `Settings::apps_align` (centred = half the slack).
+fn apps_lead(settings: &Settings, centred: f32) -> f32 {
+    match settings.apps_align {
+        crate::settings::AppsAlign::Start => 0.0,
+        crate::settings::AppsAlign::Center => centred,
+        crate::settings::AppsAlign::End => centred * 2.0,
     }
 }
 
@@ -9046,7 +9361,7 @@ fn dock_edge(edge: BarEdge) -> bar_logic::DockEdge {
 /// Pull the hotseat off the docked edge so resting tiles (Align::Max/Min) share the
 /// status-strip midline on every edge; the wave still grows inward from there.
 fn hotseat_inset_rect(rect: Rect, thick: f32, edge: BarEdge) -> Rect {
-    let inset = bar_logic::hotseat_cross_inset(thick, chrome::TILE_SIZE_DIP);
+    let inset = bar_logic::hotseat_cross_inset(thick, chrome::tile_size());
     let (left, top, right, bottom) = bar_logic::hotseat_layout_rect(
         rect.left(),
         rect.top(),
@@ -9228,8 +9543,8 @@ fn paint_seat_ellipsis(ui: &mut egui::Ui, overflow_open: bool, cmd: &mut BarCmd)
         chrome::elevated()
     };
     let btn = ui.add_sized(
-        Vec2::splat(chrome::TILE_SIZE_DIP.min(ui.available_width().max(22.0))),
-        Button::new(chrome::glyph_text(chrome::GLYPH_MORE))
+        Vec2::splat(chrome::tile_size().min(ui.available_width().max(22.0))),
+        Button::new(chrome::bar_glyph_text(chrome::GLYPH_MORE))
             .fill(fill)
             .sense(Sense::click())
             .corner_radius(chrome::row_rounding()),
@@ -9266,26 +9581,20 @@ fn paint_bar_vertical(
 ) {
     let full = ui.max_rect();
     ui.allocate_rect(full, Sense::hover());
-    let tile = chrome::TILE_SIZE_DIP;
+    let tile = chrome::tile_size();
     let pitch = tile + 2.0;
-    let start_h = tile + 8.0 + launcher_side_buttons_dip(settings);
     let corner_n = corner_tray_icons(tray_icons, &settings.corner_tray).len().min(8);
-    let status_h = bar_logic::status_cluster_height(
-        settings.show_date,
-        settings.show_language,
-        settings.show_overflow,
-        settings.show_volume,
-        settings.show_bluetooth,
-        settings.show_wifi,
-        settings.show_battery && status.battery.present,
-        corner_n,
-    ) + if settings.show_desktop {
+    let (launcher_mods, status_mods) = settings.bar_modules();
+    crate::sysstat::set_wanted(settings.show_system, settings.show_recycle);
+    let start_h = block_len(&launcher_mods, settings, status, corner_n, true);
+    let status_h = block_len(&status_mods, settings, status, corner_n, true) + if settings.show_desktop {
         bar_logic::SHOW_DESKTOP_DIP
     } else {
         0.0
     };
-    let bands = bar_logic::dock_bands(full.height(), start_h, status_h, 4.0);
-    let thick = chrome::BAR_HEIGHT_DIP.min(full.width());
+    let bands = bar_logic::dock_bands_ordered(full.height(), start_h, status_h, 4.0, bar_order_ids(settings));
+    note_bar_spans(&bands);
+    let thick = chrome::bar_height().min(full.width());
     let strip_left = if settings.edge == BarEdge::Right {
         full.right() - thick
     } else {
@@ -9327,18 +9636,40 @@ fn paint_bar_vertical(
     let extra_if_centered = if show_ellipsis {
         0.0
     } else {
-        bar_logic::strip_lead_space(
-            hotseat_rect.height(),
+        apps_lead(
+            settings,
+            bar_logic::strip_lead_space(
+                hotseat_rect.height(),
             shown.len() + usize::from(show_ellipsis),
             tile,
             2.0,
+            ),
         )
     };
 
     ui.scope_builder(UiBuilder::new().max_rect(launcher_rect), |ui| {
         ui.set_clip_rect(launcher_rect.expand(BAR_HOVER_OUTLINE_PAD));
         ui.with_layout(Layout::top_down(Align::Center), |ui| {
-            paint_launcher_buttons(ui, settings, cmd);
+            paint_status_cluster(
+                ui,
+                clock,
+                status,
+                volume,
+                wifi_open,
+                vol_open,
+                bt_open,
+                overflow_open,
+                calendar_open,
+                lang_open,
+                battery_open,
+                settings,
+                lang,
+                cmd,
+                true,
+                tray_icons,
+                textures,
+                &launcher_mods,
+            );
         });
     });
     ui.scope_builder(UiBuilder::new().max_rect(hotseat_rect), |ui| {
@@ -9380,6 +9711,7 @@ fn paint_bar_vertical(
                 true,
                 tray_icons,
                 textures,
+                &status_mods,
             );
         });
     });
@@ -9456,6 +9788,7 @@ fn paint_status_cluster(
     vertical: bool,
     tray_icons: &[TrayIcon],
     textures: &HashMap<String, TextureHandle>,
+    modules: &[crate::settings::StatusModule],
 ) {
     let paint_clock = |ui: &mut egui::Ui, cmd: &mut BarCmd| {
         let fill = if calendar_open {
@@ -9472,8 +9805,8 @@ fn paint_status_cluster(
             let (hour, minute, date_short) =
                 bar_logic::vertical_clock_lines(&clock.time, clock.date.as_deref());
             let clock_size = Vec2::new(
-                ui.available_width().min(chrome::TILE_SIZE_DIP).max(22.0),
-                bar_logic::vertical_clock_height(settings.show_date),
+                ui.available_width().min(chrome::tile_size()).max(22.0),
+                bar_logic::vertical_clock_height(settings.show_date) * chrome::bar_scale(),
             );
             ui.allocate_ui_with_layout(
                 clock_size,
@@ -9483,13 +9816,13 @@ fn paint_status_cluster(
                     ui.spacing_mut().item_spacing.y = 0.0;
                     ui.add(
                         egui::Label::new(
-                            RichText::new(hour).color(chrome::text()).size(13.0).strong(),
+                            RichText::new(hour).color(chrome::text()).size(13.0 * chrome::bar_scale()).strong(),
                         )
                         .truncate(),
                     );
                     ui.add(
                         egui::Label::new(
-                            RichText::new(minute).color(chrome::text()).size(13.0).strong(),
+                            RichText::new(minute).color(chrome::text()).size(13.0 * chrome::bar_scale()).strong(),
                         )
                         .truncate(),
                     );
@@ -9497,7 +9830,7 @@ fn paint_status_cluster(
                         if let Some(date) = date_short {
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new(date).color(chrome::muted()).size(10.0),
+                                    RichText::new(date).color(chrome::muted()).size(10.0 * chrome::bar_scale()),
                                 )
                                 .truncate(),
                             );
@@ -9512,7 +9845,7 @@ fn paint_status_cluster(
                     egui::Label::new(
                         RichText::new(&clock.time)
                             .color(chrome::text())
-                            .size(16.0)
+                            .size(16.0 * chrome::bar_scale())
                             .strong(),
                     )
                     .truncate(),
@@ -9521,7 +9854,9 @@ fn paint_status_cluster(
                     if let Some(date) = clock.date.as_deref() {
                         ui.add(
                             egui::Label::new(
-                                RichText::new(date).color(chrome::muted()).size(12.0),
+                                RichText::new(date)
+                                    .color(chrome::muted())
+                                    .size(12.0 * chrome::bar_scale()),
                             )
                             .truncate(),
                         );
@@ -9554,7 +9889,7 @@ fn paint_status_cluster(
             chrome::elevated()
         };
         let lang_btn = ui.add_sized(
-            Vec2::splat(chrome::TILE_SIZE_DIP.min(ui.available_width()).max(22.0)),
+            Vec2::splat(chrome::tile_size().min(ui.available_width()).max(22.0)),
             Button::new(RichText::new(lang).color(chrome::text()).size(13.0).strong())
                 .fill(lang_fill)
                 .sense(Sense::click())
@@ -9578,8 +9913,8 @@ fn paint_status_cluster(
             chrome::elevated()
         };
         let ov = ui.add_sized(
-            Vec2::splat(chrome::TILE_SIZE_DIP.min(ui.available_width()).max(22.0)),
-            Button::new(chrome::glyph_text(chrome::GLYPH_CHEVRON_UP))
+            Vec2::splat(chrome::tile_size().min(ui.available_width()).max(22.0)),
+            Button::new(chrome::bar_glyph_text(chrome::GLYPH_CHEVRON_UP))
                 .fill(fill)
                 .sense(Sense::click())
                 .corner_radius(chrome::row_rounding()),
@@ -9598,8 +9933,8 @@ fn paint_status_cluster(
         for icon in corner_tray_icons(tray_icons, &settings.corner_tray) {
             let tex_key = icon.texture_key();
             let image = textures.get(&tex_key).map(|tex| {
-                Image::new((tex.id(), Vec2::splat(chrome::BAR_ICON_SIZE)))
-                    .fit_to_exact_size(Vec2::splat(chrome::BAR_ICON_SIZE))
+                Image::new((tex.id(), Vec2::splat(chrome::bar_icon_size())))
+                    .fit_to_exact_size(Vec2::splat(chrome::bar_icon_size()))
             });
             let inner = if let Some(image) = image {
                 Button::image(image)
@@ -9613,7 +9948,7 @@ fn paint_status_cluster(
                 Button::new(RichText::new(letter).color(chrome::text()).size(12.0))
             };
             let button = ui.add_sized(
-                Vec2::splat(chrome::TILE_SIZE_DIP.min(ui.available_width()).max(22.0)),
+                Vec2::splat(chrome::tile_size().min(ui.available_width()).max(22.0)),
                 inner
                     .fill(chrome::elevated())
                     .sense(Sense::click_and_drag())
@@ -9687,92 +10022,231 @@ fn paint_status_cluster(
         loc::t("Wi-Fi вимкнено", "Wi-Fi off").into()
     };
 
-    if vertical {
-        paint_corner_tray(ui, cmd);
-        paint_overflow(ui, cmd);
-        if settings.show_wifi {
-            glyph_chip(
-                ui,
-                chrome::GLYPH_WIFI,
-                wifi_open,
-                &wifi_tip,
-                status.wifi_connected,
-                cmd,
-                BarCmd::ToggleWifi,
-                None,
-            );
+    // The user's order (Personalize → «Панель» → «Розкладка»); the same along a vertical bar.
+    let _ = vertical;
+    for module in modules.iter().copied() {
+        use crate::settings::StatusModule as M;
+        match module {
+            M::Start => paint_start_button(ui, cmd),
+            M::Search if settings.show_search => paint_search_button(ui, cmd),
+            M::TaskView if settings.show_task_view => paint_task_view_button(ui, cmd),
+            M::Corner => paint_corner_tray(ui, cmd),
+            M::Overflow => paint_overflow(ui, cmd),
+            M::Wifi if settings.show_wifi => {
+                glyph_chip(
+                    ui,
+                    chrome::GLYPH_WIFI,
+                    wifi_open,
+                    &wifi_tip,
+                    status.wifi_connected,
+                    cmd,
+                    BarCmd::ToggleWifi,
+                    None,
+                );
+            }
+            M::Bluetooth if settings.show_bluetooth => {
+                glyph_chip(
+                    ui,
+                    chrome::GLYPH_BLUETOOTH,
+                    bt_open,
+                    bt_tip,
+                    status.bluetooth_connectable,
+                    cmd,
+                    BarCmd::ToggleBluetooth,
+                    None,
+                );
+            }
+            M::Volume if settings.show_volume => {
+                glyph_chip(
+                    ui,
+                    vol_glyph,
+                    vol_open,
+                    &vol_tip,
+                    false,
+                    cmd,
+                    BarCmd::ToggleVolume,
+                    Some(volume.percent),
+                );
+            }
+            M::Battery => {
+                paint_battery_chip(ui, &status.battery, battery_open, settings.show_battery, cmd)
+            }
+            M::Language => paint_lang(ui, cmd),
+            M::Clock => paint_clock(ui, cmd),
+            M::Media if settings.show_media => paint_media_chip(ui, vertical, vol_open, cmd),
+            M::System if settings.show_system => paint_system_chip(ui, vertical, cmd),
+            M::Recycle if settings.show_recycle => paint_recycle_chip(ui, cmd),
+            _ => {}
         }
-        if settings.show_bluetooth {
-                    glyph_chip(
-                        ui,
-                        chrome::GLYPH_BLUETOOTH,
-                        bt_open,
-                        bt_tip,
-                        status.bluetooth_connectable,
-                cmd,
-                        BarCmd::ToggleBluetooth,
-                None,
-            );
-        }
-        if settings.show_volume {
-            glyph_chip(
-                ui,
-                vol_glyph,
-                vol_open,
-                &vol_tip,
-                false,
-                cmd,
-                BarCmd::ToggleVolume,
-                Some(volume.percent),
-            );
-        }
-        paint_battery_chip(ui, &status.battery, battery_open, settings.show_battery, cmd);
-        paint_lang(ui, cmd);
-        paint_clock(ui, cmd);
-                    } else {
-        paint_corner_tray(ui, cmd);
-        paint_overflow(ui, cmd);
-        if settings.show_wifi {
-                    glyph_chip(
-                        ui,
-                        chrome::GLYPH_WIFI,
-                        wifi_open,
-                        &wifi_tip,
-                        status.wifi_connected,
-                cmd,
-                        BarCmd::ToggleWifi,
-                None,
-            );
-        }
-        if settings.show_bluetooth {
-            glyph_chip(
-                ui,
-                chrome::GLYPH_BLUETOOTH,
-                bt_open,
-                bt_tip,
-                status.bluetooth_connectable,
-                cmd,
-                BarCmd::ToggleBluetooth,
-                None,
-            );
-        }
-        if settings.show_volume {
-            glyph_chip(
-                ui,
-                vol_glyph,
-                vol_open,
-                &vol_tip,
-                false,
-                cmd,
-                BarCmd::ToggleVolume,
-                Some(volume.percent),
-            );
-        }
-        paint_battery_chip(ui, &status.battery, battery_open, settings.show_battery, cmd);
-        paint_lang(ui, cmd);
-        paint_clock(ui, cmd);
     }
 }
+
+/// Now playing on the bar: ⏯ (right-click: next), and on a horizontal bar the track,
+/// which opens Quick settings with the full media card.
+fn paint_media_chip(ui: &mut egui::Ui, vertical: bool, open: bool, cmd: &mut BarCmd) {
+    use crate::media::MediaCmd;
+    let Some(media) = crate::media::brief() else {
+        return;
+    };
+    let s = chrome::bar_scale();
+    let tile = Vec2::splat(chrome::tile_size().min(ui.available_width()).max(22.0));
+    let title = if media.title.is_empty() { media.app.clone() } else { media.title.clone() };
+    let mut tip = title.clone();
+    if !media.artist.is_empty() {
+        tip.push_str(" — ");
+        tip.push_str(&media.artist);
+    }
+    tip.push_str(&format!(
+        "\n{}",
+        loc::t("ЛКМ: пауза / відтворення · ПКМ: наступний", "Click: play / pause · Right-click: next")
+    ));
+    let glyph = if media.playing { GLYPH_MEDIA_PAUSE } else { GLYPH_MEDIA_PLAY };
+    let button = ui
+        .add_sized(
+            tile,
+            Button::new(chrome::bar_glyph_text(glyph))
+                .fill(chrome::elevated())
+                .sense(Sense::click())
+                .corner_radius(chrome::row_rounding()),
+        )
+        .on_hover_text(&tip);
+    if button.clicked() && media.can_toggle {
+        *cmd = BarCmd::Media(MediaCmd::PlayPause);
+    } else if button.secondary_clicked() && media.can_next {
+        *cmd = BarCmd::Media(MediaCmd::Next);
+    }
+    if vertical {
+        return;
+    }
+    let size = Vec2::new(MEDIA_LABEL_DIP * s - 8.0, tile.y);
+    let fill = if open { chrome::selected() } else { Color32::TRANSPARENT };
+    let label = Frame::new()
+        .fill(fill)
+        .corner_radius(chrome::row_rounding())
+        .inner_margin(Margin::symmetric(4, 0))
+        .show(ui, |ui| {
+            ui.allocate_ui_with_layout(size, Layout::top_down(Align::Min), |ui| {
+                ui.set_min_size(size);
+                ui.spacing_mut().item_spacing.y = 0.0;
+                ui.add_space(((size.y - 30.0 * s) / 2.0).max(0.0));
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&title).color(chrome::text()).size(12.0 * s).strong(),
+                    )
+                    .truncate()
+                    .selectable(false),
+                );
+                let second = if media.artist.is_empty() { &media.app } else { &media.artist };
+                ui.add(
+                    egui::Label::new(RichText::new(second).color(chrome::muted()).size(11.0 * s))
+                        .truncate()
+                        .selectable(false),
+                );
+            });
+        });
+    let hit = label
+        .response
+        .interact(Sense::click())
+        .on_hover_cursor(egui::CursorIcon::Default)
+        .on_hover_text(&tip);
+    if hit.clicked() {
+        *cmd = BarCmd::ToggleVolume;
+    } else if hit.secondary_clicked() && media.can_next {
+        *cmd = BarCmd::Media(MediaCmd::Next);
+    }
+}
+
+/// CPU and memory on the bar (`sysstat`); a click opens Task Manager.
+fn paint_system_chip(ui: &mut egui::Ui, vertical: bool, cmd: &mut BarCmd) {
+    let stats = crate::sysstat::current();
+    let s = chrome::bar_scale();
+    let cpu = stats.cpu.map_or_else(|| "—".to_string(), |c| format!("{c}%"));
+    let ram = format!("{:.1}", stats.ram_used_gb).replace('.', loc::t(",", "."));
+    let tip = format!(
+        "{} {cpu}\n{} {ram} / {:.1} {} ({}%)\n{}",
+        loc::t("Процесор", "CPU"),
+        loc::t("Пам'ять", "Memory"),
+        stats.ram_total_gb,
+        loc::t("ГБ", "GB"),
+        stats.ram_pct,
+        loc::t("ЛКМ: Диспетчер завдань", "Click: Task Manager"),
+    );
+    let tile = chrome::tile_size().min(ui.available_width()).max(22.0);
+    let size = if vertical {
+        Vec2::new(tile, tile + 8.0 * s)
+    } else {
+        Vec2::new(SYSTEM_LABEL_DIP * s - 8.0, tile)
+    };
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    let hover = response.hovered();
+    ui.painter().rect_filled(
+        rect,
+        chrome::row_rounding(),
+        if hover { chrome::hover() } else { chrome::elevated() },
+    );
+    let painter = ui.painter();
+    let strong = FontId::proportional(12.0 * s);
+    let small = FontId::proportional(10.0 * s);
+    // CPU over 85 % in the accent, so a pegged core shows from the corner of an eye.
+    let cpu_color = if stats.cpu.is_some_and(|c| c >= 85) { chrome::accent() } else { chrome::text() };
+    if vertical {
+        painter.text(rect.center() - Vec2::new(0.0, 7.0 * s), egui::Align2::CENTER_CENTER, &cpu, strong, cpu_color);
+        painter.text(rect.center() + Vec2::new(0.0, 8.0 * s), egui::Align2::CENTER_CENTER, &ram, small, chrome::muted());
+    } else {
+        let left = rect.left_center() + Vec2::new(8.0 * s, 0.0);
+        let cpu_label = format!("{} {cpu}", loc::t("ЦП", "CPU"));
+        let used = painter.text(left, egui::Align2::LEFT_CENTER, &cpu_label, strong, cpu_color);
+        painter.text(
+            Pos2::new(used.right() + 8.0 * s, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            format!("{ram} {}", loc::t("ГБ", "GB")),
+            small,
+            chrome::muted(),
+        );
+    }
+    if response.on_hover_cursor(egui::CursorIcon::Default).on_hover_text(tip).clicked() {
+        *cmd = BarCmd::OpenTaskMgr;
+    }
+}
+
+/// Recycle Bin on the bar: the bin glyph, a badge with the item count; a click opens it.
+fn paint_recycle_chip(ui: &mut egui::Ui, cmd: &mut BarCmd) {
+    let stats = crate::sysstat::current();
+    let items = stats.recycle_items.unwrap_or(0);
+    let tile = Vec2::splat(chrome::tile_size().min(ui.available_width()).max(22.0));
+    let button = ui.add_sized(
+        tile,
+        Button::new(chrome::bar_glyph_text(GLYPH_RECYCLE))
+            .fill(chrome::elevated())
+            .sense(Sense::click())
+            .corner_radius(chrome::row_rounding()),
+    );
+    if items > 0 {
+        let text = if items > 99 { "99+".to_string() } else { items.to_string() };
+        let s = chrome::bar_scale();
+        let font = FontId::proportional(9.0 * s);
+        let galley = ui.painter().layout_no_wrap(text, font, Color32::WHITE);
+        let badge = Rect::from_min_size(
+            button.rect.right_top() + Vec2::new(-galley.size().x - 8.0 * s, 3.0 * s),
+            galley.size() + Vec2::new(5.0 * s, 1.0 * s),
+        );
+        ui.painter().rect_filled(badge, badge.height() / 2.0, chrome::accent());
+        ui.painter().galley(badge.min + Vec2::new(2.5 * s, 0.5 * s), galley, Color32::WHITE);
+    }
+    let mb = stats.recycle_bytes as f64 / (1024.0 * 1024.0);
+    let tip = if items == 0 {
+        loc::t("Кошик порожній", "Recycle Bin is empty").to_string()
+    } else if mb >= 1024.0 {
+        format!("{} · {items} · {:.1} {}", loc::t("Кошик", "Recycle Bin"), mb / 1024.0, loc::t("ГБ", "GB"))
+    } else {
+        format!("{} · {items} · {:.0} {}", loc::t("Кошик", "Recycle Bin"), mb.max(1.0), loc::t("МБ", "MB"))
+    };
+    if button.on_hover_text(tip).clicked() {
+        *cmd = BarCmd::OpenRecycleBin;
+    }
+}
+
+const GLYPH_RECYCLE: &str = "\u{E74D}";
 
 fn paint_battery_chip(
     ui: &mut egui::Ui,
@@ -9789,7 +10263,7 @@ fn paint_battery_chip(
     } else {
         chrome::elevated()
     };
-    let tile = Vec2::splat(chrome::TILE_SIZE_DIP.min(ui.available_width()).max(22.0));
+    let tile = Vec2::splat(chrome::tile_size().min(ui.available_width()).max(22.0));
     let percent = battery.percent.unwrap_or(0);
     let tip = match battery.percent {
         Some(value) if battery.charging => format!(
@@ -9865,10 +10339,10 @@ fn glyph_chip(
     } else {
         chrome::elevated()
     };
-    let tile = Vec2::splat(chrome::TILE_SIZE_DIP.min(ui.available_width()).max(22.0));
+    let tile = Vec2::splat(chrome::tile_size().min(ui.available_width()).max(22.0));
     let button = ui.add_sized(
         tile,
-        Button::new(chrome::glyph_text(glyph))
+        Button::new(chrome::bar_glyph_text(glyph))
             .fill(fill)
             .sense(Sense::click())
             .corner_radius(chrome::row_rounding()),
@@ -10042,15 +10516,15 @@ fn paint_task_button(
                 if let Some(pos) = ui.input(|i| i.pointer.latest_pos()) {
     let key = icons::texture_key(&slot.exe, slot.hwnd);
                     if let Some(tex) = textures.get(&key) {
-                        let ghost = Rect::from_center_size(pos, Vec2::splat(chrome::TILE_SIZE_DIP));
+                        let ghost = Rect::from_center_size(pos, Vec2::splat(chrome::tile_size()));
                         ui.painter().rect_filled(
                             ghost,
                             chrome::row_rounding(),
                             chrome::elevated().gamma_multiply(0.85),
                         );
-                        egui::Image::new((tex.id(), Vec2::splat(chrome::BAR_ICON_SIZE))).paint_at(
+                        egui::Image::new((tex.id(), Vec2::splat(chrome::bar_icon_size()))).paint_at(
                             ui,
-                            Rect::from_center_size(pos, Vec2::splat(chrome::BAR_ICON_SIZE)),
+                            Rect::from_center_size(pos, Vec2::splat(chrome::bar_icon_size())),
                         );
                     }
                 }
@@ -10178,9 +10652,9 @@ fn paint_task_tile(
     };
     let (tile_w, tile_h, icon_sz) = bar_logic::wave_button_size(
         scale,
-        chrome::TILE_SIZE_DIP,
-        chrome::TILE_SIZE_DIP,
-        chrome::BAR_ICON_SIZE,
+        chrome::tile_size(),
+        chrome::tile_size(),
+        chrome::bar_icon_size(),
         vertical,
     );
     let tile = Vec2::new(tile_w, tile_h);
@@ -10364,8 +10838,8 @@ fn paint_windows_overflow(
         for slot in bar_hidden {
             let key = icons::texture_key(&slot.exe, slot.hwnd);
             let image = textures.get(&key).map(|tex| {
-                Image::new((tex.id(), Vec2::splat(chrome::BAR_ICON_SIZE)))
-                    .fit_to_exact_size(Vec2::splat(chrome::BAR_ICON_SIZE))
+                Image::new((tex.id(), Vec2::splat(chrome::bar_icon_size())))
+                    .fit_to_exact_size(Vec2::splat(chrome::bar_icon_size()))
             });
             let text = RichText::new(&slot.title).color(chrome::text());
             let inner = if let Some(image) = image {
@@ -10377,7 +10851,7 @@ fn paint_windows_overflow(
                 inner
                     .fill(chrome::elevated())
                     .sense(Sense::click())
-                    .min_size(Vec2::new(ui.available_width(), chrome::TILE_SIZE_DIP)),
+                    .min_size(Vec2::new(ui.available_width(), chrome::tile_size())),
             );
             let (ctrl, shift) = ui.input(|i| (i.modifiers.ctrl, i.modifiers.shift));
             let group_paths: Vec<&str> = slot.group_hwnds.iter().map(|_| slot.exe.as_str()).collect();
@@ -10402,7 +10876,7 @@ fn paint_windows_overflow(
             }
         }
     };
-    let viewport = ui.available_height().max(chrome::TILE_SIZE_DIP);
+    let viewport = ui.available_height().max(chrome::tile_size());
     egui::ScrollArea::vertical()
         .max_height(viewport)
         .auto_shrink([true, false])
@@ -10438,7 +10912,7 @@ fn paint_tray_overflow(
         tray_icons.len()
     });
     ui.set_min_width(content_w);
-    let tile = chrome::TILE_SIZE_DIP;
+    let tile = chrome::tile_size();
     let paint_icon_button =
         |ui: &mut egui::Ui, title: &str, image: Option<Image<'_>>, pinned: bool| -> egui::Response {
             let inner = if let Some(image) = image {
@@ -10504,8 +10978,8 @@ fn paint_tray_overflow(
                             let pinned = corner_keys.iter().any(|k| k == &icon.pin_key())
                                 || icon.shown_on_taskbar();
                     let image = textures.get(&key).map(|tex| {
-                        Image::new((tex.id(), Vec2::splat(chrome::BAR_ICON_SIZE)))
-                            .fit_to_exact_size(Vec2::splat(chrome::BAR_ICON_SIZE))
+                        Image::new((tex.id(), Vec2::splat(chrome::bar_icon_size())))
+                            .fit_to_exact_size(Vec2::splat(chrome::bar_icon_size()))
                     });
                             let tip = format!(
                                 "{}\n{}",
@@ -10576,8 +11050,8 @@ fn paint_tray_overflow(
                         for (i, task) in overflow.iter().enumerate() {
                             let key = icons::texture_key(&task.exe_path, task.hwnd);
                             let image = textures.get(&key).map(|tex| {
-                                Image::new((tex.id(), Vec2::splat(chrome::BAR_ICON_SIZE)))
-                                    .fit_to_exact_size(Vec2::splat(chrome::BAR_ICON_SIZE))
+                                Image::new((tex.id(), Vec2::splat(chrome::bar_icon_size())))
+                                    .fit_to_exact_size(Vec2::splat(chrome::bar_icon_size()))
                             });
                             let response = paint_icon_button(ui, &task.title, image, false)
                                 .on_hover_text(&task.title);
@@ -11877,7 +12351,7 @@ fn paint_quick_settings_panel(
         ui.spacing_mut().item_spacing = Vec2::splat(8.0);
         let wifi_on = status.wifi_radio_on;
         let wifi = ui.add_sized(
-            Vec2::splat(chrome::TILE_SIZE_DIP + 12.0),
+            Vec2::splat(chrome::tile_size() + 12.0),
             Button::new(chrome::glyph_text(chrome::GLYPH_WIFI))
                 .fill(if wifi_on {
                     chrome::selected()
@@ -11897,7 +12371,7 @@ fn paint_quick_settings_panel(
         }
         let bt_on = status.bluetooth_present && status.bluetooth_connectable;
         let bt = ui.add_sized(
-            Vec2::splat(chrome::TILE_SIZE_DIP + 12.0),
+            Vec2::splat(chrome::tile_size() + 12.0),
             Button::new(chrome::glyph_text(chrome::GLYPH_BLUETOOTH))
                 .fill(if bt_on {
                     chrome::selected()
@@ -11936,7 +12410,7 @@ fn paint_quick_settings_panel(
             chrome::GLYPH_VOLUME
         };
         let mute = ui.add_sized(
-            Vec2::splat(chrome::TILE_SIZE_DIP),
+            Vec2::splat(chrome::tile_size()),
             Button::new(chrome::glyph_text(mute_glyph))
                 .fill(if volume.muted {
                     chrome::selected()
@@ -11952,7 +12426,7 @@ fn paint_quick_settings_panel(
             };
         }
     let mut percent = f32::from(volume.percent);
-        let slider_w = (ui.available_width() - chrome::TILE_SIZE_DIP - 8.0).max(120.0);
+        let slider_w = (ui.available_width() - chrome::tile_size() - 8.0).max(120.0);
         if ui
             .add_sized(
                 Vec2::new(slider_w, 28.0),
@@ -12065,7 +12539,7 @@ fn paint_volume_panel(ui: &mut egui::Ui, volume: &VolumeState) -> BarCmd {
             chrome::GLYPH_VOLUME
         };
         let mute = ui.add_sized(
-            Vec2::splat(chrome::TILE_SIZE_DIP),
+            Vec2::splat(chrome::tile_size()),
             Button::new(chrome::glyph_text(mute_glyph))
                 .fill(if volume.muted {
                     chrome::selected()
@@ -12090,7 +12564,7 @@ fn paint_volume_panel(ui: &mut egui::Ui, volume: &VolumeState) -> BarCmd {
         let mut percent = f32::from(volume.percent);
         // What the gear button and its gap leave — any more pushes the gear past the edge.
         let gap = ui.spacing().item_spacing.x;
-        let slider_w = (ui.available_width() - chrome::TILE_SIZE_DIP - gap).max(120.0);
+        let slider_w = (ui.available_width() - chrome::tile_size() - gap).max(120.0);
         // The rail is `slider_width` whatever the allocation: it fills the slot. No value
         // box — the level is the big label above, and the box («100» wider than
         // `interact_size`) pushed the gear past the edge.
@@ -12107,7 +12581,7 @@ fn paint_volume_panel(ui: &mut egui::Ui, volume: &VolumeState) -> BarCmd {
             };
         }
         let gear = ui.add_sized(
-            Vec2::splat(chrome::TILE_SIZE_DIP),
+            Vec2::splat(chrome::tile_size()),
             Button::new(chrome::glyph_text(chrome::GLYPH_SETTINGS))
                 .fill(chrome::elevated())
                 .sense(Sense::click())
@@ -12437,10 +12911,181 @@ fn paint_bar_tools_panel(ui: &mut egui::Ui) -> BarCmd {
 
 /// Bar options (K3) — the «Панель» page of Personalize. Every change applies at once:
 /// `SetEdge` for the position, `ReplaceSettings` for the rest.
+/// The bar thickness at scale 1 (`chrome::BAR_HEIGHT_DIP`).
+const BAR_HEIGHT_BASE_DIP: f32 = chrome::BAR_HEIGHT_DIP;
+
 fn paint_bar_settings_cards(ui: &mut egui::Ui, settings: &Settings) -> BarCmd {
     let mut cmd = BarCmd::None;
     let mut draft = settings.clone();
     let mut changed = false;
+
+    personalize_caption(ui, loc::t("Розкладка панелі", "Bar layout"));
+    personalize_card(ui, |ui| {
+        use crate::settings::{AppsAlign, BarBlock};
+        ui.label(
+            RichText::new(loc::t(
+                "Порядок блоків уздовж панелі (◀ ▶ — пересунути)",
+                "Order of the blocks along the bar (◀ ▶ to move)",
+            ))
+            .color(chrome::muted())
+            .size(12.0),
+        );
+        let mut order = draft.bar_order();
+        ui.horizontal_wrapped(|ui| {
+            for i in 0..order.len() {
+                let name = match order[i] {
+                    BarBlock::Launcher => loc::t("Пуск і пошук", "Start and search"),
+                    BarBlock::Apps => loc::t("Програми", "Apps"),
+                    BarBlock::Status => loc::t("Трей і годинник", "Tray and clock"),
+                };
+                Frame::new()
+                    .fill(chrome::elevated())
+                    .corner_radius(chrome::row_rounding())
+                    .inner_margin(Margin::symmetric(6, 4))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            if ui.add_enabled(i > 0, Button::new("◀").frame(false)).clicked() {
+                                order.swap(i, i - 1);
+                                changed = true;
+                            }
+                            ui.colored_label(chrome::text(), name);
+                            if ui
+                                .add_enabled(i + 1 < order.len(), Button::new("▶").frame(false))
+                                .clicked()
+                            {
+                                order.swap(i, i + 1);
+                                changed = true;
+                            }
+                        });
+                    });
+            }
+        });
+        draft.bar_blocks = order;
+        ui.label(
+            RichText::new(loc::t("Кнопки програм у своєму блоці", "App buttons in their block"))
+                .color(chrome::muted())
+                .size(12.0),
+        );
+        ui.horizontal_wrapped(|ui| {
+            for (uk, en, align) in [
+                ("На початку", "Start", AppsAlign::Start),
+                ("По центру", "Center", AppsAlign::Center),
+                ("В кінці", "End", AppsAlign::End),
+            ] {
+                if chrome_pill(ui, loc::t(uk, en), draft.apps_align == align).clicked()
+                    && draft.apps_align != align
+                {
+                    draft.apps_align = align;
+                    changed = true;
+                }
+            }
+        });
+        // Each module in one of the two blocks: ◀ ▶ moves it within, ⇄ to the other block.
+        let (mut launcher, mut tray) = draft.bar_modules();
+        let module_name = |m: crate::settings::StatusModule| {
+            use crate::settings::StatusModule as M;
+            match m {
+                M::Start => loc::t("Пуск", "Start"),
+                M::Search => loc::t("Пошук", "Search"),
+                M::TaskView => loc::t("Перегляд завдань", "Task view"),
+                M::Media => loc::t("Медіа", "Media"),
+                M::System => loc::t("Система", "System"),
+                M::Recycle => loc::t("Кошик", "Recycle Bin"),
+                M::Corner => loc::t("Значки біля годинника", "Icons by the clock"),
+                M::Overflow => loc::t("Приховані значки", "Hidden icons"),
+                M::Wifi => "Wi-Fi",
+                M::Bluetooth => "Bluetooth",
+                M::Volume => loc::t("Гучність", "Volume"),
+                M::Battery => loc::t("Батарея", "Battery"),
+                M::Language => loc::t("Мова", "Language"),
+                M::Clock => loc::t("Годинник", "Clock"),
+            }
+        };
+        let mut moved: Option<(bool, usize)> = None;
+        for (in_launcher, title) in [
+            (true, loc::t("Блок «Пуск і пошук»", "Start block")),
+            (false, loc::t("Блок трею", "Tray block")),
+        ] {
+            ui.label(RichText::new(title).color(chrome::muted()).size(12.0));
+            let list = if in_launcher { &mut launcher } else { &mut tray };
+            ui.horizontal_wrapped(|ui| {
+                for i in 0..list.len() {
+                    Frame::new()
+                        .fill(chrome::elevated())
+                        .corner_radius(chrome::row_rounding())
+                        .inner_margin(Margin::symmetric(6, 4))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                if ui.add_enabled(i > 0, Button::new("◀").frame(false)).clicked() {
+                                    list.swap(i, i - 1);
+                                    changed = true;
+                                }
+                                ui.colored_label(chrome::text(), module_name(list[i]));
+                                if ui
+                                    .add_enabled(i + 1 < list.len(), Button::new("▶").frame(false))
+                                    .clicked()
+                                {
+                                    list.swap(i, i + 1);
+                                    changed = true;
+                                }
+                                if ui
+                                    .add(Button::new("⇄").frame(false))
+                                    .on_hover_text(loc::t("В інший блок", "To the other block"))
+                                    .clicked()
+                                {
+                                    moved = Some((in_launcher, i));
+                                }
+                            });
+                        });
+                }
+            });
+        }
+        if let Some((from_launcher, i)) = moved {
+            if from_launcher {
+                let m = launcher.remove(i);
+                tray.insert(0, m);
+            } else {
+                let m = tray.remove(i);
+                launcher.push(m);
+            }
+            changed = true;
+        }
+        draft.launcher_order = launcher;
+        draft.status_order = tray;
+    });
+
+    personalize_caption(ui, loc::t("Розмір панелі", "Bar size"));
+    personalize_card(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.colored_label(chrome::text(), loc::t("Висота й значки", "Height and icons"));
+            // Applied on release: every step would re-lay out the bar and the work area. The
+            // value in flight lives in egui memory (`draft` is rebuilt from the settings).
+            let drag_id = Id::new("liteshell-bar-scale-drag");
+            let mut value = ui.data(|d| d.get_temp::<f32>(drag_id)).unwrap_or(draft.bar_scale);
+            let slider = ui.add(Slider::new(&mut value, 0.75..=1.5).show_value(false));
+            if slider.dragged() {
+                ui.data_mut(|d| d.insert_temp(drag_id, value));
+            }
+            if slider.drag_stopped() || (slider.changed() && !slider.dragged()) {
+                ui.data_mut(|d| d.remove::<f32>(drag_id));
+                draft.bar_scale = value;
+                changed = true;
+            }
+            ui.label(
+                RichText::new(format!("{:.0} DIP", BAR_HEIGHT_BASE_DIP * value))
+                    .color(chrome::muted()),
+            );
+        });
+        changed |= ui
+            .checkbox(
+                &mut draft.bar_island,
+                loc::t(
+                    "Плаваючий острів (відступ від країв, заокруглення)",
+                    "Floating island (off the edges, rounded)",
+                ),
+            )
+            .changed();
+    });
 
     personalize_caption(ui, loc::t("Положення панелі", "Bar position"));
     personalize_card(ui, |ui| {
@@ -12586,6 +13231,9 @@ fn paint_bar_settings_cards(ui: &mut egui::Ui, settings: &Settings) -> BarCmd {
                 (1, &mut draft.show_bluetooth, "Bluetooth"),
                 (1, &mut draft.show_volume, loc::t("Гучність", "Volume")),
                 (1, &mut draft.show_battery, loc::t("Батарея", "Battery")),
+                (0, &mut draft.show_media, loc::t("Медіа (що грає)", "Media (now playing)")),
+                (1, &mut draft.show_system, loc::t("ЦП і пам'ять", "CPU and memory")),
+                (1, &mut draft.show_recycle, loc::t("Кошик", "Recycle Bin")),
             ] {
                 changed |= cols[col].checkbox(flag, label).changed();
             }
@@ -12653,6 +13301,35 @@ fn paint_bar_settings_cards(ui: &mut egui::Ui, settings: &Settings) -> BarCmd {
                     "Тихі фонові застосунки: Game DVR, Xbox, Phone Link, Skype/Teams (R6)",
                     "Quiet background apps: Game DVR, Xbox, Phone Link, Skype/Teams (R6)",
                 ),
+            )
+            .changed();
+    });
+
+    personalize_caption(ui, loc::t("Знімки екрана", "Screenshots"));
+    personalize_card(ui, |ui| {
+        ui.label(
+            RichText::new(loc::t(
+                "PrtSc — вибір: прямокутник, вікно, екран, усі екрани · Alt+PrtSc — активне вікно · \
+                 Win+Shift+S / Ctrl+PrtSc — усі екрани · Win+PrtSc — усі екрани у файл",
+                "PrtSc — pick a rectangle, window, screen or all screens · Alt+PrtSc — active window · \
+                 Win+Shift+S / Ctrl+PrtSc — all screens · Win+PrtSc — all screens to a file",
+            ))
+            .color(chrome::muted())
+            .size(12.0),
+        );
+        changed |= ui
+            .checkbox(
+                &mut draft.screenshot_save,
+                loc::t(
+                    "Зберігати кожен знімок у «Знімки екрана» (PNG)",
+                    "Save every screenshot to Screenshots (PNG)",
+                ),
+            )
+            .changed();
+        changed |= ui
+            .checkbox(
+                &mut draft.screenshot_notify,
+                loc::t("Сповіщення після знімка", "Notify after a screenshot"),
             )
             .changed();
     });
@@ -12958,7 +13635,9 @@ fn floating_header(ui: &mut egui::Ui, title: &str) -> FloatingHeader {
     // The bar spans the panel margins — outside the clip the content is held to.
     let clip = ui.clip_rect();
     ui.set_clip_rect(clip.union(bar));
-    ui.painter().rect_filled(bar, 0.0, chrome::caption());
+    // Top corners as DWM rounds the window (a transparent window shows them).
+    let top = egui::CornerRadius { nw: chrome::RADIUS_DWM, ne: chrome::RADIUS_DWM, sw: 0, se: 0 };
+    ui.painter().rect_filled(bar, top, chrome::caption());
     let grip = ui.interact(
         grip_rect,
         ui.id().with("floating-header-grip"),
@@ -14046,6 +14725,103 @@ fn paint_update_panel(ui: &mut egui::Ui, state: &UpdateState) -> BarCmd {
 /// H4 — chrome-styled Personalization: background, colour, desktop icons, selection;
 /// K3 — the «Панель» page holds the bar options. Every change applies at once; there is
 /// no OK / Apply.
+/// Personalize → «Віджети»: the desktop widget's look and content (`desk_widgets.rs`).
+fn paint_widget_settings(ui: &mut egui::Ui) {
+    use crate::desk_widgets::Corner;
+    let current = crate::desk_widgets::style();
+    let mut next = current.clone();
+    let mut enabled = crate::desktop::widgets_enabled();
+    personalize_caption(ui, loc::t("Віджет на столі", "Desktop widget"));
+    personalize_card(ui, |ui| {
+        if ui
+            .checkbox(&mut enabled, loc::t("Показувати (годинник, ЦП, пам'ять, мережа)", "Show (clock, CPU, memory, network)"))
+            .changed()
+        {
+            crate::desktop::set_widgets_enabled(enabled);
+        }
+        ui.label(RichText::new(loc::t("Розташування", "Position")).color(chrome::muted()).size(12.0));
+        ui.horizontal_wrapped(|ui| {
+            for (uk, en, corner) in [
+                ("Вгорі ліворуч", "Top left", Corner::TopLeft),
+                ("Вгорі праворуч", "Top right", Corner::TopRight),
+                ("Внизу ліворуч", "Bottom left", Corner::BottomLeft),
+                ("Внизу праворуч", "Bottom right", Corner::BottomRight),
+            ] {
+                if chrome_pill(ui, loc::t(uk, en), next.corner == corner).clicked() {
+                    next.corner = corner;
+                }
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.colored_label(chrome::text(), loc::t("Розмір", "Size"));
+            ui.add(Slider::new(&mut next.scale, 0.6..=2.5).show_value(false));
+            ui.label(RichText::new(format!("{:.0}%", next.scale * 100.0)).color(chrome::muted()));
+        });
+    });
+    personalize_caption(ui, loc::t("Шрифт", "Font"));
+    personalize_card(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            for (label, face) in [
+                (loc::t("Як у значків", "Icon font"), ""),
+                ("Segoe UI", "Segoe UI"),
+                ("Segoe UI Variable", "Segoe UI Variable Display"),
+                ("Bahnschrift", "Bahnschrift"),
+                ("Cascadia Mono", "Cascadia Mono"),
+                ("Consolas", "Consolas"),
+                ("Georgia", "Georgia"),
+            ] {
+                if chrome_pill(ui, label, next.font == face).clicked() {
+                    next.font = face.to_string();
+                }
+            }
+        });
+        ui.label(RichText::new(loc::t("Годинник", "Clock")).color(chrome::muted()).size(12.0));
+        ui.horizontal_wrapped(|ui| {
+            for (uk, en, weight) in [("Тонкий", "Light", 300), ("Звичайний", "Regular", 400), ("Жирний", "Bold", 700)] {
+                if chrome_pill(ui, loc::t(uk, en), next.clock_weight == weight).clicked() {
+                    next.clock_weight = weight;
+                }
+            }
+            ui.checkbox(&mut next.seconds, loc::t("Секунди", "Seconds"));
+        });
+    });
+    personalize_caption(ui, loc::t("Наповнення", "Content"));
+    personalize_card(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(&mut next.show_date, loc::t("Дата", "Date"));
+            ui.checkbox(&mut next.show_cpu, loc::t("ЦП", "CPU"));
+            ui.checkbox(&mut next.show_ram, loc::t("Пам'ять", "Memory"));
+            ui.checkbox(&mut next.show_net, loc::t("Мережа", "Network"));
+        });
+    });
+    personalize_caption(ui, loc::t("Стиль", "Style"));
+    personalize_card(ui, |ui| {
+        ui.checkbox(&mut next.outline, loc::t("Темний контур тексту", "Dark text outline"));
+        ui.horizontal(|ui| {
+            ui.colored_label(chrome::text(), loc::t("Підкладка", "Backdrop"));
+            let mut backdrop = f32::from(next.backdrop) / 255.0;
+            if ui.add(Slider::new(&mut backdrop, 0.0..=1.0).show_value(false)).changed() {
+                next.backdrop = (backdrop * 255.0).round() as u8;
+            }
+            ui.label(RichText::new(format!("{:.0}%", backdrop * 100.0)).color(chrome::muted()));
+        });
+        ui.label(RichText::new(loc::t("Колір тексту", "Text color")).color(chrome::muted()).size(12.0));
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::splat(4.0);
+            let mut swatches = vec![[255, 255, 255], [0x20, 0x20, 0x20]];
+            swatches.extend(EDGE_ACCENT_SWATCHES);
+            for rgb in swatches {
+                if personalize_swatch(ui, rgb, next.color == rgb).clicked() {
+                    next.color = rgb;
+                }
+            }
+        });
+    });
+    if next != current {
+        crate::desk_widgets::set_style(next);
+    }
+}
+
 fn paint_personalize_panel(
     ui: &mut egui::Ui,
     state: &PersonalizeState,
@@ -14081,9 +14857,12 @@ fn paint_personalize_panel(
             .map(PersonalizeCmd::ColorPicker);
         return cmd.or(picked).map_or(BarCmd::None, BarCmd::Personalize);
     }
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         for (label, tab) in [
-            (loc::t("Персоналізація", "Personalization"), PersonalizeTab::Look),
+            (loc::t("Фон", "Background"), PersonalizeTab::Look),
+            (loc::t("Стіл", "Desktop"), PersonalizeTab::Desktop),
+            (loc::t("Оформлення", "Appearance"), PersonalizeTab::Appearance),
+            (loc::t("Віджети", "Widgets"), PersonalizeTab::Widgets),
             (loc::t("Панель", "Taskbar"), PersonalizeTab::Taskbar),
         ] {
             if chrome_pill_on(ui, label, state.tab == tab, chrome::elevated()).clicked()
@@ -14105,6 +14884,11 @@ fn paint_personalize_panel(
                 bar_cmd = paint_bar_settings_cards(ui, settings);
                 return;
             }
+            if state.tab == PersonalizeTab::Widgets {
+                paint_widget_settings(ui);
+                return;
+            }
+            if state.tab == PersonalizeTab::Look {
             personalize_caption(ui, loc::t("Фон", "Background"));
             personalize_card(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -14210,6 +14994,8 @@ fn paint_personalize_panel(
                 );
             });
 
+            }
+            if state.tab == PersonalizeTab::Desktop {
             personalize_caption(ui, loc::t("Значки робочого столу", "Desktop icons"));
             personalize_card(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -14290,6 +15076,8 @@ fn paint_personalize_panel(
                 });
             });
 
+            }
+            if state.tab == PersonalizeTab::Appearance {
             // N2 — shelf theme, custom colours, bar body / window opacity (ReplaceSettings).
             let mut draft = settings.clone();
             let mut appearance_changed = false;
@@ -14463,7 +15251,7 @@ fn paint_personalize_panel(
                 });
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    ui.colored_label(chrome::text(), loc::t("Прозорість панелі", "Bar opacity"));
+                    ui.colored_label(chrome::text(), loc::t("Видимість панелі", "Bar visibility"));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.colored_label(
                             chrome::muted(),
@@ -14480,7 +15268,7 @@ fn paint_personalize_panel(
                 ui.horizontal(|ui| {
                     ui.colored_label(
                         chrome::text(),
-                        loc::t("Прозорість вікон", "Window opacity"),
+                        loc::t("Видимість вікон", "Window visibility"),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.colored_label(
@@ -14490,7 +15278,7 @@ fn paint_personalize_panel(
                     });
                 });
                 let popout_slider = ui.add(
-                    Slider::new(&mut draft.popout_opacity, 0.70..=1.0)
+                    Slider::new(&mut draft.popout_opacity, 0.0..=1.0)
                         .show_value(false)
                         .trailing_fill(true),
                 );
@@ -14518,8 +15306,8 @@ fn paint_personalize_panel(
                 }
                 ui.label(
                     RichText::new(loc::t(
-                        "Прозорим стає лише тло панелі — значки лишаються чіткими. Вікна: Personalize / Files / Display. Колір тексту задає тема.",
-                        "Only the bar body fades — icons stay solid. Windows: Personalize / Files / Display. Text color follows the theme.",
+                        "Прозорим стає лише тло — значки й вміст лишаються чіткими; при 0 % видно тільки контур і вміст. Вікна: Personalize / Files / Дисплей / Оновлення / Панель керування.",
+                        "Only the background fades — icons and content stay solid; at 0 % just the outline and the content show. Windows: Personalize / Files / Display / Update / Control Panel.",
                     ))
                     .color(chrome::muted())
                     .size(12.0),
@@ -14528,6 +15316,7 @@ fn paint_personalize_panel(
             if appearance_changed && matches!(bar_cmd, BarCmd::None) {
                 draft.normalize_opacity();
                 bar_cmd = BarCmd::ReplaceSettings(draft);
+            }
             }
 
             if !state.status.is_empty() {
@@ -15382,9 +16171,9 @@ mod bar_slot_tests {
 
     #[test]
     fn task_tiles_are_compact_icon_only_size() {
-        assert!((32.0..=40.0).contains(&chrome::TILE_SIZE_DIP));
-        assert!(chrome::BAR_ICON_SIZE < chrome::TILE_SIZE_DIP);
-        assert_eq!(chrome::BAR_HEIGHT_DIP, 48.0);
+        assert!((32.0..=40.0).contains(&chrome::tile_size()));
+        assert!(chrome::bar_icon_size() < chrome::tile_size());
+        assert_eq!(chrome::bar_height(), 48.0);
     }
 
     #[test]
@@ -16094,7 +16883,7 @@ fn apply_bar_region(hwnd: HWND, ppp: f32, edge: BarEdge, icons: &[Rect]) {
         if GetClientRect(hwnd, &mut client).is_err() {
             return;
         }
-        let thick = (chrome::BAR_HEIGHT_DIP * ppp).round().max(1.0) as i32;
+        let thick = (chrome::bar_height() * ppp).round().max(1.0) as i32;
         let strip = match edge {
             BarEdge::Top => RECT {
                 left: 0,
@@ -16323,12 +17112,28 @@ fn tray_overflow_content_size(count: usize) -> (f32, f32) {
     let cols = bar_logic::tray_overflow_cols(count, chrome::TRAY_OVERFLOW_COLS);
     bar_logic::tray_overflow_size(
         count.max(1),
-        chrome::TILE_SIZE_DIP,
+        chrome::tile_size(),
         8.0,
         cols,
         chrome::TRAY_OVERFLOW_HEADER_DIP,
         chrome::TRAY_OVERFLOW_FOOTER_DIP,
     )
+}
+
+/// Where the launcher and the status block sit along the bar, in DIP from its start
+/// (`(launcher_start, launcher_end, status_start, status_end)`), as last painted: the flyouts
+/// of each open beside their block, wherever `Settings::bar_blocks` put it.
+static BAR_SPANS: std::sync::Mutex<Option<(f32, f32, f32, f32)>> = std::sync::Mutex::new(None);
+
+fn note_bar_spans(bands: &bar_logic::DockBands) {
+    if let Ok(mut spans) = BAR_SPANS.lock() {
+        *spans = Some((
+            bands.start,
+            bands.start + bands.start_len,
+            bands.status,
+            bands.status + bands.status_len,
+        ));
+    }
 }
 
 fn popout_rect(
@@ -16347,39 +17152,23 @@ fn popout_rect(
     }
     let pad = (12.0 * geom.scale).round() as i32;
     let start_side = matches!(anchor, PopoutAnchor::StartLeft);
+    // Along the bar: beside the block the flyout belongs to (its start for the launcher's,
+    // its end for the status block's), at least `pad` in from the monitor edge.
+    let spans = BAR_SPANS.lock().ok().and_then(|s| *s);
+    let along = |origin: i32, far: i32, len: i32| -> i32 {
+        let px = |dip: f32| origin + (dip * geom.scale).round() as i32;
+        match spans {
+            Some((ls, _, _, _)) if start_side => px(ls).max(origin + pad),
+            Some((_, _, _, se)) => (px(se) - len).min(far - len - pad),
+            None if start_side => origin + pad,
+            None => far - len - pad,
+        }
+    };
     let (mut x, mut y) = match edge {
-        BarEdge::Bottom => {
-            let x = if start_side {
-                geom.monitor.left + pad
-            } else {
-                geom.monitor.right - width - pad
-            };
-            (x, bar.top - height)
-        }
-        BarEdge::Top => {
-            let x = if start_side {
-                geom.monitor.left + pad
-            } else {
-                geom.monitor.right - width - pad
-            };
-            (x, bar.bottom)
-        }
-        BarEdge::Left => {
-            let y = if start_side {
-                geom.monitor.top + pad
-            } else {
-                geom.monitor.bottom - height - pad
-            };
-            (bar.right, y)
-        }
-        BarEdge::Right => {
-            let y = if start_side {
-                geom.monitor.top + pad
-            } else {
-                geom.monitor.bottom - height - pad
-            };
-            (bar.left - width, y)
-        }
+        BarEdge::Bottom => (along(geom.monitor.left, geom.monitor.right, width), bar.top - height),
+        BarEdge::Top => (along(geom.monitor.left, geom.monitor.right, width), bar.bottom),
+        BarEdge::Left => (bar.right, along(geom.monitor.top, geom.monitor.bottom, height)),
+        BarEdge::Right => (bar.left - width, along(geom.monitor.top, geom.monitor.bottom, height)),
     };
     x = x.max(geom.monitor.left).min(geom.monitor.right - width);
     y = y.max(geom.monitor.top).min(geom.monitor.bottom - height);
@@ -16873,17 +17662,27 @@ impl GlutinWindowContext {
         use glutin::display::GlDisplay as _;
         use glutin::prelude::GlSurface as _;
 
+        // A transparent window needs a framebuffer with alpha (per-pixel transparency):
+        // without it the alpha the content paints is lost and DWM shows a torn mix.
+        let transparent = winit_window_builder.transparent;
         let config_template_builder = glutin::config::ConfigTemplateBuilder::new()
             .prefer_hardware_accelerated(None)
             .with_depth_size(0)
             .with_stencil_size(0)
-            .with_transparency(false);
+            .with_transparency(transparent);
 
         let (mut window, gl_config) = glutin_winit::DisplayBuilder::new()
             .with_preference(glutin_winit::ApiPreference::FallbackEgl)
             .with_window_attributes(Some(winit_window_builder.clone()))
-            .build(event_loop, config_template_builder, |mut configs| {
-                configs.next().expect("no matching GL config")
+            .build(event_loop, config_template_builder, |configs| {
+                use glutin::config::GlConfig as _;
+                let configs: Vec<_> = configs.collect();
+                configs
+                    .iter()
+                    .find(|c| !transparent || c.supports_transparency().unwrap_or(false))
+                    .or(configs.first())
+                    .cloned()
+                    .expect("no matching GL config")
             })
             .map_err(|err| format!("glutin DisplayBuilder: {err}"))?;
 

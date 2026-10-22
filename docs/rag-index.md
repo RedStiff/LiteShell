@@ -27,6 +27,8 @@
 | Smoke-тест живого столу: знімки екрана, drag / click / клавіші через `SendInput`, згорнути й повернути чужі вікна (`clear` / `restore`) | `scripts/ui-probe.ps1` (довідка в шапці; хук LiteShell **ігнорує** інжектовані Win-чорди) |
 | Що бракує для повної заміни Explorer (буфер / клавіатура столу, OLE drag-drop, ролі, кліп попапів) | [explorer-replacement-gap.md](./explorer-replacement-gap.md) |
 | Власний кошик: заміри RAM / часу, `$I`-формат, порядок робіт | [recycle-bin-own-estimate.md](./recycle-bin-own-estimate.md) |
+| Files проти Провідника: матриця можливостей, пріоритети P0–P2, порядок робіт | [files-vs-explorer.md](./files-vs-explorer.md) |
+| Files окремим процесом (`--files`): устрій, кроки, заміри | [files-process.md](./files-process.md) |
 | Ідеї з Seelen UI (медіа, тайлінг, лаунчер, віджети) — нативно, без WebView | [seelen-ideas.md](./seelen-ideas.md) |
 | Відкат на `net10.0-windows` + WinForms (Acer Predator Tool) | [fallback-net10-winforms.md](./fallback-net10-winforms.md) |
 

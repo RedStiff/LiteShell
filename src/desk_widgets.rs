@@ -13,6 +13,89 @@ use windows::Win32::System::Threading::GetSystemTimes;
 
 use crate::loc;
 
+/// Corner of the primary work area the widget sits in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Corner {
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    #[default]
+    BottomRight,
+}
+
+/// How the widget looks and what it shows (`widgets.json`, Personalize → «Віджети»).
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct WidgetStyle {
+    pub corner: Corner,
+    /// 0.6 … 2.5 × the icon font.
+    pub scale: f32,
+    /// GDI face name; empty = the desktop icon font.
+    pub font: String,
+    /// Clock weight: 300 light … 700 bold.
+    pub clock_weight: i32,
+    pub seconds: bool,
+    pub show_date: bool,
+    pub show_cpu: bool,
+    pub show_ram: bool,
+    pub show_net: bool,
+    pub color: [u8; 3],
+    /// Dark outline around the text (readable on any wallpaper).
+    pub outline: bool,
+    /// Backdrop behind the widget, 0 = none … 255 = solid.
+    pub backdrop: u8,
+}
+
+impl Default for WidgetStyle {
+    fn default() -> Self {
+        Self {
+            corner: Corner::BottomRight,
+            scale: 1.0,
+            font: String::new(),
+            clock_weight: 300,
+            seconds: false,
+            show_date: true,
+            show_cpu: true,
+            show_ram: true,
+            show_net: true,
+            color: [255, 255, 255],
+            outline: true,
+            backdrop: 0,
+        }
+    }
+}
+
+static STYLE: Mutex<Option<WidgetStyle>> = Mutex::new(None);
+/// Bumped on every style change (font cache key of the desktop).
+pub static STYLE_GEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+fn style_path() -> std::path::PathBuf {
+    crate::logutil::app_dir().join("widgets.json")
+}
+
+pub fn style() -> WidgetStyle {
+    let mut slot = STYLE.lock().unwrap_or_else(|e| e.into_inner());
+    slot.get_or_insert_with(|| {
+        std::fs::read_to_string(style_path())
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default()
+    })
+    .clone()
+}
+
+/// Apply and save; the desktop repaints the widget at once.
+pub fn set_style(next: WidgetStyle) {
+    if let Ok(text) = serde_json::to_string_pretty(&next) {
+        let _ = std::fs::write(style_path(), text);
+    }
+    if let Ok(mut slot) = STYLE.lock() {
+        *slot = Some(next);
+    }
+    STYLE_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    crate::desktop::widget_style_changed();
+}
+
 /// What the widget shows, already formatted.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct WidgetText {
@@ -70,15 +153,16 @@ pub fn sample() -> WidgetText {
         }
         s.net = Some((rx, tx, now));
     }
+    let look = style();
     let mut stats = Vec::new();
-    if let Some(cpu) = s.cpu_pct {
+    if let Some(cpu) = s.cpu_pct.filter(|_| look.show_cpu) {
         stats.push(format!("{} {:.0} %", loc::t("ЦП", "CPU"), cpu.clamp(0.0, 100.0)));
     }
     let mut mem = MEMORYSTATUSEX {
         dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
         ..Default::default()
     };
-    if unsafe { GlobalMemoryStatusEx(&mut mem) }.is_ok() {
+    if look.show_ram && unsafe { GlobalMemoryStatusEx(&mut mem) }.is_ok() {
         let gb = |b: u64| b as f64 / (1024.0 * 1024.0 * 1024.0);
         stats.push(format!(
             "{} {:.1} / {:.1} {}",
@@ -88,10 +172,11 @@ pub fn sample() -> WidgetText {
             loc::t("ГБ", "GB")
         ));
     }
-    if let Some((down, up)) = s.net_rate {
+    if let Some((down, up)) = s.net_rate.filter(|_| look.show_net) {
         stats.push(format!("↓ {}  ↑ {}", rate(down), rate(up)));
     }
-    let (time, date) = now_text();
+    let (time, date) = now_text(look.seconds);
+    let date = if look.show_date { date } else { String::new() };
     WidgetText { time, date, stats }
 }
 
@@ -131,11 +216,15 @@ fn hardware_octets() -> Option<(u64, u64)> {
 }
 
 /// `14:05` and the long local date (`четвер, 22 жовтня 2026 р.`).
-fn now_text() -> (String, String) {
+fn now_text(seconds: bool) -> (String, String) {
     use windows::Win32::Globalization::{GetDateFormatEx, DATE_LONGDATE};
     use windows::Win32::System::SystemInformation::GetLocalTime;
     let now = unsafe { GetLocalTime() };
-    let time = format!("{:02}:{:02}", now.wHour, now.wMinute);
+    let time = if seconds {
+        format!("{:02}:{:02}:{:02}", now.wHour, now.wMinute, now.wSecond)
+    } else {
+        format!("{:02}:{:02}", now.wHour, now.wMinute)
+    };
     let mut buf = [0u16; 128];
     let len = unsafe {
         GetDateFormatEx(
@@ -171,7 +260,7 @@ mod tests {
         let _ = sample();
         std::thread::sleep(std::time::Duration::from_millis(150));
         let text = sample();
-        assert_eq!(text.time.len(), 5);
+        assert!(text.time.len() == 5 || text.time.len() == 8);
         assert!(!text.date.is_empty());
         assert!(text.stats.len() >= 2, "{:?}", text.stats);
     }

@@ -1,18 +1,21 @@
 //! Print Screen under sole-shell: nothing else owns PrtSc once Explorer is not the shell.
-//! - PrtSc — LiteShell's own region-snip overlay ([`crate::snip_overlay`]): drag a
-//!   rectangle → clipboard, Esc / right click cancel. Only if the overlay cannot be created:
-//!   `ms-screenclip:`, the Snipping Tool alias, last a full-screen clipboard capture;
-//! - Win+Shift+S — virtual screen (every monitor) → clipboard `CF_BITMAP` (the classic PrtSc);
+//! - PrtSc — LiteShell's own snip overlay ([`crate::snip_overlay`]):
+//!   rectangle, window, screen or all screens → clipboard; Esc / right click cancel. Only if
+//!   the overlay cannot be created: `ms-screenclip:`, the Snipping Tool alias, last a
+//!   full-screen clipboard capture;
+//! - Win+Shift+S / Ctrl+PrtSc — virtual screen (every monitor) → clipboard (the classic PrtSc);
 //! - Alt+PrtSc — foreground window (DWM frame bounds, like the classic chord) → clipboard;
-//! - Win+PrtSc — virtual screen → clipboard + PNG in the Screenshots known folder.
+//! - Win+PrtSc — virtual screen → clipboard + PNG, always.
 //!
-//! Runs on a short-lived worker, never on the keyboard hook thread.
+//! With `Settings::screenshot_save` every shot is also a PNG in the Screenshots known
+//! folder (as the Snipping Tool does); each one is reported to the UI ([`set_done_sink`])
+//! for the «Знімок екрана» banner. Runs on a short-lived worker, never on the hook thread.
 
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
+use std::sync::{OnceLock, mpsc};
 use std::time::Duration;
 
 use windows::Win32::Foundation::{HANDLE, HWND, RECT};
@@ -45,10 +48,35 @@ const CLIPBOARD_TRIES: u32 = 10;
 
 /// One region-snip overlay at a time (a repeated PrtSc while it is up is ignored).
 static SNIP_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// `Settings::screenshot_save` for the shot being taken.
+static SAVE_ALL: AtomicBool = AtomicBool::new(true);
+
+/// A finished screenshot, for the UI's banner.
+#[derive(Clone, Debug)]
+pub struct ShotDone {
+    pub width: i32,
+    pub height: i32,
+    /// The PNG, when one was saved.
+    pub path: Option<PathBuf>,
+}
+
+static DONE_SINK: OnceLock<Box<dyn Fn(ShotDone) + Send + Sync>> = OnceLock::new();
+
+/// Where finished shots are reported (the UI turns them into a banner).
+pub fn set_done_sink(sink: impl Fn(ShotDone) + Send + Sync + 'static) {
+    let _ = DONE_SINK.set(Box::new(sink));
+}
+
+fn report(width: i32, height: i32, path: Option<PathBuf>) {
+    if let Some(sink) = DONE_SINK.get() {
+        sink(ShotDone { width, height, path });
+    }
+}
 
 /// `foreground` is the window in front when the chord was pressed; `settle` — LiteShell
-/// flyouts were just hidden.
-pub fn spawn(kind: ShotKind, foreground: isize, settle: bool) {
+/// flyouts were just hidden; `save` — `Settings::screenshot_save`.
+pub fn spawn(kind: ShotKind, foreground: isize, settle: bool, save: bool) {
+    SAVE_ALL.store(save, Ordering::Relaxed);
     let spawned = std::thread::Builder::new()
         .name("liteshell-screenshot".into())
         .spawn(move || {
@@ -65,11 +93,13 @@ pub fn spawn(kind: ShotKind, foreground: isize, settle: bool) {
 fn run(kind: ShotKind, foreground: HWND) {
     match kind {
         ShotKind::Screen => {
-            let _ = capture_to_clipboard("Win+Shift+S", virtual_screen(), false);
+            let save = SAVE_ALL.load(Ordering::Relaxed);
+            let _ = capture_to_clipboard("Win+Shift+S / Ctrl+PrtSc", virtual_screen(), save);
         }
         ShotKind::Window => {
             let rect = window_rect(foreground).unwrap_or_else(virtual_screen);
-            let _ = capture_to_clipboard("Alt+PrtSc", rect, false);
+            let save = SAVE_ALL.load(Ordering::Relaxed);
+            let _ = capture_to_clipboard("Alt+PrtSc", rect, save);
         }
         ShotKind::ScreenToFile => {
             let _ = capture_to_clipboard("Win+PrtSc", virtual_screen(), true);
@@ -132,18 +162,14 @@ fn capture_to_clipboard(label: &str, rect: RECT, save_png: bool) -> bool {
         ));
         return false;
     };
-    if save_png {
-        match save_png_file(bitmap, width, height) {
-            Ok(path) => logutil::info(&format!("screenshot: {label} saved {}", path.display())),
-            Err(err) => logutil::error(&format!("screenshot: {label} PNG save failed: {err}")),
-        }
-    }
+    let saved = save_png.then(|| save_logged(label, bitmap, width, height)).flatten();
     let ok = set_clipboard_bitmap(bitmap);
     if ok {
         logutil::info(&format!(
             "screenshot: {label} {width}x{height} at ({},{}) → clipboard",
             rect.left, rect.top
         ));
+        report(width, height, saved);
     } else {
         unsafe {
             let _ = DeleteObject(bitmap.into());
@@ -221,6 +247,19 @@ fn set_clipboard_bitmap(bitmap: HBITMAP) -> bool {
             && SetClipboardData(u32::from(CF_BITMAP.0), Some(HANDLE(bitmap.0))).is_ok();
         let _ = CloseClipboard();
         ok
+    }
+}
+
+fn save_logged(label: &str, bitmap: HBITMAP, width: i32, height: i32) -> Option<PathBuf> {
+    match save_png_file(bitmap, width, height) {
+        Ok(path) => {
+            logutil::info(&format!("screenshot: {label} saved {}", path.display()));
+            Some(path)
+        }
+        Err(err) => {
+            logutil::error(&format!("screenshot: {label} PNG save failed: {err}"));
+            None
+        }
     }
 }
 
@@ -380,11 +419,16 @@ fn crop_to_clipboard(frozen: HBITMAP, screen: RECT, rect: RECT) {
         logutil::error(&format!("screenshot: region {width}x{height} crop failed"));
         return;
     };
+    let saved = SAVE_ALL
+        .load(Ordering::Relaxed)
+        .then(|| save_logged("snip", bitmap, width, height))
+        .flatten();
     if set_clipboard_bitmap(bitmap) {
         logutil::info(&format!(
             "screenshot: region {width}x{height} at ({},{}) → clipboard",
             rect.left, rect.top
         ));
+        report(width, height, saved);
     } else {
         unsafe {
             let _ = DeleteObject(bitmap.into());

@@ -50,6 +50,7 @@ mod switcher;
 mod start_dismiss;
 mod startup_run;
 mod status;
+mod sysstat;
 mod taskbar;
 mod thumb_preview;
 mod tiling;
@@ -95,6 +96,19 @@ fn main() {
             args.get(at + 2).map(String::as_str),
         );
         std::process::exit(code);
+    }
+
+    // The Files host: its own process, so a hung folder or a panic in Files never takes the
+    // shell down (docs/files-process.md). No shell mutex.
+    if let Some(at) = args.iter().position(|a| a == "--files") {
+        logutil::init_named("files.log");
+        unsafe {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        let path = args.get(at + 1).map(std::path::PathBuf::from);
+        ui::run_files_host(path);
+        return;
     }
 
     if !acquire_single_instance() {

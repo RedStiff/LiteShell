@@ -25,7 +25,7 @@
 | Файли | shell Explorer namespace | Files popout + thin `explorer` on-demand | заміна UI (thin) | **вже** (B4) |
 | Settings host | `SystemSettings`, `ms-settings:*` | власні popouts / thin cards | заміна UI + **обгортка API** | поступово; **WU = thin page** (підтверджено) |
 | Personalize / Display | Settings UWP | вже є Personalization / Display шляхи в desktop/settings | заміна UI / wrap | polish у C; не SystemSettings clone |
-| Print Screen | Explorer (PrtSc / Win+PrtSc / Win+Shift+S) | `src/screenshot.rs` через `WH_KEYBOARD_LL` | заміна UI / wrap | **у коді**: PrtSc → **власний оверлей виділення фрагмента** (`src/snip_overlay.rs`; лише якщо оверлей не створився — `ms-screenclip:` → alias `SnippingTool.exe` → повний екран, лог); Win+Shift+S → увесь virtual screen у буфер (класичний PrtSc); Alt+PrtSc → вікно на передньому плані; Win+PrtSc → увесь екран у буфер + PNG у `FOLDERID_Screenshots` |
+| Print Screen | Explorer (PrtSc / Win+PrtSc / Win+Shift+S) | `src/screenshot.rs` через `WH_KEYBOARD_LL` | заміна UI / wrap | **у коді**: PrtSc → **власний оверлей: прямокутник / вікно / екран / усі екрани** (`src/snip_overlay.rs`; лише якщо оверлей не створився — `ms-screenclip:` → alias `SnippingTool.exe` → повний екран, лог); Win+Shift+S → увесь virtual screen у буфер (класичний PrtSc); Alt+PrtSc → вікно на передньому плані; Win+PrtSc → увесь екран у буфер + PNG у `FOLDERID_Screenshots` |
 | Windows Update UI | Settings Update page | thin «Оновлення» → UsoClient / wuapi | **обгортка API** + thin UI | **у коді** (`src/windows_update.rs`) — [windows-update-access.md](./windows-update-access.md) |
 | Update engine | `wuauserv`, `UsoSvc`, `UsoClient.exe` | не замінювати службу; wrap | **обгортка API** | служби **не чіпати** |
 | Search indexer | `WSearch` | opt-in DEMAND_START (`slim_search_indexer`) | гасіння (опційно) | уже код; default off |
@@ -94,15 +94,25 @@ Settings home → класична Панель керування (thin explore
 нічого не робив. Хук ковтає PrtSc (і Win+Shift+S), захоплення — на окремому потоці після закриття
 flyout-ів (бар лишається). Ключ `PrintScreenKeyForSnippingEnabled` не враховується. Розкладка
 (побажання користувача, 2026-10-15): **PrtSc = фрагмент**, **Win+Shift+S = увесь екран у буфер**
-(як класичний PrtSc), Alt+PrtSc = вікно, Win+PrtSc = екран + PNG. Лог: `screenshot:`.
+(як класичний PrtSc; Ctrl+PrtSc — те саме), Alt+PrtSc = вікно, Win+PrtSc = екран + PNG. Лог: `screenshot:`.
 
-**PrtSc — фрагмент екрана малює LiteShell (заміна), не Snipping Tool.** Як у Windows: екран
-«заморожується» (знімок віртуального екрана до показу оверлею), затемнюється, хрестик; тягнеш
-прямокутник — він світлий з білою рамкою; відпускання миші → `CF_BITMAP` у буфер (обрізка із
-замороженого знімка). Esc або права кнопка — скасування без змін буфера; клік < 3×3 px
-ігнорується. Один topmost popup на весь virtual screen (усі монітори, фізичні пікселі), GDI,
-власний цикл повідомлень на робочому потоці. `ms-screenclip:` / SnippingTool — лише якщо оверлей
-не вдалося створити. Лог: `screenshot: region WxH at (x,y) → clipboard` / `region snip cancelled`.
+**PrtSc — знімок малює LiteShell (заміна), не Snipping Tool** (переписано 2026-10-22). Екран
+«заморожується» (знімок віртуального екрана до показу оверлею) і затемнюється; угорі монітора з курсором —
+панель режимів (як у Snipping Tool), режим запам'ятовується до наступного PrtSc:
+- **Прямокутник** — лінії-орієнтири за курсором, тягнеш рамку, біля неї живий розмір `W × H`;
+- **Вікно** — вікно під курсором світлішає з рамкою кольору акценту та розміром (видимі, не згорнуті,
+  не cloaked, не click-through вікна; DWM-межі; стіл → монітор), клік знімає;
+- **Екран** — монітор під курсором; **Усі екрани** — увесь virtual screen (клік або Enter).
+
+Tab / Shift+Tab або 1–4 — режим, Enter — зняти підсвічене, Esc / права кнопка / ✕ — скасувати. Фокус
+оверлей бере через `hotkey::unlock_foreground`; якщо Windows відмовила — Esc, Tab, 1–4, Enter
+опитуються таймером. Малювання — GDI у back-буфер з кліпом за регіоном оновлення (рух курсора не
+перемальовує весь екран). Результат → `CF_BITMAP` у буфер; з `screenshot_save` (типово так) — ще PNG у
+`FOLDERID_Screenshots`, як робить Snipping Tool; з `screenshot_notify` — банер LiteShell «Знімок екрана»
+(розмір, ім'я файлу; клік відкриває PNG; «Не турбувати» глушить). Обидва прапорці — Personalize →
+«Панель» → «Знімки екрана». Alt+PrtSc, Win+Shift+S / Ctrl+PrtSc теж зберігають PNG за `screenshot_save`;
+Win+PrtSc — завжди. `ms-screenclip:` / SnippingTool — лише якщо оверлей не вдалося створити. Лог:
+`screenshot: region WxH at (x,y) → clipboard` / `snip saved …` / `region snip cancelled`.
 
 **Список тостів у календарі залежить від доступу `UserNotificationListener`.** Розпакований exe
 часто отримує `Denied` — тоді замість списку рядок-підказка (Win+N). Якщо доступ є, «Очистити все»

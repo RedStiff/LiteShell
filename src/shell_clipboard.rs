@@ -226,13 +226,14 @@ pub fn get_files() -> Option<(Vec<PathBuf>, bool)> {
     // A clipboard manager (Windows clipboard history, PowerToys) opens the clipboard on
     // every change: for a moment it cannot be opened here (CLIPBRD_E_CANT_OPEN). Retry.
     let mut data = None;
-    for attempt in 0..8 {
+    // Up to ~0.5 s: a monitor reading delay-rendered files can hold it that long.
+    for attempt in 0..20 {
         match unsafe { OleGetClipboard() } {
             Ok(got) => {
                 data = Some(got);
                 break;
             }
-            Err(_) if attempt < 7 => std::thread::sleep(std::time::Duration::from_millis(15)),
+            Err(_) if attempt < 19 => std::thread::sleep(std::time::Duration::from_millis(25)),
             Err(_) => {}
         }
     }

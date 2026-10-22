@@ -643,8 +643,16 @@ pub fn bar_rect_on(monitor: RECT, scale: f32, extra_top_dip: f32) -> RECT {
 }
 
 pub fn bar_rect_edge(monitor: RECT, scale: f32, extra_top_dip: f32, edge: BarEdge) -> RECT {
-    let thick = (crate::chrome::BAR_HEIGHT_DIP * scale).round().max(1.0) as i32;
+    let thick = (crate::chrome::bar_height() * scale).round().max(1.0) as i32;
     let extra = (extra_top_dip * scale).round().max(0.0) as i32;
+    // «Плаваючий острів»: in from the screen edge it docks to and from both ends.
+    let m = (crate::chrome::bar_island_margin() * scale).round() as i32;
+    let monitor = RECT {
+        left: monitor.left + m,
+        top: monitor.top + m,
+        right: monitor.right - m,
+        bottom: monitor.bottom - m,
+    };
     match edge {
         BarEdge::Bottom => RECT {
             left: monitor.left,

@@ -40,13 +40,15 @@ const VK_SNAPSHOT: u16 = 0x2C;
 /// What a Print Screen chord captures (`screenshot.rs`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShotKind {
-    /// Win+Shift+S — whole virtual screen → clipboard (the classic PrtSc capture).
+    /// Win+Shift+S / Ctrl+PrtSc — whole virtual screen → clipboard (the classic PrtSc
+    /// capture; the user's choice for Win+Shift+S, 2026-10-15).
     Screen,
     /// Alt+PrtSc — foreground window → clipboard.
     Window,
     /// Win+PrtSc — whole virtual screen → clipboard + PNG in Pictures\Screenshots.
     ScreenToFile,
-    /// PrtSc — LiteShell region-snip overlay (`snip_overlay.rs`): drag a fragment → clipboard.
+    /// PrtSc — LiteShell's snip overlay (`snip_overlay.rs`): rectangle, window,
+    /// screen or all screens → clipboard (+ PNG).
     Snip,
 }
 
@@ -467,6 +469,8 @@ impl WinKeyMachine {
                 let kind = if self.lwin_held {
                     self.saw_combo = true;
                     ShotKind::ScreenToFile
+                } else if self.ctrl_bits != 0 {
+                    ShotKind::Screen
                 } else if self.alt_bits != 0 {
                     // Alt is not swallowed: without the mask its lone key-up opens the
                     // menu bar of the window being captured.

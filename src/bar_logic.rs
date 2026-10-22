@@ -388,6 +388,7 @@ pub fn vertical_clock_height(show_date: bool) -> f32 {
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn status_cluster_width(
     show_date: bool,
     show_language: bool,
@@ -492,6 +493,7 @@ pub fn status_cluster_x(bar_width: f32, cluster_width: f32, pad: f32) -> f32 {
     (bar_width - cluster_width - pad).max(0.0)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn status_cluster_height(
     show_date: bool,
     show_language: bool,
@@ -551,6 +553,34 @@ pub fn dock_bands(total: f32, start_len: f32, status_len: f32, gap: f32) -> Dock
         status: start_len + gap + seat_len + gap,
         status_len,
     }
+}
+
+/// `dock_bands` with the three blocks in `order` (0 = launcher, 1 = apps, 2 = status): each
+/// fixed-length block keeps its length, the apps band takes what is left.
+pub fn dock_bands_ordered(
+    total: f32,
+    start_len: f32,
+    status_len: f32,
+    gap: f32,
+    order: [u8; 3],
+) -> DockBands {
+    let base = dock_bands(total, start_len, status_len, gap);
+    let len = |block: u8| match block {
+        0 => base.start_len,
+        1 => base.seat_len,
+        _ => base.status_len,
+    };
+    let mut at = 0.0;
+    let mut out = base;
+    for block in order {
+        match block {
+            0 => out.start = at,
+            1 => out.seat = at,
+            _ => out.status = at,
+        }
+        at += len(block) + gap;
+    }
+    out
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -2012,4 +2042,17 @@ mod tests {
         assert!(h >= LAUNCHER_ICON_DIP + 2.0 * LAUNCHER_LABEL_LINE_DIP);
         assert!(h > LAUNCHER_ICON_DIP + 28.0);
     }
+
+    #[test]
+    fn ordered_bands_follow_the_chosen_order() {
+        // Status first, then apps, then the launcher.
+        let b = dock_bands_ordered(1000.0, 100.0, 200.0, 10.0, [2, 1, 0]);
+        assert_eq!(b.status, 0.0);
+        assert_eq!(b.seat, 210.0);
+        assert_eq!(b.seat_len, 680.0);
+        assert_eq!(b.start, 900.0);
+        // The default order is plain `dock_bands`.
+        assert_eq!(dock_bands_ordered(1000.0, 100.0, 200.0, 10.0, [0, 1, 2]), dock_bands(1000.0, 100.0, 200.0, 10.0));
+    }
+
 }

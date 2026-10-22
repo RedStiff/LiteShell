@@ -4,7 +4,12 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const APP_DIR_NAME: &str = "LiteShell";
-const LOG_FILE_NAME: &str = "liteshell.log";
+/// `liteshell.log`; the Files host (`--files`) writes `files.log` (`init_named`).
+static LOG_FILE_NAME: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+
+fn log_file_name() -> &'static str {
+    LOG_FILE_NAME.get().copied().unwrap_or("liteshell.log")
+}
 
 pub fn app_dir() -> PathBuf {
     let local = crate::known_folders::local_app_data().unwrap_or_else(std::env::temp_dir);
@@ -18,13 +23,19 @@ pub fn icon_cache_dir() -> PathBuf {
 /// A log past this size is moved to `liteshell.old.log` at start (one old copy kept).
 const LOG_ROTATE_BYTES: u64 = 8 * 1024 * 1024;
 
+/// A helper process with its own log file (before `init`).
+pub fn init_named(name: &'static str) {
+    let _ = LOG_FILE_NAME.set(name);
+    init();
+}
+
 pub fn init() {
     let dir = app_dir();
     let _ = fs::create_dir_all(&dir);
     let _ = fs::create_dir_all(icon_cache_dir());
-    let log = dir.join(LOG_FILE_NAME);
+    let log = dir.join(log_file_name());
     if fs::metadata(&log).is_ok_and(|meta| meta.len() > LOG_ROTATE_BYTES) {
-        let _ = fs::rename(&log, dir.join("liteshell.old.log"));
+        let _ = fs::rename(&log, log.with_extension("old.log"));
     }
     install_panic_hook();
     info("LiteShell starting");
@@ -68,7 +79,7 @@ pub fn info_async(message: String) {
         let _ = std::thread::Builder::new()
             .name("liteshell-log".into())
             .spawn(move || {
-                let path = app_dir().join(LOG_FILE_NAME);
+                let path = app_dir().join(log_file_name());
                 for line in rx {
                     if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) {
                         let _ = writeln!(file, "{line}");
@@ -83,7 +94,7 @@ pub fn info_async(message: String) {
 }
 
 fn write_line(level: &str, message: &str) {
-    let path = app_dir().join(LOG_FILE_NAME);
+    let path = app_dir().join(log_file_name());
     if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
         let _ = writeln!(file, "{} [{level}] {message}", unix_millis());
     }

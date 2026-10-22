@@ -2352,6 +2352,17 @@ fn sort_icons(key: SortKey) {
     refresh_content(true);
 }
 
+/// Personalize → «Віджети»: the widget on / off.
+pub fn widgets_enabled() -> bool {
+    state().lock().map(|g| g.show_widgets).unwrap_or(false)
+}
+
+pub fn set_widgets_enabled(on: bool) {
+    if widgets_enabled() != on {
+        toggle_show_widgets();
+    }
+}
+
 fn toggle_show_widgets() {
     let on = if let Ok(mut guard) = state().lock() {
         guard.show_widgets = !guard.show_widgets;
@@ -3853,10 +3864,12 @@ fn on_widget_timer(hwnd: HWND) {
     }
 }
 
-fn widget_fonts(metrics: &Metrics) -> (HFONT, HFONT) {
-    let metrics_gen = METRICS_GEN.load(Ordering::Relaxed);
+fn widget_fonts(metrics: &Metrics, look: &crate::desk_widgets::WidgetStyle) -> (HFONT, HFONT) {
+    // Cache key: the icon font generation and the widget style generation together.
+    let key = METRICS_GEN.load(Ordering::Relaxed)
+        ^ crate::desk_widgets::STYLE_GEN.load(Ordering::Relaxed).rotate_left(16);
     if let Some((font_gen, big, small)) = WIDGET_FONTS.get() {
-        if font_gen == metrics_gen {
+        if font_gen == key {
             return (big, small);
         }
         unsafe {
@@ -3864,20 +3877,42 @@ fn widget_fonts(metrics: &Metrics) -> (HFONT, HFONT) {
             let _ = DeleteObject(small.into());
         }
     }
-    let base = metrics.font;
+    let mut base = metrics.font;
+    if !look.font.is_empty() {
+        base.lfFaceName = [0; 32];
+        for (slot, unit) in base.lfFaceName.iter_mut().zip(look.font.encode_utf16().take(31)) {
+            *slot = unit;
+        }
+    }
+    let scale = look.scale.clamp(0.6, 2.5);
     let mut big = base;
-    big.lfHeight = (base.lfHeight as f32 * 3.4) as i32;
-    big.lfWeight = 300;
+    big.lfHeight = (base.lfHeight as f32 * 3.4 * scale) as i32;
+    big.lfWeight = look.clock_weight.clamp(100, 900);
     let mut small = base;
-    small.lfHeight = (base.lfHeight as f32 * 1.1) as i32;
+    small.lfHeight = (base.lfHeight as f32 * 1.1 * scale) as i32;
     let fonts = unsafe { (CreateFontIndirectW(&big), CreateFontIndirectW(&small)) };
-    WIDGET_FONTS.set(Some((metrics_gen, fonts.0, fonts.1)));
+    WIDGET_FONTS.set(Some((key, fonts.0, fonts.1)));
     fonts
 }
 
-/// Bottom right of the primary work area (icons fill from the top left, so it is the corner
-/// least likely taken): the time big, the date and the stats under it, right aligned, white with the icons' dark outline so any wallpaper reads.
+/// Personalize changed the widget: new text (what it shows) and a full repaint (size, place).
+pub fn widget_style_changed() {
+    if let Ok(mut text) = WIDGET_TEXT.lock() {
+        if text.is_some() {
+            *text = Some(crate::desk_widgets::sample());
+        }
+    }
+    if let Some(h) = hwnd() {
+        unsafe {
+            let _ = InvalidateRect(Some(h), None, false);
+        }
+    }
+}
+
+/// A corner of the primary work area (`WidgetStyle::corner`): the time big, the date and
+/// the stats under it, aligned to that side; optional backdrop and dark outline.
 fn paint_widget(hdc: HDC) {
+    use crate::desk_widgets::Corner;
     let Some(text) = WIDGET_TEXT.lock().ok().and_then(|t| t.clone()) else {
         return;
     };
@@ -3887,40 +3922,88 @@ fn paint_widget(hdc: HDC) {
     let metrics = guard.metrics;
     let work = guard.work_client;
     drop(guard);
-    let (big, small) = widget_fonts(&metrics);
+    let look = crate::desk_widgets::style();
+    let scale = look.scale.clamp(0.6, 2.5);
+    let (big, small) = widget_fonts(&metrics, &look);
+    let line = (metrics.line_h as f32 * scale) as i32;
     let pad = metrics.line_h;
-    let width = metrics.line_h * 18;
-    let right = work.right - pad;
-    let mut rows: Vec<(HFONT, String, i32)> = vec![(big, text.time.clone(), metrics.line_h * 3)];
-    rows.push((small, text.date.clone(), metrics.line_h + metrics.line_h / 4));
-    for line in &text.stats {
-        rows.push((small, line.clone(), metrics.line_h + metrics.line_h / 4));
+    let width = line * 18;
+    let mut rows: Vec<(HFONT, String, i32)> = vec![(big, text.time.clone(), line * 3)];
+    if !text.date.is_empty() {
+        rows.push((small, text.date.clone(), line + line / 4));
+    }
+    for stat in &text.stats {
+        rows.push((small, stat.clone(), line + line / 4));
     }
     let total: i32 = rows.iter().map(|(_, _, h)| *h).sum();
-    let mut top = work.bottom - pad - total;
-    let rect = RECT {
-        left: right - width,
-        top,
-        right: right + 2,
-        bottom: top + total + 4,
+    let right_side = matches!(look.corner, Corner::TopRight | Corner::BottomRight);
+    let (left, right) = if right_side {
+        (work.right - pad - width, work.right - pad)
+    } else {
+        (work.left + pad, work.left + pad + width)
     };
+    let mut top = if matches!(look.corner, Corner::TopLeft | Corner::TopRight) {
+        work.top + pad
+    } else {
+        work.bottom - pad - total
+    };
+    let rect = RECT { left: left - 12, top: top - 8, right: right + 12, bottom: top + total + 8 };
     if let Ok(mut slot) = WIDGET_RECT.lock() {
         *slot = Some(rect);
     }
     unsafe {
+        if look.backdrop > 0 {
+            // A 1×1 bitmap stretched under the widget at the backdrop's constant alpha.
+            let mem = CreateCompatibleDC(Some(hdc));
+            let px = CreateCompatibleBitmap(hdc, 1, 1);
+            let old_px = SelectObject(mem, px.into());
+            let _ = windows::Win32::Graphics::Gdi::SetPixel(mem, 0, 0, COLORREF(0x0020_2020));
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: look.backdrop,
+                AlphaFormat: 0,
+            };
+            let _ = AlphaBlend(
+                hdc,
+                rect.left,
+                rect.top,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+                mem,
+                0,
+                0,
+                1,
+                1,
+                blend,
+            );
+            SelectObject(mem, old_px);
+            let _ = DeleteObject(px.into());
+            let _ = DeleteDC(mem);
+        }
         let _ = SetBkMode(hdc, TRANSPARENT);
+        let color = COLORREF(
+            u32::from(look.color[0]) | (u32::from(look.color[1]) << 8) | (u32::from(look.color[2]) << 16),
+        );
+        let align = if right_side {
+            windows::Win32::Graphics::Gdi::DT_RIGHT
+        } else {
+            windows::Win32::Graphics::Gdi::DT_LEFT
+        };
         let old = SelectObject(hdc, big.into());
-        for (font, line, h) in rows {
+        for (font, line_text, h) in rows {
             let _ = SelectObject(hdc, font.into());
-            let mut wide: Vec<u16> = line.encode_utf16().collect();
-            let row = RECT { left: right - width, top, right, bottom: top + h };
-            let format = windows::Win32::Graphics::Gdi::DT_RIGHT | DT_NOPREFIX | DT_SINGLELINE | DT_END_ELLIPSIS;
-            let _ = SetTextColor(hdc, COLORREF(0x0000_0000));
-            for (dx, dy) in [(-1, 0), (1, 0), (0, -1), (0, 1), (1, 2)] {
-                let mut shadow = RECT { left: row.left + dx, top: row.top + dy, right: row.right + dx, bottom: row.bottom + dy };
-                let _ = DrawTextW(hdc, &mut wide, &mut shadow, format);
+            let mut wide: Vec<u16> = line_text.encode_utf16().collect();
+            let row = RECT { left, top, right, bottom: top + h };
+            let format = align | DT_NOPREFIX | DT_SINGLELINE | DT_END_ELLIPSIS;
+            if look.outline {
+                let _ = SetTextColor(hdc, COLORREF(0x0000_0000));
+                for (dx, dy) in [(-1, 0), (1, 0), (0, -1), (0, 1), (1, 2)] {
+                    let mut shadow = RECT { left: row.left + dx, top: row.top + dy, right: row.right + dx, bottom: row.bottom + dy };
+                    let _ = DrawTextW(hdc, &mut wide, &mut shadow, format);
+                }
             }
-            let _ = SetTextColor(hdc, COLORREF(0x00FF_FFFF));
+            let _ = SetTextColor(hdc, color);
             let mut row = row;
             let _ = DrawTextW(hdc, &mut wide, &mut row, format);
             top += h;

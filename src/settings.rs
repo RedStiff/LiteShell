@@ -22,6 +22,73 @@ impl BarEdge {
     }
 }
 
+/// A block of the bar, in the order the user set (`Settings::bar_blocks`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BarBlock {
+    /// Start, Search, Task View.
+    Launcher,
+    /// Pinned and running apps.
+    Apps,
+    /// Tray, network, volume, clock, Show desktop.
+    Status,
+}
+
+pub const DEFAULT_BAR_BLOCKS: [BarBlock; 3] = [BarBlock::Launcher, BarBlock::Apps, BarBlock::Status];
+
+/// A module of the bar. Each sits in one of the two fixed blocks — `launcher_order` (the Start
+/// block) or `status_order` (the tray block) — in the user's order, and may move between them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StatusModule {
+    Start,
+    Search,
+    TaskView,
+    /// Now playing: ⏯ and the track (off by default, `show_media`).
+    Media,
+    /// CPU and memory (`show_system`).
+    System,
+    /// Recycle Bin with its item count (`show_recycle`).
+    Recycle,
+    /// Tray icons kept by the clock (`corner_tray`).
+    Corner,
+    /// The hidden-icons ⌃ button.
+    Overflow,
+    Wifi,
+    Bluetooth,
+    Volume,
+    Battery,
+    Language,
+    Clock,
+}
+
+pub const DEFAULT_LAUNCHER_ORDER: [StatusModule; 3] =
+    [StatusModule::Start, StatusModule::Search, StatusModule::TaskView];
+
+pub const DEFAULT_STATUS_ORDER: [StatusModule; 11] = [
+    StatusModule::Media,
+    StatusModule::System,
+    StatusModule::Recycle,
+    StatusModule::Corner,
+    StatusModule::Overflow,
+    StatusModule::Wifi,
+    StatusModule::Bluetooth,
+    StatusModule::Volume,
+    StatusModule::Battery,
+    StatusModule::Language,
+    StatusModule::Clock,
+];
+
+/// Where the app buttons sit in their band.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AppsAlign {
+    Start,
+    #[default]
+    Center,
+    End,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CombineButtons {
@@ -129,9 +196,37 @@ pub struct Settings {
     pub show_task_view: bool,
     #[serde(default = "default_true")]
     pub show_search: bool,
+    /// Every screenshot also lands as a PNG in «Знімки екрана» (as the Snipping Tool does).
+    #[serde(default = "default_true")]
+    pub screenshot_save: bool,
+    /// A banner after each screenshot (click: open it).
+    #[serde(default = "default_true")]
+    pub screenshot_notify: bool,
+    #[serde(default)]
+    pub show_media: bool,
+    #[serde(default)]
+    pub show_system: bool,
+    #[serde(default)]
+    pub show_recycle: bool,
     /// «Не турбувати»: new toasts go to the history (calendar) without popping up.
     #[serde(default)]
     pub toasts_quiet: bool,
+    /// Order of the bar's blocks along it (Personalize → «Панель» → «Розкладка»).
+    #[serde(default = "default_bar_blocks")]
+    pub bar_blocks: [BarBlock; 3],
+    #[serde(default)]
+    pub apps_align: AppsAlign,
+    /// Order of the status block's modules (Personalize → «Панель» → «Розкладка»).
+    #[serde(default = "default_status_order")]
+    pub status_order: Vec<StatusModule>,
+    #[serde(default = "default_launcher_order")]
+    pub launcher_order: Vec<StatusModule>,
+    /// Bar size: height, tiles and icons × this (0.75 … 1.5; Personalize → «Панель»).
+    #[serde(default = "default_bar_scale")]
+    pub bar_scale: f32,
+    /// «Плаваючий острів»: the bar off the screen edges, with rounded corners.
+    #[serde(default)]
+    pub bar_island: bool,
     /// Folders (desktop, Start, pins, «Цей ПК») open in LiteShell's Files instead of an
     /// `explorer.exe` window. Off until Files is ready for everyday work (several windows,
     /// icons, columns); the saving is in docs/recycle-bin-own-estimate.md.
@@ -187,6 +282,68 @@ fn default_true() -> bool {
     true
 }
 
+fn default_bar_scale() -> f32 {
+    1.0
+}
+
+fn default_launcher_order() -> Vec<StatusModule> {
+    DEFAULT_LAUNCHER_ORDER.to_vec()
+}
+
+fn default_status_order() -> Vec<StatusModule> {
+    DEFAULT_STATUS_ORDER.to_vec()
+}
+
+fn default_bar_blocks() -> [BarBlock; 3] {
+    DEFAULT_BAR_BLOCKS
+}
+
+impl Settings {
+    /// `bar_blocks` when it holds each block once; the default order otherwise (a hand-edited
+    /// or older `settings.json`).
+    pub fn bar_order(&self) -> [BarBlock; 3] {
+        let b = self.bar_blocks;
+        let each_once = DEFAULT_BAR_BLOCKS.iter().all(|block| b.contains(block));
+        if each_once { b } else { DEFAULT_BAR_BLOCKS }
+    }
+
+    /// `status_order` with every module once: unknown repeats dropped, missing ones appended
+    /// in the default order (an older `settings.json`, a module added later).
+    /// The two blocks' modules: every module exactly once — the Start block's list first
+    /// (duplicates dropped), the tray block's without those, and a module in neither joins its
+    /// default block (an older `settings.json`, a module added later).
+    pub fn bar_modules(&self) -> (Vec<StatusModule>, Vec<StatusModule>) {
+        let mut launcher: Vec<StatusModule> = Vec::new();
+        for m in &self.launcher_order {
+            if !launcher.contains(m) {
+                launcher.push(*m);
+            }
+        }
+        let mut status: Vec<StatusModule> = Vec::new();
+        for m in &self.status_order {
+            if !launcher.contains(m) && !status.contains(m) {
+                status.push(*m);
+            }
+        }
+        for m in DEFAULT_LAUNCHER_ORDER {
+            if !launcher.contains(&m) && !status.contains(&m) {
+                launcher.push(m);
+            }
+        }
+        for m in DEFAULT_STATUS_ORDER {
+            if !launcher.contains(&m) && !status.contains(&m) {
+                status.push(m);
+            }
+        }
+        (launcher, status)
+    }
+
+    #[cfg(test)]
+    pub fn status_modules(&self) -> Vec<StatusModule> {
+        self.bar_modules().1
+    }
+}
+
 fn default_bar_opacity() -> f32 {
     1.0
 }
@@ -228,7 +385,18 @@ impl Default for Settings {
             show_desktop: true,
             show_task_view: true,
             show_search: true,
+            screenshot_save: true,
+            screenshot_notify: true,
+            show_media: false,
+            show_system: false,
+            show_recycle: false,
             toasts_quiet: false,
+            bar_blocks: DEFAULT_BAR_BLOCKS,
+            apps_align: AppsAlign::Center,
+            status_order: DEFAULT_STATUS_ORDER.to_vec(),
+            launcher_order: DEFAULT_LAUNCHER_ORDER.to_vec(),
+            bar_scale: 1.0,
+            bar_island: false,
             own_folder_windows: false,
             accent_from_wallpaper: false,
             tiling: false,
@@ -253,7 +421,7 @@ impl Settings {
     pub fn normalize_opacity(&mut self) {
         // Bar body may go fully clear; icons stay opaque in paint.
         self.bar_opacity = self.bar_opacity.clamp(0.0, 1.0);
-        self.popout_opacity = self.popout_opacity.clamp(0.70, 1.0);
+        self.popout_opacity = self.popout_opacity.clamp(0.0, 1.0);
     }
 }
 
@@ -414,4 +582,21 @@ mod tests {
             serde_json::from_str(&serde_json::to_string(&off).unwrap()).unwrap();
         assert!(!parsed.classic_frame_chrome);
     }
+
+    #[test]
+    fn status_modules_keep_each_module_once() {
+        let mut s = Settings::default();
+        s.status_order = vec![StatusModule::Clock, StatusModule::Clock, StatusModule::Wifi];
+        let m = s.status_modules();
+        assert_eq!(m.len(), DEFAULT_STATUS_ORDER.len());
+        assert_eq!(&m[..2], &[StatusModule::Clock, StatusModule::Wifi]);
+        assert!(DEFAULT_STATUS_ORDER.iter().all(|x| m.contains(x)));
+        // The clock moved to the Start block: there, and not in the tray block any more.
+        s.launcher_order = vec![StatusModule::Start, StatusModule::Clock];
+        let (launcher, status) = s.bar_modules();
+        assert!(launcher.contains(&StatusModule::Clock) && !status.contains(&StatusModule::Clock));
+        assert!(launcher.contains(&StatusModule::Search) && launcher.contains(&StatusModule::TaskView));
+        assert_eq!(launcher.len() + status.len(), 14);
+    }
+
 }

@@ -57,6 +57,29 @@ pub fn current() -> Option<MediaState> {
     STATE.lock().ok().and_then(|state| state.clone())
 }
 
+/// The bar chip's per-frame read: what is playing, without cloning the cover art.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MediaBrief {
+    pub app: String,
+    pub title: String,
+    pub artist: String,
+    pub playing: bool,
+    pub can_toggle: bool,
+    pub can_next: bool,
+}
+
+pub fn brief() -> Option<MediaBrief> {
+    let state = STATE.lock().ok()?;
+    state.as_ref().map(|m| MediaBrief {
+        app: m.app.clone(),
+        title: m.title.clone(),
+        artist: m.artist.clone(),
+        playing: m.playing,
+        can_toggle: m.can_toggle,
+        can_next: m.can_next,
+    })
+}
+
 /// Start the worker; `on_change` runs (on the worker) whenever the snapshot changes.
 pub fn start(on_change: impl Fn() + Send + 'static) {
     let spawned = std::thread::Builder::new()

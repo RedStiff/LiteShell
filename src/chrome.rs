@@ -145,6 +145,9 @@ pub fn color_from_rgb(rgb: [u8; 3]) -> Color32 {
 }
 
 pub const RADIUS_PANEL: u8 = 16;
+/// DWM's own corner radius of a `DWMWCP_ROUND` window (DIP): what a transparent window's
+/// body and title bar must round to so they meet the DWM accent border.
+pub const RADIUS_DWM: u8 = 8;
 pub const RADIUS_PILL: u8 = 18;
 pub const RADIUS_ROW: u8 = 10;
 pub const PAD_PANEL: i8 = 20;
@@ -166,6 +169,48 @@ pub const EDGE_ACCENT_THICK_DIP: f32 = 2.0;
 pub const TILE_SIZE_DIP: f32 = 36.0;
 /// Persistent taskbar height (DIP). Full-width shelf, not a second flyout.
 pub const BAR_HEIGHT_DIP: f32 = 48.0;
+
+/// `Settings::bar_scale` (0.75 … 1.5): bar height, tiles and their icons scale with it.
+static BAR_SCALE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3F80_0000);
+
+/// «Плаваючий острів»: the bar stands this far (DIP) off the screen edges, rounded; 0 = a
+/// full-width shelf (`Settings::bar_island`).
+static BAR_ISLAND: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+pub const BAR_ISLAND_MARGIN_DIP: f32 = 8.0;
+pub const BAR_ISLAND_RADIUS: u8 = 12;
+
+pub fn set_bar_island(on: bool) {
+    let margin = if on { BAR_ISLAND_MARGIN_DIP } else { 0.0 };
+    BAR_ISLAND.store(margin.to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The island margin now (DIP; 0 = off).
+pub fn bar_island_margin() -> f32 {
+    f32::from_bits(BAR_ISLAND.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+pub fn set_bar_scale(scale: f32) {
+    BAR_SCALE.store(scale.clamp(0.75, 1.5).to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn bar_scale() -> f32 {
+    f32::from_bits(BAR_SCALE.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// The bar's thickness now (`BAR_HEIGHT_DIP` × scale).
+pub fn bar_height() -> f32 {
+    (BAR_HEIGHT_DIP * bar_scale()).round()
+}
+
+/// A bar tile now (`TILE_SIZE_DIP` × scale).
+pub fn tile_size() -> f32 {
+    (TILE_SIZE_DIP * bar_scale()).round()
+}
+
+/// An icon in a bar tile now (`BAR_ICON_SIZE` × scale).
+pub fn bar_icon_size() -> f32 {
+    (BAR_ICON_SIZE * bar_scale()).round()
+}
 /// Scroll cap inside Wi-Fi / overflow popouts (bar stays 48 DIP).
 pub const OVERFLOW_HEIGHT_DIP: f32 = 280.0;
 /// Tray overflow: title + hint + separator + spacing before the icon grid.
@@ -207,14 +252,36 @@ pub fn panel_shadow() -> Shadow {
 pub fn panel() -> Color32 {
     tokens().panel
 }
+thread_local! {
+    /// «Видимість вікон» of the transparent window being painted on this thread (1 = opaque):
+    /// its secondary surfaces (cards, buttons, title bar) fade with its background.
+    static SURFACE_ALPHA: std::cell::Cell<f32> = const { std::cell::Cell::new(1.0) };
+}
+
+/// Paint `f` with the secondary surfaces at `alpha` (the transparent floating windows).
+pub fn with_surface_alpha<R>(alpha: f32, f: impl FnOnce() -> R) -> R {
+    let before = SURFACE_ALPHA.replace(alpha.clamp(0.0, 1.0));
+    let result = f();
+    SURFACE_ALPHA.set(before);
+    result
+}
+
+fn faded(c: Color32) -> Color32 {
+    let a = SURFACE_ALPHA.get();
+    if a >= 1.0 {
+        return c;
+    }
+    Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), (f32::from(c.a()) * a).round() as u8)
+}
+
 pub fn elevated() -> Color32 {
-    tokens().elevated
+    faded(tokens().elevated)
 }
 pub fn caption() -> Color32 {
-    tokens().caption
+    faded(tokens().caption)
 }
 pub fn hover() -> Color32 {
-    tokens().hover
+    faded(tokens().hover)
 }
 pub fn selected() -> Color32 {
     tokens().selected
@@ -256,12 +323,17 @@ pub fn glyph_text(glyph: &str) -> RichText {
         .color(text())
 }
 
+/// `glyph_text` at the bar's scale (Personalize → «Панель» → «Розмір панелі»).
+pub fn bar_glyph_text(glyph: &str) -> RichText {
+    glyph_text(glyph).size(16.0 * bar_scale())
+}
+
 /// White rounded-square outline for the launcher mark.
 pub const START_MARK_STROKE_DIP: f32 = 2.0;
 
 /// Theme launcher mark (no «Пуск» / Start caption). Tooltip stays localized in UI.
 pub fn paint_start_mark(ui: &mut Ui) -> egui::Response {
-    let size = Vec2::splat(TILE_SIZE_DIP);
+    let size = Vec2::splat(tile_size());
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     let mark = rect.shrink(7.0);
     ui.painter().rect_stroke(
@@ -317,6 +389,34 @@ pub fn apply_style(ctx: &egui::Context) {
     style.spacing.button_padding = Vec2::new(12.0, 8.0);
     style.animation_time = 0.18;
     style.interaction.selectable_labels = false;
+    ctx.set_style(style);
+}
+
+/// `apply_style` for a transparent floating window at «Видимість вікон» `alpha`: the widget
+/// fills (buttons, fields) fade with the background; text and strokes stay.
+pub fn apply_style_alpha(ctx: &egui::Context, alpha: f32) {
+    apply_style(ctx);
+    if alpha >= 1.0 {
+        return;
+    }
+    let fade = |c: Color32| {
+        Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), (f32::from(c.a()) * alpha.clamp(0.0, 1.0)).round() as u8)
+    };
+    let mut style = (*ctx.style()).clone();
+    let v = &mut style.visuals;
+    v.extreme_bg_color = fade(v.extreme_bg_color);
+    v.faint_bg_color = fade(v.faint_bg_color);
+    v.code_bg_color = fade(v.code_bg_color);
+    for w in [
+        &mut v.widgets.noninteractive,
+        &mut v.widgets.inactive,
+        &mut v.widgets.hovered,
+        &mut v.widgets.active,
+        &mut v.widgets.open,
+    ] {
+        w.bg_fill = fade(w.bg_fill);
+        w.weak_bg_fill = fade(w.weak_bg_fill);
+    }
     ctx.set_style(style);
 }
 
