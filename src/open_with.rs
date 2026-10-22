@@ -213,7 +213,16 @@ fn alias_of_family(family: &str, prefer: Option<&str>) -> Option<PathBuf> {
 
 fn run_exe(exe: &Path, file: &Path) -> bool {
     let args = format!("\"{}\"", file.display());
+    let is_explorer = exe
+        .file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case("explorer.exe"));
+    // Explorer opens the file in a folder window (a .zip as a folder): `/n` keeps it from
+    // taking the desktop over from LiteShell.
+    let args = if is_explorer { format!("/n,{args}") } else { args };
     let ok = taskbar::open_cmd_checked(&exe.to_string_lossy(), Some(&args));
+    if ok && is_explorer {
+        crate::desktop::after_thin_explorer_launch();
+    }
     logutil::info(&format!(
         "open_with: {} {} → {ok}",
         exe.display(),
@@ -251,8 +260,11 @@ pub fn open_file(path: &Path) -> bool {
         }
         _ => {}
     }
-    // A packaged default: its execution alias, else the picker.
-    if let Some(aumid) = assoc(&ext, ASSOCSTR_APPID) {
+    // A packaged default: its execution alias, else the picker. Explorer itself (a .zip as a
+    // «Стиснута тека») is no package — the plain ShellExecute opens it.
+    if let Some(aumid) = assoc(&ext, ASSOCSTR_APPID)
+        .filter(|aumid| !aumid.eq_ignore_ascii_case("Microsoft.Windows.Explorer"))
+    {
         let family = aumid.split('!').next().unwrap_or(&aumid);
         if let Some(alias) = alias_of_family(family, None) {
             logutil::info(&format!("open_with: {ext} default {aumid} via alias"));
@@ -360,6 +372,13 @@ fn start(handler: &Handler, path: &Path) -> bool {
     match &handler.launch {
         Launch::Alias(alias) => run_exe(alias, path),
         Launch::Invoke => {
+            // The handler names its exe: run it with the file. `IAssocHandler::Invoke` failed
+            // here in sole-shell (7-Zip: «no application is associated», Explorer:
+            // E_UNEXPECTED) and blocked the UI thread while it did.
+            let exe = PathBuf::from(&handler.key);
+            if exe.is_file() && run_exe(&exe, path) {
+                return true;
+            }
             let invoked = crate::shell_clipboard::data_object(&[path.to_path_buf()])
                 .and_then(|data| unsafe { handler.handler.Invoke(&data) });
             logutil::info(&format!(

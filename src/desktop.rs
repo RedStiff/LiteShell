@@ -193,6 +193,8 @@ const CMD_SHOW_ICONS: u32 = CMD_PIN + 4;
 const CMD_OPEN_WITH: u32 = CMD_PIN + 5;
 /// View → Hidden items.
 const CMD_SHOW_HIDDEN: u32 = CMD_PIN + 6;
+/// View → Widgets.
+const CMD_SHOW_WIDGETS: u32 = CMD_PIN + 7;
 
 /// One-shot desktop pack order (J2). Namespace icons always stay first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -381,6 +383,8 @@ struct DesktopState {
     /// View → «Приховані елементи»: Hidden items (and dot-files) show; Hidden + System
     /// (`desktop.ini`, protected OS files) never do — Explorer's default for that switch.
     show_hidden_files: bool,
+    /// View → «Віджети»: clock, date, CPU / RAM / network on the desktop.
+    show_widgets: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -408,6 +412,8 @@ struct LayoutFile {
     show_desktop_icons: bool,
     /// Missing key = hidden items stay hidden (Explorer default).
     show_hidden_files: bool,
+    /// View → «Віджети»: clock, date, CPU / RAM / network on the desktop.
+    show_widgets: bool,
 }
 
 impl Default for LayoutFile {
@@ -428,6 +434,7 @@ impl Default for LayoutFile {
             system_accent: false,
             show_desktop_icons: true,
             show_hidden_files: false,
+            show_widgets: false,
         }
     }
 }
@@ -515,6 +522,7 @@ fn state() -> &'static Mutex<DesktopState> {
                 SHOW_HIDDEN.store(file.show_hidden_files, Ordering::Relaxed);
                 file.show_hidden_files
             },
+            show_widgets: file.show_widgets,
         })
     })
 }
@@ -2344,6 +2352,23 @@ fn sort_icons(key: SortKey) {
     refresh_content(true);
 }
 
+fn toggle_show_widgets() {
+    let on = if let Ok(mut guard) = state().lock() {
+        guard.show_widgets = !guard.show_widgets;
+        persist_layout(&guard);
+        logutil::info(&format!("desktop: show_widgets={}", guard.show_widgets));
+        guard.show_widgets
+    } else {
+        return;
+    };
+    if let Some(h) = hwnd() {
+        arm_widget_timer(h, on);
+        unsafe {
+            let _ = InvalidateRect(Some(h), None, false);
+        }
+    }
+}
+
 fn toggle_show_hidden_files() {
     if let Ok(mut guard) = state().lock() {
         guard.show_hidden_files = !guard.show_hidden_files;
@@ -2469,6 +2494,7 @@ fn persist_layout(guard: &DesktopState) {
         system_accent: guard.system_accent,
         show_desktop_icons: guard.show_desktop_icons,
         show_hidden_files: guard.show_hidden_files,
+        show_widgets: guard.show_widgets,
     };
     let path = layout_path();
     if let Some(parent) = path.parent() {
@@ -2586,6 +2612,10 @@ unsafe extern "system" fn desktop_wndproc(
         }
         WM_TIMER if wparam.0 == LIVE_REFRESH_TIMER => {
             on_live_refresh_timer(hwnd);
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == WIDGET_TIMER => {
+            on_widget_timer(hwnd);
             LRESULT(0)
         }
         WM_APP_SHELL_NOTIFY => {
@@ -3771,6 +3801,134 @@ fn label_font(logfont: &LOGFONTW) -> HFONT {
     font
 }
 
+/// The desktop widget (`desk_widgets.rs`): once a second, only its own rect repaints.
+const WIDGET_TIMER: usize = 4;
+const WIDGET_MS: u32 = 1000;
+static WIDGET_ARMED: AtomicBool = AtomicBool::new(false);
+static WIDGET_TEXT: Mutex<Option<crate::desk_widgets::WidgetText>> = Mutex::new(None);
+/// Client rect the widget last painted in (to invalidate exactly that).
+static WIDGET_RECT: Mutex<Option<RECT>> = Mutex::new(None);
+
+thread_local! {
+    /// (metrics generation, clock font, line font) — rebuilt when the icon font changes.
+    static WIDGET_FONTS: std::cell::Cell<Option<(u32, HFONT, HFONT)>> = const { std::cell::Cell::new(None) };
+}
+
+fn arm_widget_timer(hwnd: HWND, on: bool) {
+    if on {
+        if !WIDGET_ARMED.swap(true, Ordering::SeqCst) {
+            if let Ok(mut text) = WIDGET_TEXT.lock() {
+                *text = Some(crate::desk_widgets::sample());
+            }
+            if unsafe { SetTimer(Some(hwnd), WIDGET_TIMER, WIDGET_MS, None) } == 0 {
+                WIDGET_ARMED.store(false, Ordering::SeqCst);
+            }
+        }
+    } else if WIDGET_ARMED.swap(false, Ordering::SeqCst) {
+        unsafe {
+            let _ = KillTimer(Some(hwnd), WIDGET_TIMER);
+        }
+        if let Ok(mut text) = WIDGET_TEXT.lock() {
+            *text = None;
+        }
+    }
+}
+
+fn on_widget_timer(hwnd: HWND) {
+    let next = crate::desk_widgets::sample();
+    let changed = WIDGET_TEXT
+        .lock()
+        .map(|mut text| {
+            let changed = text.as_ref() != Some(&next);
+            *text = Some(next);
+            changed
+        })
+        .unwrap_or(false);
+    if changed {
+        if let Some(rect) = WIDGET_RECT.lock().ok().and_then(|r| *r) {
+            unsafe {
+                let _ = InvalidateRect(Some(hwnd), Some(&rect), false);
+            }
+        }
+    }
+}
+
+fn widget_fonts(metrics: &Metrics) -> (HFONT, HFONT) {
+    let metrics_gen = METRICS_GEN.load(Ordering::Relaxed);
+    if let Some((font_gen, big, small)) = WIDGET_FONTS.get() {
+        if font_gen == metrics_gen {
+            return (big, small);
+        }
+        unsafe {
+            let _ = DeleteObject(big.into());
+            let _ = DeleteObject(small.into());
+        }
+    }
+    let base = metrics.font;
+    let mut big = base;
+    big.lfHeight = (base.lfHeight as f32 * 3.4) as i32;
+    big.lfWeight = 300;
+    let mut small = base;
+    small.lfHeight = (base.lfHeight as f32 * 1.1) as i32;
+    let fonts = unsafe { (CreateFontIndirectW(&big), CreateFontIndirectW(&small)) };
+    WIDGET_FONTS.set(Some((metrics_gen, fonts.0, fonts.1)));
+    fonts
+}
+
+/// Bottom right of the primary work area (icons fill from the top left, so it is the corner
+/// least likely taken): the time big, the date and the stats under it, right aligned, white with the icons' dark outline so any wallpaper reads.
+fn paint_widget(hdc: HDC) {
+    let Some(text) = WIDGET_TEXT.lock().ok().and_then(|t| t.clone()) else {
+        return;
+    };
+    let Ok(guard) = state().lock() else {
+        return;
+    };
+    let metrics = guard.metrics;
+    let work = guard.work_client;
+    drop(guard);
+    let (big, small) = widget_fonts(&metrics);
+    let pad = metrics.line_h;
+    let width = metrics.line_h * 18;
+    let right = work.right - pad;
+    let mut rows: Vec<(HFONT, String, i32)> = vec![(big, text.time.clone(), metrics.line_h * 3)];
+    rows.push((small, text.date.clone(), metrics.line_h + metrics.line_h / 4));
+    for line in &text.stats {
+        rows.push((small, line.clone(), metrics.line_h + metrics.line_h / 4));
+    }
+    let total: i32 = rows.iter().map(|(_, _, h)| *h).sum();
+    let mut top = work.bottom - pad - total;
+    let rect = RECT {
+        left: right - width,
+        top,
+        right: right + 2,
+        bottom: top + total + 4,
+    };
+    if let Ok(mut slot) = WIDGET_RECT.lock() {
+        *slot = Some(rect);
+    }
+    unsafe {
+        let _ = SetBkMode(hdc, TRANSPARENT);
+        let old = SelectObject(hdc, big.into());
+        for (font, line, h) in rows {
+            let _ = SelectObject(hdc, font.into());
+            let mut wide: Vec<u16> = line.encode_utf16().collect();
+            let row = RECT { left: right - width, top, right, bottom: top + h };
+            let format = windows::Win32::Graphics::Gdi::DT_RIGHT | DT_NOPREFIX | DT_SINGLELINE | DT_END_ELLIPSIS;
+            let _ = SetTextColor(hdc, COLORREF(0x0000_0000));
+            for (dx, dy) in [(-1, 0), (1, 0), (0, -1), (0, 1), (1, 2)] {
+                let mut shadow = RECT { left: row.left + dx, top: row.top + dy, right: row.right + dx, bottom: row.bottom + dy };
+                let _ = DrawTextW(hdc, &mut wide, &mut shadow, format);
+            }
+            let _ = SetTextColor(hdc, COLORREF(0x00FF_FFFF));
+            let mut row = row;
+            let _ = DrawTextW(hdc, &mut wide, &mut row, format);
+            top += h;
+        }
+        let _ = SelectObject(hdc, old);
+    }
+}
+
 fn paint(hwnd: HWND) {
     unsafe {
         let mut ps = PAINTSTRUCT::default();
@@ -3779,6 +3937,8 @@ fn paint(hwnd: HWND) {
         let _ = GetClientRect(hwnd, &mut rc);
         let cw = (rc.right - rc.left).max(1);
         let ch = (rc.bottom - rc.top).max(1);
+        let show_widgets = state().lock().map(|g| g.show_widgets).unwrap_or(false);
+        arm_widget_timer(hwnd, show_widgets);
 
         // Double-buffer: wallpaper + icons go to a memory DC, the window gets one BitBlt.
         let buffered = PAINT_CACHE.with(|cell| {
@@ -3810,6 +3970,9 @@ fn paint(hwnd: HWND) {
             }
             let _ = BitBlt(cache.back.dc, 0, 0, cw, ch, Some(cache.wall.dc), 0, 0, SRCCOPY);
             paint_items(cache.back.dc);
+            if show_widgets {
+                paint_widget(cache.back.dc);
+            }
             let dirty = ps.rcPaint;
             let _ = BitBlt(
                 hdc,
@@ -3828,6 +3991,9 @@ fn paint(hwnd: HWND) {
             // No memory surface (GDI out of resources) — paint straight to the window.
             paint_background(hdc, &rc);
             paint_items(hdc);
+            if show_widgets {
+                paint_widget(hdc);
+            }
         }
         let _ = EndPaint(hwnd, &ps);
     }
@@ -4501,7 +4667,10 @@ fn show_context_menu(
             (Some(_), [path]) if path.is_file() && !pinnable_path(path) => Some(path.clone()),
             _ => None,
         };
-        if open_with_target.is_some() {
+        // In place of the shell's cascade (its «Вибрати іншу програму» is dead), else added.
+        if open_with_target.is_some()
+            && !crate::shell_ops::replace_open_with_submenu(menu, CMD_OPEN_WITH)
+        {
             append_menu_loc(
                 menu,
                 MF_STRING,
@@ -4863,6 +5032,18 @@ fn append_view_submenu(
             "Приховані елементи",
             "Hidden items",
         );
+        let widget_flags = if state().lock().map(|g| g.show_widgets).unwrap_or(false) {
+            MF_STRING | MF_CHECKED
+        } else {
+            MF_STRING
+        };
+        append_menu_loc(
+            view,
+            widget_flags,
+            CMD_SHOW_WIDGETS as usize,
+            "Віджети (годинник, ЦП, пам'ять, мережа)",
+            "Widgets (clock, CPU, memory, network)",
+        );
         let text = loc::wide("Вигляд", "View");
         if AppendMenuW(menu, MF_POPUP, view.0 as usize, PCWSTR(text.as_ptr())).is_err() {
             let _ = DestroyMenu(view);
@@ -4930,6 +5111,7 @@ fn handle_command(cmd: u32) {
         CMD_SORT_DATE => sort_icons(SortKey::Date),
         CMD_SHOW_ICONS => toggle_show_desktop_icons(),
         CMD_SHOW_HIDDEN => toggle_show_hidden_files(),
+        CMD_SHOW_WIDGETS => toggle_show_widgets(),
         CMD_DISPLAY => crate::shell_ops::open_display_settings(),
         CMD_PERSONALIZE => crate::shell_ops::open_personalization_settings(),
         CMD_SYSTEM => crate::shell_ops::open_system_settings(),

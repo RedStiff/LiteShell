@@ -110,9 +110,9 @@ pub fn assemble_groups(pairs: Vec<(String, StartItem)>) -> Vec<StartGroup> {
     groups
 }
 
+/// Start search: ranked fuzzy match, also from the other keyboard layout (`launcher.rs`).
 pub fn name_matches_query(name: &str, query: &str) -> bool {
-    let q = query.trim().to_lowercase();
-    q.is_empty() || name.to_lowercase().contains(&q)
+    crate::launcher::score(name, query).is_some()
 }
 
 fn start_menu_roots() -> Vec<PathBuf> {

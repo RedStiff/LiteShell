@@ -76,6 +76,8 @@ pub enum WindowKey {
     SystemProperties,
     /// Win+V — LiteShell's clipboard history.
     ClipboardHistory,
+    /// Win+Shift+T — tiling on / off.
+    ToggleTiling,
     /// Win+Shift+← / Win+Shift+→.
     MonitorLeft,
     MonitorRight,
@@ -104,6 +106,7 @@ fn window_key(vk: u16, shift: bool) -> Option<WindowKey> {
         (VK_P, false) => WindowKey::Project,
         (VK_PAUSE, false) => WindowKey::SystemProperties,
         (VK_V, false) => WindowKey::ClipboardHistory,
+        (VK_T, true) => WindowKey::ToggleTiling,
         (VK_LEFT, true) => WindowKey::MonitorLeft,
         (VK_RIGHT, true) => WindowKey::MonitorRight,
         _ => return None,
@@ -554,7 +557,8 @@ impl WinKeyMachine {
             };
         }
 
-        if vk == VK_T && is_down && self.lwin_held {
+        // Win+Shift+T is tiling (`window_key`).
+        if vk == VK_T && is_down && self.lwin_held && self.shift_bits == 0 {
             self.saw_combo = true;
             self.task_nav = true;
             let repeat = self.nav_vk == Some(VK_T);
@@ -782,7 +786,7 @@ impl WinKeyMachine {
                 self.saw_combo = true;
                 let repeat = self.window_vk == Some(vk);
                 self.window_vk = Some(vk);
-                let once = matches!(vk, VK_HOME | VK_M | VK_D | VK_I | VK_P | VK_PAUSE | VK_V);
+                let once = matches!(vk, VK_HOME | VK_M | VK_D | VK_I | VK_P | VK_PAUSE | VK_V | VK_T);
                 return KeyOutcome {
                     swallow: true,
                     cmds: if repeat && once {

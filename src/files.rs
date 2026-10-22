@@ -20,6 +20,9 @@ pub struct FileEntry {
     pub is_dir: bool,
     /// A USB / removable drive in the roots — offers «Вилучити».
     pub ejectable: bool,
+    /// File size (folders: `None`).
+    pub size: Option<u64>,
+    pub modified: Option<std::time::SystemTime>,
 }
 
 /// Top-level roots shown when the browser opens (Win+E).
@@ -32,6 +35,8 @@ pub fn roots() -> Vec<FileEntry> {
             path: std::path::PathBuf::from("shell:MyComputerFolder"),
             is_dir: true,
             ejectable: false,
+            size: None,
+            modified: None,
         });
     }
     // Otherwise this list is LiteShell's «Цей ПК»: drives first — USB ones with «Вилучити» (the tray's Safely Remove is
@@ -42,6 +47,8 @@ pub fn roots() -> Vec<FileEntry> {
             path: drive.root,
             is_dir: true,
             ejectable: drive.ejectable,
+            size: None,
+            modified: None,
         });
     }
     push_known(&mut out, loc::t("Робочий стіл", "Desktop"), &FOLDERID_Desktop);
@@ -77,6 +84,8 @@ fn push_known(out: &mut Vec<FileEntry>, name: &str, id: &windows::core::GUID) {
             path,
             is_dir: true,
             ejectable: false,
+            size: None,
+            modified: None,
         });
     }
 }
@@ -91,11 +100,16 @@ pub fn list_dir(path: &Path) -> Result<Vec<FileEntry>, String> {
             continue;
         }
         let is_dir = item.file_type().map(|t| t.is_dir()).unwrap_or(false);
+        // One `GetFileInformationByHandle`-free call: `DirEntry::metadata` comes from the
+        // directory listing itself on Windows.
+        let meta = item.metadata().ok();
         entries.push(FileEntry {
             name,
             path,
             is_dir,
             ejectable: false,
+            size: meta.as_ref().filter(|_| !is_dir).map(|m| m.len()),
+            modified: meta.and_then(|m| m.modified().ok()),
         });
     }
     entries.sort_by(|a, b| match (a.is_dir, b.is_dir) {
@@ -116,6 +130,88 @@ pub fn set_own_folder_windows(on: bool) {
 /// Folders open in Files rather than in `explorer.exe`.
 pub fn own_folder_windows() -> bool {
     OWN_FOLDER_WINDOWS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Column the Files list is sorted by (folders always first).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SortKey {
+    #[default]
+    Name,
+    Modified,
+    Kind,
+    Size,
+}
+
+pub fn sort_entries(entries: &mut [FileEntry], key: SortKey, descending: bool) {
+    entries.sort_by(|a, b| {
+        let folders_first = b.is_dir.cmp(&a.is_dir);
+        let by = match key {
+            SortKey::Name => std::cmp::Ordering::Equal,
+            SortKey::Modified => a.modified.cmp(&b.modified),
+            SortKey::Kind => kind_label(a).cmp(&kind_label(b)),
+            SortKey::Size => a.size.cmp(&b.size),
+        };
+        let by = if descending { by.reverse() } else { by };
+        let name = a.name.to_lowercase().cmp(&b.name.to_lowercase());
+        let name = if descending && key == SortKey::Name { name.reverse() } else { name };
+        folders_first.then(by).then(name)
+    });
+}
+
+/// «Тека», or the extension in capitals («ZIP», «TXT»), «Файл» without one.
+pub fn kind_label(entry: &FileEntry) -> String {
+    if entry.is_dir {
+        return loc::t("Тека", "Folder").to_string();
+    }
+    entry
+        .path
+        .extension()
+        .map(|ext| ext.to_string_lossy().to_uppercase())
+        .unwrap_or_else(|| loc::t("Файл", "File").to_string())
+}
+
+/// `512 Б`, `12,3 КБ`, `4,1 ГБ`.
+pub fn size_label(bytes: u64) -> String {
+    const UNITS: [(&str, &str); 4] = [("КБ", "KB"), ("МБ", "MB"), ("ГБ", "GB"), ("ТБ", "TB")];
+    if bytes < 1024 {
+        return format!("{bytes} {}", loc::t("Б", "B"));
+    }
+    let mut value = bytes as f64 / 1024.0;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    let (uk, en) = UNITS[unit];
+    let text = if value >= 100.0 { format!("{value:.0}") } else { format!("{value:.1}") };
+    format!("{} {}", text.replace('.', loc::t(",", ".")), loc::t(uk, en))
+}
+
+/// Local `22.10.2026 14:05`.
+pub fn time_label(time: std::time::SystemTime) -> String {
+    use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+    let Ok(since) = time.duration_since(std::time::UNIX_EPOCH) else {
+        return String::new();
+    };
+    // FILETIME: 100 ns ticks since 1601.
+    let ticks = since.as_nanos() as u64 / 100 + 116_444_736_000_000_000;
+    let ft = FILETIME {
+        dwLowDateTime: ticks as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    };
+    let (mut utc, mut local) = (SYSTEMTIME::default(), SYSTEMTIME::default());
+    unsafe {
+        if FileTimeToSystemTime(&ft, &mut utc).is_err()
+            || SystemTimeToTzSpecificLocalTime(None, &utc, &mut local).is_err()
+        {
+            return String::new();
+        }
+    }
+    format!(
+        "{:02}.{:02}.{} {:02}:{:02}",
+        local.wDay, local.wMonth, local.wYear, local.wHour, local.wMinute
+    )
 }
 
 /// Shows the Files window at a folder (`ui.rs` posts `UserEvent::OpenFilesAt`).
@@ -187,6 +283,8 @@ pub fn breadcrumbs(cwd: &Path) -> Vec<FileEntry> {
             path: path.clone(),
             is_dir: true,
             ejectable: false,
+            size: None,
+            modified: None,
         });
         cur = path.parent().map(|p| p.to_path_buf());
         if path.parent() == Some(path.as_path()) {

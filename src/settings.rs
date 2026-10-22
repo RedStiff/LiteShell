@@ -137,6 +137,13 @@ pub struct Settings {
     /// icons, columns); the saving is in docs/recycle-bin-own-estimate.md.
     #[serde(default)]
     pub own_folder_windows: bool,
+    /// Accent (selection, bar edge, window borders) from the wallpaper's dominant colour
+    /// (`wallpaper_accent.rs`); `edge_accent_rgb` stays the user's own pick.
+    #[serde(default)]
+    pub accent_from_wallpaper: bool,
+    /// Master + stack tiling of app windows (`tiling.rs`); Win+Shift+T toggles it.
+    #[serde(default)]
+    pub tiling: bool,
     #[serde(default)]
     pub auto_hide: bool,
     #[serde(default)]
@@ -223,6 +230,8 @@ impl Default for Settings {
             show_search: true,
             toasts_quiet: false,
             own_folder_windows: false,
+            accent_from_wallpaper: false,
+            tiling: false,
             auto_hide: false,
             combine_buttons: CombineButtons::Never,
             show_on_all_displays: false,

@@ -534,7 +534,8 @@ unsafe extern "system" fn on_move_size(
     _thread: u32,
     _time: u32,
 ) {
-    if id_object != 0 {
+    // Tiling owns the drag then (a drop swaps tiles); no snap zones on top of it.
+    if id_object != 0 || crate::tiling::enabled() {
         return;
     }
     if event == EVENT_SYSTEM_MOVESIZESTART {

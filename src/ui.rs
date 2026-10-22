@@ -319,6 +319,10 @@ enum FlyoutCmd {
     HideCategory(String),
     UnhideCategory(String),
     MergeCategories { source_id: String, target_id: String },
+    /// The calculator's result → clipboard.
+    CopyText(String),
+    /// A Control Panel hub row found by the search.
+    RunCpl(cpl::CplAction),
 }
 
 enum FlyoutShellCmd {
@@ -347,6 +351,8 @@ enum FlyoutShellCmd {
     HideCategory(String),
     UnhideCategory(String),
     MergeCategories { source_id: String, target_id: String },
+    CopyText(String),
+    RunCpl(cpl::CplAction),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -678,6 +684,8 @@ enum BarCmd {
     FilesShellMenu(Option<std::path::PathBuf>),
     /// Selection, keys and the row menu of the Files list.
     FilesSel(FilesSel),
+    /// A column header: sort by it (the same again: reverse).
+    FilesSortBy(crate::files::SortKey),
     OpenWinX,
     OpenControlPanel,
     CplClose,
@@ -714,6 +722,8 @@ enum BarCmd {
     ClearToasts,
     /// «Не турбувати» in the calendar's notifications.
     ToggleToastsQuiet,
+    /// ⏮ ⏯ ⏭ of the media card in Quick Settings.
+    Media(crate::media::MediaCmd),
     /// A history row: start the program it came from.
     LaunchToastSender(String),
     ReplaceSettings(settings::Settings),
@@ -766,6 +776,10 @@ pub fn run(groups: Vec<StartGroup>) {
     tray::set_balloon_sink(move |balloon| {
         let _ = balloon_proxy.send_event(UserEvent::Balloon(balloon));
     });
+    let media_proxy = proxy.clone();
+    crate::media::start(move || {
+        let _ = media_proxy.send_event(UserEvent::RequestRedraw(None));
+    });
     let toast_proxy = proxy.clone();
     notifications::watch(move |toast| {
         let _ = toast_proxy.send_event(UserEvent::Toast(toast));
@@ -782,6 +796,7 @@ pub fn run(groups: Vec<StartGroup>) {
     open_with::install_suppressor();
     // Aero Snap is Explorer's: LiteShell's own drag snapping and layout picker.
     crate::drag_snap::install();
+    crate::tiling::install();
     let personalize_proxy = proxy.clone();
     personalization::set_opener(move || {
         let _ = personalize_proxy.send_event(UserEvent::OpenPersonalize);
@@ -1057,6 +1072,8 @@ struct ShellApp {
     files_scroll_to: Option<usize>,
     /// Ctrl / Shift / Alt as the Files window last heard them (`ModifiersChanged`).
     files_mods: winit::keyboard::ModifiersState,
+    /// The column the Files list is sorted by, and descending.
+    files_sort: (crate::files::SortKey, bool),
     personalize: Option<PopoutWin>,
     personalize_state: PersonalizeState,
     /// M3 — open wallpaper picker; taken out of `self` while the Personalize frame paints.
@@ -1117,6 +1134,8 @@ struct ShellApp {
     accent_sweep_at: Instant,
     /// Last B5.4 ShellHost soft-hide sweep (`SHELLHOST_REHIDE`).
     shellhost_rehide_at: Instant,
+    /// Last wallpaper check of the accent from the wallpaper.
+    wallpaper_accent_at: Instant,
     /// Last R3 idle explorer-factory check (`EXPLORER_FACTORY_TICK`).
     explorer_factory_at: Instant,
     /// Consecutive ShellHost sweeps that hid nothing (backs the sweep off to
@@ -1239,6 +1258,7 @@ impl ShellApp {
             files_focus: None,
             files_scroll_to: None,
             files_mods: winit::keyboard::ModifiersState::empty(),
+            files_sort: (crate::files::SortKey::Name, false),
             run_win: None,
             open_with_win: None,
             clip_win: None,
@@ -1293,6 +1313,7 @@ impl ShellApp {
             fg_poll_at: Instant::now(),
             accent_sweep_at: Instant::now(),
             shellhost_rehide_at: Instant::now(),
+            wallpaper_accent_at: Instant::now() - Duration::from_secs(60),
             explorer_factory_at: Instant::now(),
             shellhost_idle_sweeps: 0,
             bar_hidden_seen: Vec::new(),
@@ -1970,11 +1991,10 @@ impl ShellApp {
     /// it was created). `immersive`: also the DWM dark flag; only a dark / light flip
     /// needs it, and DWM repaints the frame of every window it touches.
     fn apply_chrome_style(&mut self, immersive: bool) {
-        chrome::set_appearance(
-            self.settings.theme,
-            self.settings.panel_rgb,
-            chrome::COLOR_SELECTED,
-        );
+        let selected = crate::wallpaper_accent::current()
+            .filter(|_| self.settings.accent_from_wallpaper)
+            .map_or(chrome::COLOR_SELECTED, chrome::color_from_rgb);
+        chrome::set_appearance(self.settings.theme, self.settings.panel_rgb, selected);
         if let Some(bar) = self.bar.as_ref() {
             chrome::apply_style(&bar.egui_glow.egui_ctx);
             if let Some(hwnd) = bar.hwnd().filter(|_| immersive) {
@@ -2337,6 +2357,18 @@ impl ShellApp {
             self.explorer_factory_at = Instant::now();
             if self.settings.idle_explorer_factory {
                 crate::explorer_factory::tick();
+            }
+        }
+        // A new wallpaper (any setter: LiteShell, Settings, a program): its accent, off-thread.
+        if self.settings.accent_from_wallpaper
+            && self.wallpaper_accent_at.elapsed() >= Duration::from_secs(5)
+        {
+            self.wallpaper_accent_at = Instant::now();
+            if crate::wallpaper_accent::poll() {
+                self.apply_chrome_style(false);
+                crate::window_accent::configure(&self.settings);
+                self.request_bar_redraw();
+                self.request_visible_popouts();
             }
         }
         if self.shellhost_rehide_at.elapsed() >= rehide_every {
@@ -3555,7 +3587,8 @@ impl ShellApp {
             return;
         }
         match crate::files::list_dir(&path) {
-            Ok(entries) => {
+            Ok(mut entries) => {
+                crate::files::sort_entries(&mut entries, self.files_sort.0, self.files_sort.1);
                 // The same folder again (reload): the selection follows its paths.
                 let same = self.files_cwd.as_deref() == Some(path.as_path());
                 let keep: Vec<std::path::PathBuf> = if same {
@@ -3637,11 +3670,8 @@ impl ShellApp {
                     return;
                 }
                 let from = self.files_focus.map_or(-1, |i| i as i64);
-                let to = if from < 0 && delta > 0 {
-                    0
-                } else {
-                    (from + i64::from(delta)).clamp(0, count as i64 - 1)
-                } as usize;
+                // No row yet: ↓ / End start from before the first, ↑ / Home land on it.
+                let to = (from + i64::from(delta)).clamp(0, count as i64 - 1) as usize;
                 if shift {
                     let anchor = self.files_anchor.unwrap_or(to).min(count - 1);
                     self.files_selected = (anchor.min(to)..=anchor.max(to)).collect();
@@ -5342,6 +5372,8 @@ impl ShellApp {
                     FlyoutCmd::MergeCategories { source_id, target_id } => {
                         FlyoutShellCmd::MergeCategories { source_id, target_id }
                     },
+                    FlyoutCmd::CopyText(text) => FlyoutShellCmd::CopyText(text),
+                    FlyoutCmd::RunCpl(action) => FlyoutShellCmd::RunCpl(action),
                     FlyoutCmd::None => FlyoutShellCmd::None,
                 };
             }) {
@@ -5471,6 +5503,15 @@ impl ShellApp {
             }
             FlyoutShellCmd::ToggleShowHidden => {
                 self.show_hidden_apps = !self.show_hidden_apps;
+            }
+            FlyoutShellCmd::CopyText(text) => {
+                let ok = clip_history::put(&clip_history::ClipItem::Text(text.clone()));
+                logutil::info(&format!("start calc: copied {text} ok={ok}"));
+                self.hide_popout(PopoutId::Start, event_loop);
+            }
+            FlyoutShellCmd::RunCpl(action) => {
+                self.hide_popout(PopoutId::Start, event_loop);
+                self.run_cpl_action(event_loop, action);
             }
             FlyoutShellCmd::MoveToFolder {
                 path,
@@ -5686,6 +5727,12 @@ impl ShellApp {
             None
         };
         let files_selected = self.files_selected.clone();
+        let files_sort = self.files_sort;
+        let media_now = if id == PopoutId::Volume {
+            crate::media::current()
+        } else {
+            None
+        };
         let files_scroll_to = if id == PopoutId::Files {
             self.files_scroll_to.take()
         } else {
@@ -5809,6 +5856,7 @@ impl ShellApp {
                                                 &volume,
                                                 &status,
                                                 brightness,
+                                                media_now.as_ref(),
                                             )
                                         } else {
                                             paint_volume_panel(ui, &volume)
@@ -5841,6 +5889,7 @@ impl ShellApp {
                                         files_menu_fallback.as_deref(),
                                         &files_selected,
                                         files_scroll_to,
+                                        files_sort,
                                     ),
                                     PopoutId::Personalize => personalize_view
                                         .map_or(BarCmd::None, |view| {
@@ -6692,6 +6741,22 @@ impl ShellApp {
                 self.files_shell_menu(item.into_iter().collect(), event_loop);
             }
             BarCmd::FilesSel(sel) => self.files_selection_cmd(sel, event_loop),
+            BarCmd::FilesSortBy(key) => {
+                let descending = self.files_sort.0 == key && !self.files_sort.1;
+                self.files_sort = (key, descending);
+                // The selection follows its paths through the new order.
+                let keep = self.files_selected_paths();
+                crate::files::sort_entries(&mut self.files_entries, key, descending);
+                self.files_selected = self
+                    .files_entries
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, e)| keep.contains(&e.path))
+                    .map(|(i, _)| i)
+                    .collect();
+                self.files_focus = self.files_selected.first().copied();
+                self.redraw_popout(PopoutId::Files, event_loop);
+            }
             BarCmd::FilesOpenExplorer => {
                 if let Some(cwd) = self.files_cwd.clone() {
                     crate::files::open_in_explorer(&cwd);
@@ -6820,6 +6885,7 @@ impl ShellApp {
                 let outcome = notifications::clear_all();
                 self.note_toast_removal(outcome);
             }
+            BarCmd::Media(media_cmd) => crate::media::command(media_cmd),
             BarCmd::ToggleToastsQuiet => {
                 self.settings.toasts_quiet = !self.settings.toasts_quiet;
                 settings::save(&self.settings);
@@ -6882,14 +6948,17 @@ impl ShellApp {
                 let hide_native_changed =
                     self.settings.hide_native_taskbar != next.hide_native_taskbar;
                 let theme_changed = self.settings.theme != next.theme
-                    || self.settings.panel_rgb != next.panel_rgb;
+                    || self.settings.panel_rgb != next.panel_rgb
+                    || self.settings.accent_from_wallpaper != next.accent_from_wallpaper;
                 let bar_look_changed = (self.settings.bar_opacity - next.bar_opacity).abs()
                     > f32::EPSILON
                     || self.settings.edge_accent_enabled != next.edge_accent_enabled
                     || self.settings.edge_accent_rgb != next.edge_accent_rgb;
                 // The strip colour reaches DWM only while the window border uses it.
+                let tiling_changed = self.settings.tiling != next.tiling;
                 let window_accent_changed = self.settings.window_accent_enabled
                     != next.window_accent_enabled
+                    || self.settings.accent_from_wallpaper != next.accent_from_wallpaper
                     || (next.window_accent_enabled
                         && self.settings.edge_accent_rgb != next.edge_accent_rgb)
                     || self.settings.window_accent_liteshell != next.window_accent_liteshell
@@ -6975,6 +7044,9 @@ impl ShellApp {
                 }
                 if window_accent_changed {
                     crate::window_accent::configure(&self.settings);
+                }
+                if tiling_changed {
+                    crate::tiling::set_enabled(self.settings.tiling);
                 }
                 if classic_chrome_changed {
                     crate::classic_chrome::configure(&self.settings);
@@ -7089,6 +7161,7 @@ impl ApplicationHandler<UserEvent> for ShellApp {
         // N7 — startup sweep: accent border on our windows and the already open ones.
         crate::window_accent::configure(&self.settings);
         crate::classic_chrome::configure(&self.settings);
+        crate::tiling::set_enabled(self.settings.tiling);
         if std::mem::take(&mut self.pending_toggle) {
             self.toggle(event_loop);
         }
@@ -7386,6 +7459,11 @@ impl ApplicationHandler<UserEvent> for ShellApp {
             UserEvent::OpenDesksOverview => self.open_desks_overview(event_loop),
             UserEvent::Window(WindowKey::OpenSettings) => self.open_control_panel(event_loop),
             UserEvent::Window(WindowKey::ClipboardHistory) => self.open_clip_history(event_loop),
+            UserEvent::Window(WindowKey::ToggleTiling) => {
+                self.settings.tiling = !self.settings.tiling;
+                settings::save(&self.settings);
+                crate::tiling::set_enabled(self.settings.tiling);
+            }
             UserEvent::Window(WindowKey::Project) => self.open_display(event_loop),
             UserEvent::Window(WindowKey::SystemProperties) => self.run_cpl_action(
                 event_loop,
@@ -7599,10 +7677,33 @@ fn paint_flyout(
             }
         })
         .collect();
+    // Best match first: within a group by score, groups by their best item.
+    let mut filtered_groups = filtered_groups;
+    if searching {
+        let score = |item: &StartItem| crate::launcher::score(&item.name, query).unwrap_or(0);
+        for (_, items) in filtered_groups.iter_mut() {
+            items.sort_by_key(|item| std::cmp::Reverse(score(item)));
+        }
+        filtered_groups.sort_by_key(|(_, items)| {
+            std::cmp::Reverse(items.first().map_or(0, |item| score(item)))
+        });
+    }
     let filtered: Vec<&StartItem> = filtered_groups
         .iter()
         .flat_map(|(_, items)| items.iter().copied())
         .collect();
+    let calc_result = searching.then(|| crate::launcher::calc(query)).flatten();
+    let cpl_hits: Vec<&'static cpl::CplItem> = if searching && calc_result.is_none() {
+        let mut hits: Vec<(u32, &'static cpl::CplItem)> = cpl::items()
+            .iter()
+            .filter_map(|item| crate::launcher::score(item.title(), query).map(|s| (s, item)))
+            .filter(|(s, _)| *s >= 400)
+            .collect();
+        hits.sort_by_key(|(s, _)| std::cmp::Reverse(*s));
+        hits.into_iter().take(4).map(|(_, item)| item).collect()
+    } else {
+        Vec::new()
+    };
     if *selected >= filtered.len() {
         *selected = filtered.len().saturating_sub(1);
     }
@@ -7617,6 +7718,11 @@ fn paint_flyout(
     // launch the first catalog item, and it also swallowed Enter from the folder-rename field.
     let other_field_focused = ctx.memory(|m| m.focused().is_some_and(|id| id != search_id));
     let mut selection_moved = false;
+    if let Some(result) = calc_result.as_ref().filter(|_| !other_field_focused) {
+        if ctx.input(|i| i.key_pressed(Key::Enter)) {
+            return FlyoutCmd::CopyText(result.clone());
+        }
+    }
     if searching && !other_field_focused {
         if ctx.input(|i| i.key_pressed(Key::ArrowDown)) && !filtered.is_empty() {
             *selected = (*selected + 1).min(filtered.len() - 1);
@@ -7715,6 +7821,49 @@ fn paint_flyout(
                     }
                 });
                 ui.add_space(6.0);
+                if let Some(result) = &calc_result {
+                    let row = Frame::new()
+                        .fill(chrome::elevated())
+                        .corner_radius(chrome::row_rounding())
+                        .inner_margin(Margin::symmetric(14, 10))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(
+                                RichText::new(format!("= {result}"))
+                                    .color(chrome::text())
+                                    .size(22.0)
+                                    .strong(),
+                            );
+                            ui.label(
+                                RichText::new(loc::t(
+                                    "Enter або клік — скопіювати",
+                                    "Enter or click — copy",
+                                ))
+                                .color(chrome::muted())
+                                .size(12.0),
+                            );
+                        })
+                        .response
+                        .interact(Sense::click());
+                    if row.clicked() {
+                        cmd = FlyoutCmd::CopyText(result.clone());
+                    }
+                    ui.add_space(6.0);
+                }
+                if !cpl_hits.is_empty() {
+                    ui.colored_label(chrome::muted(), loc::t("Параметри", "Settings"));
+                    ui.horizontal_wrapped(|ui| {
+                        for item in &cpl_hits {
+                            let button = Button::new(item.title())
+                                .fill(chrome::elevated())
+                                .corner_radius(chrome::row_rounding());
+                            if ui.add(button).clicked() {
+                                cmd = FlyoutCmd::RunCpl(item.action());
+                            }
+                        }
+                    });
+                    ui.add_space(6.0);
+                }
                 let icon = bar_logic::LAUNCHER_ICON_DIP;
                 let cols = bar_logic::LAUNCHER_GRID_COLUMNS;
                 let folder_cols = bar_logic::LAUNCHER_FOLDER_COLUMNS;
@@ -8925,7 +9074,7 @@ fn paint_edge_accent(ui: &egui::Ui, strip: Rect, settings: &Settings) {
     ui.painter().rect_filled(
         Rect::from_min_size(Pos2::new(x, y), Vec2::new(w, h)),
         0.0,
-        chrome::color_from_rgb(settings.edge_accent_rgb),
+        chrome::color_from_rgb(crate::wallpaper_accent::effective(settings)),
     );
 }
 
@@ -10673,6 +10822,7 @@ fn paint_files_panel(
     menu_fallback: Option<&std::path::Path>,
     selected: &[usize],
     scroll_to: Option<usize>,
+    sort: (crate::files::SortKey, bool),
 ) -> BarCmd {
     let mut cmd = BarCmd::None;
     ui.set_width(ui.available_width());
@@ -10740,6 +10890,8 @@ fn paint_files_panel(
             )
             .clicked();
         if go || (edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))) {
+            // Explorer: after going there the list has the keyboard, not the address field.
+            edit.surrender_focus();
             let trimmed = draft.trim();
             if !trimmed.is_empty() {
                 cmd = BarCmd::FilesGoto(std::path::PathBuf::from(trimmed));
@@ -10780,37 +10932,185 @@ fn paint_files_panel(
     }
     ui.add_space(6.0);
     let list_top = ui.cursor().top();
-    // The list takes what the window leaves (the user sizes it, M2) above the footer row.
-    egui::ScrollArea::vertical()
-        .max_height((ui.available_height() - FILES_FOOTER_DIP).max(120.0))
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            for (index, entry) in entries.iter().enumerate() {
-                let is_selected = selected.contains(&index);
-                let label = if entry.is_dir {
-                    format!("[{}] {}", loc::t("папка", "dir"), entry.name)
-                } else {
-                    entry.name.clone()
+    // Column header: name / modified / type / size — a click sorts by it (again: reverse).
+    let row_h = 28.0;
+    const ICON_DIP: f32 = 20.0;
+    let width = ui.available_width();
+    let (w_date, w_kind, w_size) = if width > 640.0 {
+        (130.0, 70.0, 80.0)
+    } else if width > 480.0 {
+        (124.0, 0.0, 76.0)
+    } else {
+        (0.0, 0.0, 76.0)
+    };
+    let w_name = (width - w_date - w_kind - w_size - 24.0).max(120.0);
+    let columns = [
+        (crate::files::SortKey::Name, loc::t("Ім'я", "Name"), w_name),
+        (crate::files::SortKey::Modified, loc::t("Змінено", "Modified"), w_date),
+        (crate::files::SortKey::Kind, loc::t("Тип", "Type"), w_kind),
+        (crate::files::SortKey::Size, loc::t("Розмір", "Size"), w_size),
+    ];
+    if cwd.is_some() {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            for (key, title, w) in columns {
+                if w <= 0.0 {
+                    continue;
+                }
+                let arrow = match sort {
+                    (k, false) if k == key => " ▲",
+                    (k, true) if k == key => " ▼",
+                    _ => "",
                 };
+                let header = ui.add_sized(
+                    [w, 22.0],
+                    Button::new(RichText::new(format!("{title}{arrow}")).color(chrome::muted()).size(12.0))
+                        .frame(false),
+                );
+                if header.clicked() {
+                    cmd = BarCmd::FilesSortBy(key);
+                }
+            }
+        });
+    }
+    // Icons: one texture per type (per file for programs / shortcuts / icons), in this
+    // popout's egui context; at most a couple dozen new ones a frame.
+    let icon_id = Id::new("liteshell-files-icons");
+    let mut icons: HashMap<String, TextureHandle> =
+        ui.ctx().data(|d| d.get_temp(icon_id)).unwrap_or_default();
+    let mut icon_budget = 24;
+    let mut icons_pending = false;
+    let icon_key = |entry: &crate::files::FileEntry| -> String {
+        if entry.is_dir {
+            // The roots (drives, Desktop, Documents…) have icons of their own; a plain
+            // folder shares one.
+            if cwd.is_none() {
+                return format!("path:{}", entry.path.display());
+            }
+            return "dir".into();
+        }
+        let ext = entry
+            .path
+            .extension()
+            .map(|e| e.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        if matches!(ext.as_str(), "exe" | "lnk" | "ico" | "url" | "scr" | "msc" | "cpl") {
+            format!("path:{}", entry.path.display())
+        } else {
+            format!("ext:{ext}")
+        }
+    };
+    // The list takes what the window leaves (the user sizes it, M2) above the footer row;
+    // only the rows in view are laid out (a folder of thousands stays fast) — so a row the
+    // arrows reach off screen is scrolled to by offset (it has no widget to scroll to).
+    let list_h = (ui.available_height() - FILES_FOOTER_DIP).max(120.0);
+    let mut area = egui::ScrollArea::vertical()
+        .id_salt("liteshell-files-list")
+        .max_height(list_h)
+        .auto_shrink([false, false]);
+    if let Some(index) = scroll_to {
+        let pitch = row_h + ui.spacing().item_spacing.y;
+        let id = ui.make_persistent_id(Id::new("liteshell-files-list"));
+        let current = egui::scroll_area::State::load(ui.ctx(), id).map_or(0.0, |s| s.offset.y);
+        let top = index as f32 * pitch;
+        let offset = if top < current {
+            top
+        } else if top + pitch > current + list_h {
+            top + pitch - list_h
+        } else {
+            current
+        };
+        area = area.vertical_scroll_offset(offset);
+    }
+    area.show_rows(ui, row_h, entries.len().max(1), |ui, range| {
+            if entries.is_empty() {
+                ui.label(
+                    RichText::new(loc::t("Порожня папка", "Empty folder"))
+                        .color(chrome::muted()),
+                );
+                return;
+            }
+            for index in range {
+                let entry = &entries[index];
+                let is_selected = selected.contains(&index);
                 // A USB drive: room on the right for its «Вилучити» button.
                 const EJECT_DIP: f32 = 34.0;
+                let full_w = ui.available_width();
                 let row_w = if entry.ejectable {
-                    ui.available_width() - EJECT_DIP - ui.spacing().item_spacing.x
+                    full_w - EJECT_DIP - ui.spacing().item_spacing.x
                 } else {
-                    ui.available_width()
+                    full_w
                 };
                 let (row, eject) = ui
                     .horizontal(|ui| {
-                        let row = ui.add(
-                            Button::new(RichText::new(label).color(chrome::text()))
-                                .fill(if is_selected { chrome::selected() } else { chrome::elevated() })
-                                .min_size(Vec2::new(row_w, 30.0))
-                                .sense(Sense::click())
-                                .corner_radius(chrome::row_rounding()),
+                        let (rect, row) =
+                            ui.allocate_exact_size(Vec2::new(row_w, row_h - 2.0), Sense::click());
+                        let fill = if is_selected {
+                            chrome::selected()
+                        } else if row.hovered() {
+                            chrome::elevated()
+                        } else {
+                            Color32::TRANSPARENT
+                        };
+                        ui.painter().rect_filled(rect, chrome::row_rounding(), fill);
+                        let text_color = if is_selected { chrome::panel() } else { chrome::text() };
+                        // Icon
+                        let key = icon_key(entry);
+                        if !icons.contains_key(&key) && icon_budget > 0 {
+                            icon_budget -= 1;
+                            let px = (ICON_DIP * ui.ctx().pixels_per_point()).round() as i32;
+                            if let Some(rgba) = crate::icons::rgba_from_path(&entry.path, px) {
+                                let image = egui::ColorImage::from_rgba_unmultiplied(
+                                    [px as usize, px as usize],
+                                    &rgba,
+                                );
+                                let tex = ui.ctx().load_texture(&key, image, TextureOptions::LINEAR);
+                                icons.insert(key.clone(), tex);
+                            }
+                        } else if !icons.contains_key(&key) {
+                            icons_pending = true;
+                        }
+                        let icon_rect = Rect::from_min_size(
+                            Pos2::new(rect.left() + 6.0, rect.center().y - ICON_DIP / 2.0),
+                            Vec2::splat(ICON_DIP),
                         );
+                        if let Some(tex) = icons.get(&key) {
+                            egui::Image::new(tex).paint_at(ui, icon_rect);
+                        }
+                        // Columns
+                        let mut x = rect.left();
+                        let cell = |ui: &egui::Ui, x: f32, w: f32, text: &str, right: bool, color: Color32| {
+                            if w <= 0.0 || text.is_empty() {
+                                return;
+                            }
+                            let mut job = egui::text::LayoutJob::single_section(
+                                text.to_owned(),
+                                egui::TextFormat::simple(FontId::proportional(13.0), color),
+                            );
+                            job.wrap = egui::text::TextWrapping::truncate_at_width(w - 12.0);
+                            let galley = ui.fonts(|f| f.layout_job(job));
+                            let gx = if right { x + w - 6.0 - galley.size().x } else { x + 6.0 };
+                            ui.painter().galley(
+                                Pos2::new(gx, rect.center().y - galley.size().y / 2.0),
+                                galley,
+                                color,
+                            );
+                        };
+                        cell(ui, x + ICON_DIP + 6.0, w_name - ICON_DIP - 6.0, &entry.name, false, text_color);
+                        x += w_name;
+                        let muted = if is_selected { text_color } else { chrome::muted() };
+                        if cwd.is_some() {
+                            let date = entry.modified.map(crate::files::time_label).unwrap_or_default();
+                            cell(ui, x, w_date, &date, false, muted);
+                            x += w_date;
+                            cell(ui, x, w_kind, &crate::files::kind_label(entry), false, muted);
+                            x += w_kind;
+                            let size = entry.size.map(crate::files::size_label).unwrap_or_default();
+                            cell(ui, x, w_size, &size, true, muted);
+                        }
                         let eject = entry.ejectable.then(|| {
                             ui.add_sized(
-                                Vec2::new(EJECT_DIP, 30.0),
+                                Vec2::new(EJECT_DIP, row_h - 2.0),
                                 Button::new(RichText::new("⏏").color(chrome::text()))
                                     .fill(chrome::elevated())
                                     .corner_radius(chrome::row_rounding()),
@@ -10825,9 +11125,6 @@ fn paint_files_panel(
                     .inner;
                 if eject.is_some_and(|button| button.clicked()) {
                     cmd = BarCmd::FilesEject(entry.path.clone());
-                }
-                if scroll_to == Some(index) {
-                    row.scroll_to_me(None);
                 }
                 // ПКМ → shell IContextMenu (E5) for the selection; egui verbs below only if
                 // that failed.
@@ -10907,13 +11204,11 @@ fn paint_files_panel(
                     });
                 }
             }
-            if entries.is_empty() {
-                ui.label(
-                    RichText::new(loc::t("Порожня папка", "Empty folder"))
-                        .color(chrome::muted()),
-                );
-            }
         });
+    ui.ctx().data_mut(|d| d.insert_temp(icon_id, icons));
+    if icons_pending {
+        ui.ctx().request_repaint();
+    }
     // ПКМ below the header but not on a row → shell background menu for cwd.
     if cwd.is_some() && matches!(cmd, BarCmd::None) {
         let on_list = ui.input(|i| {
@@ -11461,11 +11756,108 @@ fn muted_wrapped(ui: &mut egui::Ui, text: &str) {
     ui.add(egui::Label::new(RichText::new(text).color(chrome::muted())).wrap());
 }
 
+/// Segoe Fluent Icons: Previous / Next / Play / Pause / MusicNote.
+const GLYPH_MEDIA_PREV: &str = "\u{E892}";
+const GLYPH_MEDIA_NEXT: &str = "\u{E893}";
+const GLYPH_MEDIA_PLAY: &str = "\u{E768}";
+const GLYPH_MEDIA_PAUSE: &str = "\u{E769}";
+const GLYPH_MUSIC: &str = "\u{E8D6}";
+
+/// Now playing (`media.rs`): cover, title / artist / player, ⏮ ⏯ ⏭.
+fn paint_media_card(ui: &mut egui::Ui, media: &crate::media::MediaState) -> Option<crate::media::MediaCmd> {
+    use crate::media::MediaCmd;
+    const ART_DIP: f32 = 56.0;
+    let mut cmd = None;
+    personalize_card(ui, |ui| {
+        ui.horizontal(|ui| {
+            // The texture lives in this popout's egui context, cached by the track.
+            let tex_id = egui::Id::new("liteshell-media-art");
+            let texture = media.art.as_ref().map(|art| {
+                let cached = ui
+                    .ctx()
+                    .data(|d| d.get_temp::<(u64, egui::TextureHandle)>(tex_id))
+                    .filter(|(key, _)| *key == media.art_key)
+                    .map(|(_, tex)| tex);
+                cached.unwrap_or_else(|| {
+                    let image = egui::ColorImage::from_rgba_unmultiplied(
+                        [art.width as usize, art.height as usize],
+                        &art.rgba,
+                    );
+                    let tex = ui.ctx().load_texture("media-art", image, egui::TextureOptions::LINEAR);
+                    ui.ctx().data_mut(|d| d.insert_temp(tex_id, (media.art_key, tex.clone())));
+                    tex
+                })
+            });
+            let (art_rect, _) = ui.allocate_exact_size(Vec2::splat(ART_DIP), Sense::hover());
+            match &texture {
+                Some(tex) => {
+                    egui::Image::new(tex)
+                        .corner_radius(chrome::row_rounding())
+                        .paint_at(ui, art_rect);
+                }
+                None => {
+                    ui.painter().rect_filled(art_rect, chrome::row_rounding(), chrome::elevated());
+                    ui.painter().text(
+                        art_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        GLYPH_MUSIC,
+                        FontId::new(22.0, chrome::glyph_family()),
+                        chrome::muted(),
+                    );
+                }
+            }
+            ui.vertical(|ui| {
+                ui.set_width(ui.available_width());
+                ui.add(
+                    egui::Label::new(RichText::new(&media.title).color(chrome::text()).size(14.0).strong())
+                        .truncate(),
+                );
+                if !media.artist.is_empty() {
+                    ui.add(egui::Label::new(RichText::new(&media.artist).color(chrome::muted()).size(12.0)).truncate());
+                }
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    let glyph_button = |ui: &mut egui::Ui, glyph: &str, enabled: bool, tip: &str| {
+                        ui.add_enabled(
+                            enabled,
+                            Button::new(RichText::new(glyph).family(chrome::glyph_family()).size(14.0).color(chrome::text()))
+                                .fill(chrome::elevated())
+                                .min_size(Vec2::new(36.0, 28.0))
+                                .corner_radius(chrome::row_rounding()),
+                        )
+                        .on_hover_text(tip)
+                        .clicked()
+                    };
+                    if glyph_button(ui, GLYPH_MEDIA_PREV, media.can_prev, loc::t("Попередній", "Previous")) {
+                        cmd = Some(MediaCmd::Previous);
+                    }
+                    let (glyph, tip) = if media.playing {
+                        (GLYPH_MEDIA_PAUSE, loc::t("Пауза", "Pause"))
+                    } else {
+                        (GLYPH_MEDIA_PLAY, loc::t("Відтворити", "Play"))
+                    };
+                    if glyph_button(ui, glyph, media.can_toggle, tip) {
+                        cmd = Some(MediaCmd::PlayPause);
+                    }
+                    if glyph_button(ui, GLYPH_MEDIA_NEXT, media.can_next, loc::t("Наступний", "Next")) {
+                        cmd = Some(MediaCmd::Next);
+                    }
+                    if !media.app.is_empty() && media.app != media.title {
+                        ui.add(egui::Label::new(RichText::new(&media.app).color(chrome::muted()).size(11.0)).truncate());
+                    }
+                });
+            });
+        });
+    });
+    cmd
+}
+
 fn paint_quick_settings_panel(
     ui: &mut egui::Ui,
     volume: &VolumeState,
     status: &StatusChips,
     brightness: Option<status::MonitorBrightness>,
+    media: Option<&crate::media::MediaState>,
 ) -> BarCmd {
     let mut cmd = BarCmd::None;
     ui.label(
@@ -11475,6 +11867,12 @@ fn paint_quick_settings_panel(
             .strong(),
     );
     ui.add_space(8.0);
+    if let Some(media) = media {
+        if let Some(media_cmd) = paint_media_card(ui, media) {
+            cmd = BarCmd::Media(media_cmd);
+        }
+        ui.add_space(8.0);
+    }
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing = Vec2::splat(8.0);
         let wifi_on = status.wifi_radio_on;
@@ -13970,6 +14368,16 @@ fn paint_personalize_panel(
                         loc::t("Підсвітка краю панелі", "Bar edge highlight"),
                     )
                     .changed();
+                appearance_changed |= ui
+                    .checkbox(
+                        &mut draft.accent_from_wallpaper,
+                        loc::t("Акцент від шпалер", "Accent from wallpaper"),
+                    )
+                    .on_hover_text(loc::t(
+                        "Колір виділення, краю панелі й рамок вікон — з домінантного кольору шпалер",
+                        "Selection, bar edge and window border colour from the wallpaper's dominant colour",
+                    ))
+                    .changed();
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::splat(4.0);
                     for rgb in EDGE_ACCENT_SWATCHES {
@@ -13983,6 +14391,19 @@ fn paint_personalize_panel(
                         }
                     }
                 });
+                appearance_changed |= ui
+                    .checkbox(
+                        &mut draft.tiling,
+                        loc::t(
+                            "Автоматичне розташування вікон (тайлінг, Win+Shift+T)",
+                            "Tile windows automatically (Win+Shift+T)",
+                        ),
+                    )
+                    .on_hover_text(loc::t(
+                        "Одне вікно — на всю робочу область; кілька — головне ліворуч, решта стовпцем праворуч. Перетягніть вікно на інше, щоб поміняти їх місцями",
+                        "One window fills the work area; with more, the first is on the left and the rest stack on the right. Drag a window onto another to swap them",
+                    ))
+                    .changed();
                 // N7 — the same accent as the DWM border of real windows; own switch,
                 // independent of the bar strip.
                 appearance_changed |= ui

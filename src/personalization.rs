@@ -274,6 +274,8 @@ pub fn wallpaper_places() -> Vec<FileEntry> {
                 path,
                 is_dir: true,
                 ejectable: false,
+                size: None,
+                modified: None,
             });
         }
     };
@@ -751,6 +753,8 @@ mod tests {
             path: PathBuf::from(r"C:\Pictures"),
             is_dir: true,
             ejectable: false,
+            size: None,
+            modified: None,
         }];
         let temp = std::env::temp_dir();
         assert_eq!(

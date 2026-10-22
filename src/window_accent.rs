@@ -84,7 +84,7 @@ fn config_of(settings: &Settings) -> Config {
         // Independent of the bar strip (`edge_accent_enabled`); only the colour is shared.
         color: settings
             .window_accent_enabled
-            .then(|| colorref(settings.edge_accent_rgb)),
+            .then(|| colorref(crate::wallpaper_accent::effective(settings))),
         liteshell: settings.window_accent_liteshell,
         explorer: settings.window_accent_explorer,
         all: settings.window_accent_all,

@@ -853,13 +853,55 @@ pub fn show_shell_context_menu(
             let _ = DestroyMenu(menu);
             return Err(());
         }
+        // One file: the system «Відкрити за допомогою» leads to `OpenWith.exe`, which is dead
+        // in sole-shell (and closed by the suppressor) — LiteShell's picker instead.
+        let open_with_file = match items {
+            [one] if one.is_file() => Some(one.clone()),
+            _ => None,
+        };
+        if open_with_file.is_some() {
+            replace_open_with_submenu(menu, OWN_OPEN_WITH_CMD);
+        }
         let cmd = track_shell_menu(owner, menu, Some(&ctx));
-        if (SHELL_CMD_FIRST..=SHELL_CMD_LAST).contains(&cmd) {
+        if cmd == OWN_OPEN_WITH_CMD {
+            if let Some(file) = &open_with_file {
+                crate::open_with::show_picker(file);
+            }
+        } else if (SHELL_CMD_FIRST..=SHELL_CMD_LAST).contains(&cmd) {
             invoke_shell_command(&ctx, owner, cmd - SHELL_CMD_FIRST);
         }
         let _ = DestroyMenu(menu);
         Ok((cmd != 0).then_some(cmd))
     }
+}
+
+/// LiteShell's «Відкрити за допомогою…» in a shell menu — above the shell's id range.
+const OWN_OPEN_WITH_CMD: u32 = 0x8100;
+
+/// Swap the shell's «Відкрити за допомогою» cascade (its «Вибрати іншу програму» starts the
+/// dead `OpenWith.exe`) for one item with `id`, at the same place. `true` when it was there.
+pub fn replace_open_with_submenu(menu: HMENU, id: u32) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{InsertMenuW, RemoveMenu, MF_STRING};
+    let labels = menu_labels(menu);
+    let Some(pos) = labels.iter().position(|label| {
+        label.id == u32::MAX
+            && (label.text == "відкрити за допомогою" || label.text == "open with")
+    }) else {
+        return false;
+    };
+    let text = crate::loc::wide("Відкрити за допомогою…", "Open with…");
+    unsafe {
+        // Remove, not delete: the cascade belongs to the shell extension.
+        let _ = RemoveMenu(menu, pos as u32, MF_BYPOSITION);
+        let _ = InsertMenuW(
+            menu,
+            pos as u32,
+            MF_BYPOSITION | MF_STRING,
+            id as usize,
+            PCWSTR(text.as_ptr()),
+        );
+    }
+    true
 }
 
 /// `IContextMenu3` / `IContextMenu2` of the menu being tracked on this thread (F3.3).
