@@ -12,6 +12,7 @@ mod category_moves;
 mod chrome;
 mod classic_chrome;
 mod cpl;
+mod cpl_layout;
 mod desk_widgets;
 mod desktop;
 mod desktop_dragdrop;
@@ -20,6 +21,8 @@ mod display_settings;
 mod explorer_bar;
 mod explorer_factory;
 mod files;
+mod files_dragdrop;
+mod files_host;
 mod hidden_apps;
 mod hotkey;
 mod icons;
@@ -45,12 +48,15 @@ mod shell_clipboard;
 mod shell_ops;
 mod shell_swap;
 mod slim_hosts;
+mod snip_editor;
+mod snip_image;
 mod snip_overlay;
 mod switcher;
 mod start_dismiss;
 mod startup_run;
 mod status;
 mod sysstat;
+mod thumbs;
 mod taskbar;
 mod thumb_preview;
 mod tiling;
@@ -108,6 +114,19 @@ fn main() {
         }
         let path = args.get(at + 1).map(std::path::PathBuf::from);
         ui::run_files_host(path);
+        return;
+    }
+
+    // The screenshot editor (from the «Знімок екрана» banner): its own process too.
+    if let Some(at) = args.iter().position(|a| a == "--snip-edit") {
+        logutil::init_named("snip-edit.log");
+        unsafe {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        if let Some(path) = args.get(at + 1) {
+            snip_editor::run(std::path::PathBuf::from(path));
+        }
         return;
     }
 

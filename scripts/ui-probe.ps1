@@ -14,12 +14,13 @@
   scripts\ui-probe.ps1 keys -Send '^c'                           # SendKeys syntax
   scripts\ui-probe.ps1 icon -Name 'notes.txt'                    # centre of a desktop icon
   scripts\ui-probe.ps1 chord -Codes 0x5B,0x44                       # Win+D (SendInput, not SendKeys)
+  scripts\ui-probe.ps1 wheel -At 900,500 -Notches 2 -Keys ctrl      # wheel (+ up / - down), a key held
 
   Moves the real mouse — do not touch it while a probe runs.
 #>
 param(
     [Parameter(Mandatory, Position = 0)]
-    [ValidateSet('shot', 'drag', 'click', 'keys', 'move', 'icon', 'chord', 'clear', 'restore', 'path', 'down', 'up')]
+    [ValidateSet('shot', 'drag', 'click', 'keys', 'move', 'icon', 'chord', 'clear', 'restore', 'path', 'down', 'up', 'wheel')]
     [string]$Action,
     [int[]]$Region,
     [string]$Out = (Join-Path $env:TEMP 'liteshell-probe.png'),
@@ -27,6 +28,7 @@ param(
     [int[]]$To,
     [int[]]$At,
     [int]$Steps = 24,
+    [int]$Notches = 1,
     [int]$StepMs = 15,
     [ValidateSet('none', 'shift', 'ctrl', 'alt')]
     [string]$Keys = 'none',
@@ -78,9 +80,16 @@ public static class LiteShellProbe {
 
     [DllImport("user32.dll")] static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
 
+    [DllImport("user32.dll")] static extern uint MapVirtualKeyW(uint code, uint mapType);
+
     static void Key(ushort vk, bool up) {
+        // A real scan code (and the extended flag for the navigation keys): winit reads the
+        // modifiers and some named keys from it, a 0 scan code left Ctrl unseen.
+        byte scan = (byte)MapVirtualKeyW(vk, 0);
+        bool extended = (vk >= 0x21 && vk <= 0x2E) || vk == 0x5B || vk == 0x5C || vk == 0xA3 || vk == 0xA5;
+        uint flags = (up ? 2u : 0u) | (extended ? 1u : 0u);
         // LiteShell's hook handles keys with this mark as physical (hotkey.rs PROBE_MAGIC).
-        keybd_event((byte)vk, 0, up ? 2u : 0u, new UIntPtr(0x4C535052u));
+        keybd_event((byte)vk, scan, flags, new UIntPtr(0x4C535052u));
     }
 
     public delegate bool EnumProc(IntPtr h, IntPtr l);
@@ -113,6 +122,18 @@ public static class LiteShellProbe {
         foreach (var h in handles) ShowWindow(new IntPtr(h), 9);
     }
     public static void Move(int x, int y) { SetCursorPos(x, y); }
+
+    /// The wheel at (x, y): `notches` x 120, up when positive; `vk` (0 = none) held around it.
+    public static void Wheel(int x, int y, int notches, ushort vk) {
+        SetCursorPos(x, y); Sleep(40);
+        if (vk != 0) { Key(vk, false); Sleep(30); }
+        var input = new INPUT { type = 0 };
+        input.u.mi.dwFlags = 0x0800; // MOUSEEVENTF_WHEEL
+        input.u.mi.mouseData = unchecked((uint)(notches * 120));
+        SendInput(1, new[] { input }, Marshal.SizeOf(typeof(INPUT)));
+        Sleep(60);
+        if (vk != 0) { Key(vk, true); }
+    }
     public static void Down() { Mouse(LDOWN); }
     public static void Up() { Mouse(LUP); }
 
@@ -193,6 +214,11 @@ switch ($Action) {
     'drag' {
         Need $From 2 'From'; Need $To 2 'To'
         [LiteShellProbe]::Drag($From[0], $From[1], $To[0], $To[1], $Steps, $StepMs, [uint16]$vk, $Right.IsPresent)
+    }
+    'wheel' {
+        Need $At 2 'At'
+        $vk = switch ($Keys) { 'shift' { 0x10 } 'ctrl' { 0x11 } 'alt' { 0x12 } default { 0 } }
+        [LiteShellProbe]::Wheel($At[0], $At[1], $Notches, [uint16]$vk)
     }
     'click' { Need $At 2 'At'; [LiteShellProbe]::Click($At[0], $At[1], $Right.IsPresent, $Double.IsPresent) }
     'chord' { if (-not $Codes) { throw '-Codes needs virtual-key codes' }; [LiteShellProbe]::Chord([uint16[]]$Codes) }

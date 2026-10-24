@@ -79,6 +79,32 @@ pub const DEFAULT_STATUS_ORDER: [StatusModule; 11] = [
     StatusModule::Clock,
 ];
 
+/// How a running window shows on its app button (Personalize → «Панель» → «Кнопки програм»).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TaskIndicator {
+    /// A line at the bar's edge, wider for the active window.
+    #[default]
+    Line,
+    /// A dot; a short pill for the active window.
+    Dot,
+    /// The active window's button filled; a dot for the others.
+    Fill,
+}
+
+/// What the bars on the other monitors carry (`show_on_all_displays`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ExtraBarModules {
+    /// The same modules as the main bar.
+    #[default]
+    All,
+    /// Start, apps and the clock (as Windows 11 does).
+    Clock,
+    /// Start and apps only.
+    Apps,
+}
+
 /// Where the app buttons sit in their band.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -227,6 +253,16 @@ pub struct Settings {
     /// «Плаваючий острів»: the bar off the screen edges, with rounded corners.
     #[serde(default)]
     pub bar_island: bool,
+    /// Dock: the bar only as long as what it holds, centred, off the edges (implies the island).
+    #[serde(default)]
+    pub bar_dock: bool,
+    #[serde(default)]
+    pub task_indicator: TaskIndicator,
+    #[serde(default)]
+    pub extra_bar_modules: ExtraBarModules,
+    /// Set on the copy the other monitors' bars paint with (`ExtraBarModules::Apps`).
+    #[serde(skip)]
+    pub hide_clock: bool,
     /// Folders (desktop, Start, pins, «Цей ПК») open in LiteShell's Files instead of an
     /// `explorer.exe` window. Off until Files is ready for everyday work (several windows,
     /// icons, columns); the saving is in docs/recycle-bin-own-estimate.md.
@@ -298,7 +334,151 @@ fn default_bar_blocks() -> [BarBlock; 3] {
     DEFAULT_BAR_BLOCKS
 }
 
+/// The bar's look in a file of its own (`bar-theme.json`): exported, shared, imported.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BarTheme {
+    pub theme: UiTheme,
+    pub panel_rgb: Option<[u8; 3]>,
+    pub bar_opacity: f32,
+    pub edge_accent_enabled: bool,
+    pub edge_accent_rgb: [u8; 3],
+    pub bar_blocks: [BarBlock; 3],
+    pub apps_align: AppsAlign,
+    pub launcher_order: Vec<StatusModule>,
+    pub status_order: Vec<StatusModule>,
+    pub bar_scale: f32,
+    pub bar_island: bool,
+    pub bar_dock: bool,
+    pub task_indicator: TaskIndicator,
+    pub show_labels: bool,
+    pub show_search: bool,
+    pub show_task_view: bool,
+    pub show_desktop: bool,
+    pub show_overflow: bool,
+    pub show_language: bool,
+    pub show_wifi: bool,
+    pub show_bluetooth: bool,
+    pub show_volume: bool,
+    pub show_battery: bool,
+    pub show_media: bool,
+    pub show_system: bool,
+    pub show_recycle: bool,
+    pub show_date: bool,
+}
+
+impl Default for BarTheme {
+    fn default() -> Self {
+        BarTheme::from_settings(&Settings::default())
+    }
+}
+
+impl BarTheme {
+    pub fn from_settings(s: &Settings) -> Self {
+        BarTheme {
+            theme: s.theme,
+            panel_rgb: s.panel_rgb,
+            bar_opacity: s.bar_opacity,
+            edge_accent_enabled: s.edge_accent_enabled,
+            edge_accent_rgb: s.edge_accent_rgb,
+            bar_blocks: s.bar_blocks,
+            apps_align: s.apps_align,
+            launcher_order: s.launcher_order.clone(),
+            status_order: s.status_order.clone(),
+            bar_scale: s.bar_scale,
+            bar_island: s.bar_island,
+            bar_dock: s.bar_dock,
+            task_indicator: s.task_indicator,
+            show_labels: s.show_labels,
+            show_search: s.show_search,
+            show_task_view: s.show_task_view,
+            show_desktop: s.show_desktop,
+            show_overflow: s.show_overflow,
+            show_language: s.show_language,
+            show_wifi: s.show_wifi,
+            show_bluetooth: s.show_bluetooth,
+            show_volume: s.show_volume,
+            show_battery: s.show_battery,
+            show_media: s.show_media,
+            show_system: s.show_system,
+            show_recycle: s.show_recycle,
+            show_date: s.show_date,
+        }
+    }
+
+    pub fn apply_to(&self, s: &mut Settings) {
+        s.theme = self.theme;
+        s.panel_rgb = self.panel_rgb;
+        s.bar_opacity = self.bar_opacity.clamp(0.0, 1.0);
+        s.edge_accent_enabled = self.edge_accent_enabled;
+        s.edge_accent_rgb = self.edge_accent_rgb;
+        s.bar_blocks = self.bar_blocks;
+        s.apps_align = self.apps_align;
+        s.launcher_order = self.launcher_order.clone();
+        s.status_order = self.status_order.clone();
+        s.bar_scale = self.bar_scale.clamp(0.75, 1.5);
+        s.bar_island = self.bar_island;
+        s.bar_dock = self.bar_dock;
+        s.task_indicator = self.task_indicator;
+        s.show_labels = self.show_labels;
+        s.show_search = self.show_search;
+        s.show_task_view = self.show_task_view;
+        s.show_desktop = self.show_desktop;
+        s.show_overflow = self.show_overflow;
+        s.show_language = self.show_language;
+        s.show_wifi = self.show_wifi;
+        s.show_bluetooth = self.show_bluetooth;
+        s.show_volume = self.show_volume;
+        s.show_battery = self.show_battery;
+        s.show_media = self.show_media;
+        s.show_system = self.show_system;
+        s.show_recycle = self.show_recycle;
+        s.show_date = self.show_date;
+    }
+}
+
+/// `bar-theme.json` beside `settings.json`.
+pub fn bar_theme_path() -> std::path::PathBuf {
+    crate::logutil::app_dir().join("bar-theme.json")
+}
+
+pub fn export_bar_theme(s: &Settings) -> Result<std::path::PathBuf, String> {
+    let path = bar_theme_path();
+    let json = serde_json::to_string_pretty(&BarTheme::from_settings(s)).map_err(|e| e.to_string())?;
+    std::fs::write(&path, json).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(path)
+}
+
+pub fn import_bar_theme() -> Result<BarTheme, String> {
+    let path = bar_theme_path();
+    let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
+}
+
 impl Settings {
+    /// The copy the bars on the other monitors paint with (`extra_bar_modules`).
+    pub fn for_extra_bar(&self) -> Settings {
+        let mut s = self.clone();
+        if s.extra_bar_modules == ExtraBarModules::All {
+            return s;
+        }
+        s.show_wifi = false;
+        s.show_bluetooth = false;
+        s.show_volume = false;
+        s.show_battery = false;
+        s.show_language = false;
+        s.show_overflow = false;
+        s.show_media = false;
+        s.show_system = false;
+        s.show_recycle = false;
+        s.corner_tray.clear();
+        if s.extra_bar_modules == ExtraBarModules::Apps {
+            s.hide_clock = true;
+            s.show_desktop = false;
+        }
+        s
+    }
+
     /// `bar_blocks` when it holds each block once; the default order otherwise (a hand-edited
     /// or older `settings.json`).
     pub fn bar_order(&self) -> [BarBlock; 3] {
@@ -397,6 +577,10 @@ impl Default for Settings {
             launcher_order: DEFAULT_LAUNCHER_ORDER.to_vec(),
             bar_scale: 1.0,
             bar_island: false,
+            bar_dock: false,
+            task_indicator: TaskIndicator::Line,
+            extra_bar_modules: ExtraBarModules::All,
+            hide_clock: false,
             own_folder_windows: false,
             accent_from_wallpaper: false,
             tiling: false,
@@ -597,6 +781,26 @@ mod tests {
         assert!(launcher.contains(&StatusModule::Clock) && !status.contains(&StatusModule::Clock));
         assert!(launcher.contains(&StatusModule::Search) && launcher.contains(&StatusModule::TaskView));
         assert_eq!(launcher.len() + status.len(), 14);
+    }
+
+    #[test]
+    fn bar_theme_round_trips_and_extra_bars_shed_modules() {
+        let mut s = Settings::default();
+        s.bar_dock = true;
+        s.task_indicator = TaskIndicator::Dot;
+        s.show_system = true;
+        let theme = BarTheme::from_settings(&s);
+        let json = serde_json::to_string(&theme).unwrap();
+        let back: BarTheme = serde_json::from_str(&json).unwrap();
+        let mut t = Settings::default();
+        back.apply_to(&mut t);
+        assert!(t.bar_dock && t.show_system && t.task_indicator == TaskIndicator::Dot);
+        // A partial file keeps the defaults for what it leaves out.
+        let partial: BarTheme = serde_json::from_str(r#"{"bar_dock": true}"#).unwrap();
+        assert!(partial.bar_dock && partial.show_volume);
+        s.extra_bar_modules = ExtraBarModules::Apps;
+        let extra = s.for_extra_bar();
+        assert!(extra.hide_clock && !extra.show_system && !extra.show_wifi);
     }
 
 }

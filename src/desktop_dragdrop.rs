@@ -191,7 +191,7 @@ fn desktop_target(hwnd: HWND) -> Option<IDropTarget> {
 }
 
 /// The item's own drop target; `None` when it takes no drops (a text file, This PC).
-fn item_target(hwnd: HWND, path: &Path) -> Option<IDropTarget> {
+pub(crate) fn item_target(hwnd: HWND, path: &Path) -> Option<IDropTarget> {
     let pidl = crate::shell_clipboard::parse_pidl(path)?;
     let target = unsafe {
         let mut child: *mut ITEMIDLIST = std::ptr::null_mut();

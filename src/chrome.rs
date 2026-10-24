@@ -189,6 +189,39 @@ pub fn bar_island_margin() -> f32 {
     f32::from_bits(BAR_ISLAND.load(std::sync::atomic::Ordering::Relaxed))
 }
 
+/// Dock mode: the bar's length along its edge (DIP) — what it holds; 0 = the whole edge.
+static DOCK_LEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+pub fn set_dock_len(dip: f32) {
+    DOCK_LEN.store(dip.max(0.0).to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn dock_len() -> f32 {
+    f32::from_bits(DOCK_LEN.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// `Settings::task_indicator` as 0 line / 1 dot / 2 fill, for the button painter.
+static TASK_INDICATOR: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+pub fn set_task_indicator(style: crate::settings::TaskIndicator) {
+    use crate::settings::TaskIndicator as T;
+    let v = match style {
+        T::Line => 0,
+        T::Dot => 1,
+        T::Fill => 2,
+    };
+    TASK_INDICATOR.store(v, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn task_indicator() -> crate::settings::TaskIndicator {
+    use crate::settings::TaskIndicator as T;
+    match TASK_INDICATOR.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => T::Dot,
+        2 => T::Fill,
+        _ => T::Line,
+    }
+}
+
 pub fn set_bar_scale(scale: f32) {
     BAR_SCALE.store(scale.clamp(0.75, 1.5).to_bits(), std::sync::atomic::Ordering::Relaxed);
 }

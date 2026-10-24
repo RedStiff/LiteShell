@@ -816,67 +816,6 @@ fn wide_null(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-/// Show the native shell context menu for `items` in `folder`.
-/// Empty `items` → folder background menu (`CreateViewObject`).
-/// Returns the selected command id, `Ok(None)` if cancelled, `Err` if the menu could
-/// not be built (callers fall back to their own verbs).
-/// Shell verbs use ids in `[SHELL_CMD_FIRST, SHELL_CMD_LAST]`; caller may append
-/// LiteShell-only items with ids `< SHELL_CMD_FIRST` before calling
-/// [`track_shell_menu`] — or use this all-in-one helper.
-pub fn show_shell_context_menu(
-    owner: HWND,
-    folder: &Path,
-    items: &[PathBuf],
-) -> Result<Option<u32>, ()> {
-    unsafe {
-        let menu = CreatePopupMenu().map_err(|_| ())?;
-        let ctx = match build_context_menu(owner, folder, items) {
-            Ok(c) => c,
-            Err(err) => {
-                logutil::info(&format!("shell_ops: IContextMenu build failed: {err}"));
-                let _ = DestroyMenu(menu);
-                return Err(());
-            }
-        };
-        let hr = ctx.QueryContextMenu(
-            menu,
-            0,
-            SHELL_CMD_FIRST,
-            SHELL_CMD_LAST,
-            CMF_NORMAL | CMF_EXPLORE,
-        );
-        if hr.is_err() {
-            logutil::info(&format!(
-                "shell_ops: QueryContextMenu hr=0x{:08X}",
-                hr.0 as u32
-            ));
-            let _ = DestroyMenu(menu);
-            return Err(());
-        }
-        // One file: the system «Відкрити за допомогою» leads to `OpenWith.exe`, which is dead
-        // in sole-shell (and closed by the suppressor) — LiteShell's picker instead.
-        let open_with_file = match items {
-            [one] if one.is_file() => Some(one.clone()),
-            _ => None,
-        };
-        if open_with_file.is_some() {
-            replace_open_with_submenu(menu, OWN_OPEN_WITH_CMD);
-        }
-        let cmd = track_shell_menu(owner, menu, Some(&ctx));
-        if cmd == OWN_OPEN_WITH_CMD {
-            if let Some(file) = &open_with_file {
-                crate::open_with::show_picker(file);
-            }
-        } else if (SHELL_CMD_FIRST..=SHELL_CMD_LAST).contains(&cmd) {
-            invoke_shell_command(&ctx, owner, cmd - SHELL_CMD_FIRST);
-        }
-        let _ = DestroyMenu(menu);
-        Ok((cmd != 0).then_some(cmd))
-    }
-}
-
-/// LiteShell's «Відкрити за допомогою…» in a shell menu — above the shell's id range.
-const OWN_OPEN_WITH_CMD: u32 = 0x8100;
 
 /// Swap the shell's «Відкрити за допомогою» cascade (its «Вибрати іншу програму» starts the
 /// dead `OpenWith.exe`) for one item with `id`, at the same place. `true` when it was there.
@@ -917,16 +856,11 @@ thread_local! {
 
 const MENU_HOST_CLASS: PCWSTR = w!("LiteShellMenuHost");
 
-/// `TrackPopupMenu(TPM_RETURNCMD)` at the cursor; returns the chosen id (0 = cancelled).
-/// Uses a dedicated owner HWND whose WndProc forwards `WM_INITMENUPOPUP` / owner-draw
-/// messages to `IContextMenu2`/`IContextMenu3` — required for New / Send to cascades.
-/// `owner` is only used for foreground activation (may be an egui HWND).
-pub fn track_shell_menu(owner: HWND, menu: HMENU, ctx: Option<&IContextMenu>) -> u32 {
-    track_shell_menu_at(owner, menu, ctx, None)
-}
-
-/// [`track_shell_menu`] at screen point `at` (keyboard menu: Shift+F10 / Menu key); `None`
-/// = the cursor.
+/// `TrackPopupMenu(TPM_RETURNCMD)` at screen point `at` (keyboard menu: Shift+F10 / Menu
+/// key; `None` = the cursor); returns the chosen id (0 = cancelled). Uses a dedicated owner
+/// HWND whose WndProc forwards `WM_INITMENUPOPUP` / owner-draw messages to
+/// `IContextMenu2`/`IContextMenu3` — required for New / Send to cascades. `owner` is only
+/// used for foreground activation (may be an egui HWND).
 pub fn track_shell_menu_at(
     owner: HWND,
     menu: HMENU,
@@ -1215,6 +1149,38 @@ pub fn invoke_shell_command(ctx: &IContextMenu, owner: HWND, id_offset: u32) {
         if let Err(err) = ctx.InvokeCommand(&info) {
             logutil::info(&format!("shell_ops: InvokeCommand failed: {err}"));
         }
+    }
+}
+
+/// Run `path`'s default verb through its shell menu — what the menu's «Відкрити» does,
+/// and the route that starts packaged apps (Photos, Store editors) when ShellExecute and
+/// aliases cannot. `false` = no menu / no default.
+pub fn invoke_default_verb(path: &Path) -> bool {
+    use windows::Win32::UI::Shell::CMF_DEFAULTONLY;
+    use windows::Win32::UI::WindowsAndMessaging::GetMenuDefaultItem;
+    let Some(folder) = path.parent() else {
+        return false;
+    };
+    unsafe {
+        let Ok(menu) = CreatePopupMenu() else {
+            return false;
+        };
+        let owner = HWND::default();
+        let ok = build_context_menu(owner, folder, &[path.to_path_buf()])
+            .ok()
+            .filter(|ctx| {
+                ctx.QueryContextMenu(menu, 0, SHELL_CMD_FIRST, SHELL_CMD_LAST, CMF_DEFAULTONLY).is_ok()
+            })
+            .and_then(|ctx| {
+                let id = GetMenuDefaultItem(menu, 0, windows::Win32::UI::WindowsAndMessaging::GET_MENU_DEFAULT_ITEM_FLAGS(0));
+                (id != u32::MAX && id >= SHELL_CMD_FIRST).then(|| {
+                    invoke_shell_command(&ctx, owner, id - SHELL_CMD_FIRST);
+                })
+            })
+            .is_some();
+        let _ = DestroyMenu(menu);
+        logutil::info(&format!("shell_ops: default verb {} → {ok}", path.display()));
+        ok
     }
 }
 

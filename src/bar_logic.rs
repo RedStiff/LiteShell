@@ -653,6 +653,22 @@ pub fn strip_lead_space(available: f32, item_count: usize, tile: f32, gap: f32) 
     (available - need).max(0.0) * 0.5
 }
 
+/// How many buttons of `lens` (each its own length, `gap` between) fit in `available`; when
+/// not all do, room for the «…» button (`ellipsis` long) is kept and fewer are shown.
+pub fn fit_lens(available: f32, lens: &[f32], gap: f32, ellipsis: f32) -> usize {
+    let need = |n: usize| lens[..n].iter().map(|l| l + gap).sum::<f32>();
+    if need(lens.len()) <= available + 0.5 {
+        return lens.len();
+    }
+    let room = available - (ellipsis + gap);
+    (0..=lens.len()).rev().find(|&n| need(n) <= room + 0.5).unwrap_or(0)
+}
+
+/// Lead space that centres buttons `used` long in `available` (0 when they overflow).
+pub fn lead_for(available: f32, used: f32) -> f32 {
+    (available - used).max(0.0) * 0.5
+}
+
 /// How many hotseat tiles fit. If not all fit, reserve one slot for the "…" control.
 pub fn hotseat_visible_count(available: f32, total: usize, pitch: f32) -> usize {
     if total == 0 || pitch <= 0.0 {
@@ -1631,6 +1647,19 @@ mod tests {
         assert_eq!(pin_drop_to(0, hit), Some(1));
         assert_eq!(pin_drop_to(1, hit), None);
         assert_eq!(pin_drop_to(0, None), None);
+    }
+
+    #[test]
+    fn labelled_buttons_fit_by_their_own_width() {
+        // Five 160-wide labelled buttons in 600: all would need 810 → three and «…».
+        let lens = [160.0; 5];
+        assert_eq!(fit_lens(600.0, &lens, 2.0, 36.0), 3);
+        // They all fit in 900, so no «…».
+        assert_eq!(fit_lens(900.0, &lens, 2.0, 36.0), 5);
+        // Mixed: pinned tiles (36) and labelled (160).
+        assert_eq!(fit_lens(300.0, &[36.0, 36.0, 160.0, 160.0], 2.0, 36.0), 3);
+        assert_eq!(lead_for(500.0, 300.0), 100.0);
+        assert_eq!(lead_for(200.0, 300.0), 0.0);
     }
 
     #[test]

@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{OnceLock, mpsc};
 use std::time::Duration;
 
-use windows::Win32::Foundation::{HANDLE, HWND, RECT};
+use windows::Win32::Foundation::{HANDLE, HWND, POINT, RECT};
 use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleBitmap,
@@ -56,8 +56,10 @@ static SAVE_ALL: AtomicBool = AtomicBool::new(true);
 pub struct ShotDone {
     pub width: i32,
     pub height: i32,
-    /// The PNG, when one was saved.
+    /// The PNG in «Знімки екрана», when one was saved.
     pub path: Option<PathBuf>,
+    /// The PNG the editor opens: `path`, or a temporary copy when the shot was not saved.
+    pub edit: Option<PathBuf>,
 }
 
 static DONE_SINK: OnceLock<Box<dyn Fn(ShotDone) + Send + Sync>> = OnceLock::new();
@@ -67,9 +69,22 @@ pub fn set_done_sink(sink: impl Fn(ShotDone) + Send + Sync + 'static) {
     let _ = DONE_SINK.set(Box::new(sink));
 }
 
-fn report(width: i32, height: i32, path: Option<PathBuf>) {
+fn report(width: i32, height: i32, path: Option<PathBuf>, edit: Option<PathBuf>) {
     if let Some(sink) = DONE_SINK.get() {
-        sink(ShotDone { width, height, path });
+        sink(ShotDone { width, height, path, edit });
+    }
+}
+
+/// A temporary PNG of a shot that was not saved, for the editor.
+fn temp_copy(bitmap: HBITMAP, width: i32, height: i32) -> Option<PathBuf> {
+    let img = crate::snip_image::from_bitmap(bitmap, width, height)?;
+    let path = crate::snip_image::temp_edit_path();
+    match crate::snip_image::save_png(&img, &path) {
+        Ok(()) => Some(path),
+        Err(err) => {
+            logutil::error(&format!("screenshot: temp PNG failed: {err}"));
+            None
+        }
     }
 }
 
@@ -162,14 +177,18 @@ fn capture_to_clipboard(label: &str, rect: RECT, save_png: bool) -> bool {
         ));
         return false;
     };
-    let saved = save_png.then(|| save_logged(label, bitmap, width, height)).flatten();
+    let saved = save_png
+        .then(|| save_logged(label, bitmap, width, height))
+        .flatten();
+    // Before the clipboard owns the bitmap.
+    let edit = saved.clone().or_else(|| temp_copy(bitmap, width, height));
     let ok = set_clipboard_bitmap(bitmap);
     if ok {
         logutil::info(&format!(
             "screenshot: {label} {width}x{height} at ({},{}) → clipboard",
             rect.left, rect.top
         ));
-        report(width, height, saved);
+        report(width, height, saved, edit);
     } else {
         unsafe {
             let _ = DeleteObject(bitmap.into());
@@ -320,14 +339,14 @@ fn bitmap_rgb(bitmap: HBITMAP, width: i32, height: i32) -> Option<Vec<u8>> {
 }
 
 /// `FOLDERID_Screenshots` (default `%USERPROFILE%\Pictures\Screenshots`).
-fn screenshots_dir() -> Option<PathBuf> {
+pub(crate) fn screenshots_dir() -> Option<PathBuf> {
     crate::known_folders::known_folder(&FOLDERID_Screenshots).or_else(|| {
         std::env::var_os("USERPROFILE")
             .map(|home| PathBuf::from(home).join("Pictures").join("Screenshots"))
     })
 }
 
-fn unique_png_path(dir: &std::path::Path) -> PathBuf {
+pub(crate) fn unique_png_path(dir: &std::path::Path) -> PathBuf {
     let t = unsafe { GetLocalTime() };
     let stem = format!(
         "Screenshot {:04}-{:02}-{:02} {:02}{:02}{:02}",
@@ -350,12 +369,20 @@ fn snip_region() {
         logutil::info("screenshot: region snip already open — chord ignored");
         return;
     }
+    // Cleared however this returns — a panic in the overlay must not leave PrtSc dead.
+    struct Active;
+    impl Drop for Active {
+        fn drop(&mut self) {
+            SNIP_ACTIVE.store(false, Ordering::SeqCst);
+        }
+    }
+    let _active = Active;
     let screen = virtual_screen();
     let outcome = match capture(screen) {
         Some(frozen) => {
             let outcome = crate::snip_overlay::select_region(frozen, screen);
-            if let Ok(Some(rect)) = outcome {
-                crop_to_clipboard(frozen, screen, rect);
+            if let Ok(Some(sel)) = &outcome {
+                crop_to_clipboard(frozen, screen, sel.rect, &sel.outline);
             }
             unsafe {
                 let _ = DeleteObject(frozen.into());
@@ -364,7 +391,6 @@ fn snip_region() {
         }
         None => Err("frozen screen BitBlt failed".to_string()),
     };
-    SNIP_ACTIVE.store(false, Ordering::SeqCst);
     match outcome {
         Ok(Some(_)) => {}
         Ok(None) => logutil::info("screenshot: region snip cancelled"),
@@ -377,8 +403,9 @@ fn snip_region() {
     }
 }
 
-/// `rect` (virtual-screen pixels, inside `screen`) out of the frozen `screen` shot.
-fn crop_to_clipboard(frozen: HBITMAP, screen: RECT, rect: RECT) {
+/// `rect` (virtual-screen pixels, inside `screen`) out of the frozen `screen` shot; with an
+/// `outline` (freeform) the outside is cut away — transparent in the PNG, white on the clipboard.
+fn crop_to_clipboard(frozen: HBITMAP, screen: RECT, rect: RECT, outline: &[POINT]) {
     let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
     let cropped = unsafe {
         let dc = GetDC(None);
@@ -419,20 +446,50 @@ fn crop_to_clipboard(frozen: HBITMAP, screen: RECT, rect: RECT) {
         logutil::error(&format!("screenshot: region {width}x{height} crop failed"));
         return;
     };
-    let saved = SAVE_ALL
-        .load(Ordering::Relaxed)
-        .then(|| save_logged("snip", bitmap, width, height))
-        .flatten();
-    if set_clipboard_bitmap(bitmap) {
-        logutil::info(&format!(
-            "screenshot: region {width}x{height} at ({},{}) → clipboard",
-            rect.left, rect.top
-        ));
-        report(width, height, saved);
+    let pixels = crate::snip_image::from_bitmap(bitmap, width, height);
+    unsafe {
+        let _ = DeleteObject(bitmap.into());
+    }
+    let Some(mut img) = pixels else {
+        logutil::error("screenshot: region GetDIBits failed");
+        return;
+    };
+    if !outline.is_empty() {
+        let local: Vec<POINT> = outline
+            .iter()
+            .map(|p| POINT { x: p.x - rect.left, y: p.y - rect.top })
+            .collect();
+        crate::snip_image::mask_outline(&mut img, &local);
+    }
+    let saved = if SAVE_ALL.load(Ordering::Relaxed) {
+        screenshots_dir().map(|dir| unique_png_path(&dir)).and_then(|path| {
+            match crate::snip_image::save_png(&img, &path) {
+                Ok(()) => {
+                    logutil::info(&format!("screenshot: snip saved {}", path.display()));
+                    Some(path)
+                }
+                Err(err) => {
+                    logutil::error(&format!("screenshot: snip PNG save failed: {err}"));
+                    None
+                }
+            }
+        })
     } else {
-        unsafe {
-            let _ = DeleteObject(bitmap.into());
-        }
+        None
+    };
+    let edit = saved.clone().or_else(|| {
+        let path = crate::snip_image::temp_edit_path();
+        crate::snip_image::save_png(&img, &path).ok().map(|_| path)
+    });
+    if crate::snip_image::to_clipboard(&img) {
+        logutil::info(&format!(
+            "screenshot: region {width}x{height} at ({},{}) freeform={} → clipboard",
+            rect.left,
+            rect.top,
+            !outline.is_empty()
+        ));
+        report(width, height, saved, edit);
+    } else {
         logutil::error("screenshot: region clipboard set failed");
     }
 }

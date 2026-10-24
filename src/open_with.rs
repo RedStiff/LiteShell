@@ -270,9 +270,22 @@ pub fn open_file(path: &Path) -> bool {
             logutil::info(&format!("open_with: {ext} default {aumid} via alias"));
             return run_exe(&alias, path);
         }
-        logutil::info(&format!("open_with: {ext} default {aumid} has no alias — picker"));
+        // No alias (Photos, most Store apps): the shell's default verb starts it, as the
+        // menu's «Відкрити» does; the picker only when that fails too.
+        if crate::shell_ops::invoke_default_verb(path) {
+            logutil::info(&format!("open_with: {ext} default {aumid} via its shell verb"));
+            return true;
+        }
+        logutil::info(&format!("open_with: {ext} default {aumid} has no alias / verb — picker"));
         show_picker(path);
         return true;
+    }
+    // A .zip on Explorer's «Стиснута тека» opens an Explorer window: 7-Zip's own file
+    // manager when it is installed (Files does not browse archives yet).
+    if ext.eq_ignore_ascii_case(".zip") {
+        if let Some(fm) = seven_zip_fm() {
+            return run_exe(&fm, path);
+        }
     }
     let no_handler = assoc(&ext, ASSOCSTR_EXECUTABLE).is_none()
         && assoc(&ext, ASSOCSTR_DELEGATEEXECUTE).is_none();
@@ -282,6 +295,15 @@ pub fn open_file(path: &Path) -> bool {
         return true;
     }
     false
+}
+
+/// 7-Zip File Manager, where the installer puts it.
+fn seven_zip_fm() -> Option<PathBuf> {
+    ["ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"]
+        .iter()
+        .filter_map(std::env::var_os)
+        .map(|dir| PathBuf::from(dir).join("7-Zip").join("7zFM.exe"))
+        .find(|fm| fm.exists())
 }
 
 fn pwstr_text(text: PWSTR) -> String {

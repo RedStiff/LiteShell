@@ -195,6 +195,22 @@ const CMD_OPEN_WITH: u32 = CMD_PIN + 5;
 const CMD_SHOW_HIDDEN: u32 = CMD_PIN + 6;
 /// View → Widgets.
 const CMD_SHOW_WIDGETS: u32 = CMD_PIN + 7;
+/// A folder's «Відкрити в новому вікні» — another Files window.
+const CMD_NEW_WINDOW: u32 = CMD_PIN + 8;
+
+/// The shell's «Відкрити» / «Відкрити в новому вікні» of a folder start Explorer windows:
+/// LiteShell takes them (`(shell id, ours)`), so folders open in Files.
+fn reroute_folder_open(labels: &[crate::shell_ops::MenuLabel]) -> Vec<(u32, u32)> {
+    labels
+        .iter()
+        .filter(|label| label.id != u32::MAX && label.id >= crate::shell_ops::SHELL_CMD_FIRST)
+        .filter_map(|label| match label.text.as_str() {
+            "відкрити" | "open" => Some((label.id, CMD_OPEN)),
+            "відкрити в новому вікні" | "open in new window" => Some((label.id, CMD_NEW_WINDOW)),
+            _ => None,
+        })
+        .collect()
+}
 
 /// One-shot desktop pack order (J2). Namespace icons always stay first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4745,6 +4761,10 @@ fn show_context_menu(
                 None => insert_rename_item(menu, &labels),
             }
         }
+        // A folder icon: «Відкрити» / «… в новому вікні» go to Files, not to Explorer.
+        if hit.is_some_and(|item| item.path.is_dir()) && crate::files::own_folder_windows() {
+            reroute.extend(reroute_folder_open(&labels));
+        }
         // One file (not a folder, program or namespace icon): LiteShell's picker.
         let open_with_target = match (hit, shell_items.as_slice()) {
             (Some(_), [path]) if path.is_file() && !pinnable_path(path) => Some(path.clone()),
@@ -4820,7 +4840,7 @@ fn show_context_menu(
             return;
         }
         match cmd {
-            CMD_OPEN => {
+            CMD_OPEN | CMD_NEW_WINDOW => {
                 if let Some(item) = hit {
                     open_item(item);
                 }
@@ -4868,6 +4888,156 @@ fn show_context_menu(
                 }
             }
             _ => handle_command(cmd),
+        }
+    }
+}
+
+/// What the Files window does with a pick of its menu (`show_folder_menu`): the verbs it
+/// answers itself (so Ctrl+Z can take them back) come back to it.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum FolderMenuPick {
+    /// Cancelled.
+    Nothing,
+    /// The shell (or LiteShell here) did it: read the folder again.
+    Done,
+    Paste,
+    Rename(PathBuf),
+    NewFolder,
+    Refresh,
+    /// A folder's «Відкрити»: go into it.
+    Enter(PathBuf),
+    /// A folder's «Відкрити в новому вікні».
+    NewWindow(PathBuf),
+}
+
+/// The desktop's menu for a folder window (Files): the shell's `IContextMenu` with the
+/// same LiteShell fixes — junk verbs gone, a working Rename / Paste / «Відкрити за
+/// допомогою…», Pin for programs — and on the background «Оновити» and «Нова тека» in
+/// place of the desktop's view / sort items. One menu for the whole shell until LiteShell
+/// draws its own.
+pub(crate) fn show_folder_menu(owner: HWND, folder: &Path, items: &[PathBuf]) -> FolderMenuPick {
+    unsafe {
+        let Ok(menu) = CreatePopupMenu() else {
+            return FolderMenuPick::Nothing;
+        };
+        let shell_ctx = crate::shell_ops::fill_shell_context_menu(owner, menu, folder, items);
+        let labels = if shell_ctx.is_some() {
+            crate::shell_ops::menu_labels(menu)
+        } else {
+            Vec::new()
+        };
+        let mut reroute: Vec<(u32, u32)> = Vec::new();
+        let first = items.first().cloned();
+        if items.is_empty() {
+            let (skip, dupes) = background_dedupe(&labels);
+            reroute.extend(dupes.into_iter().filter(|(_, ours)| *ours == CMD_REFRESH));
+            match plan_background_paste(&labels) {
+                PasteMenuPlan::Reroute(id) => reroute.push((id, CMD_PASTE)),
+                PasteMenuPlan::Append => {
+                    let flags = if clipboard_has_files() { MF_STRING } else { MF_STRING | MF_GRAYED };
+                    append_menu_loc(menu, flags, CMD_PASTE as usize, "Вставити", "Paste");
+                }
+            }
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            if !skip.refresh {
+                append_menu_loc(menu, MF_STRING, CMD_REFRESH as usize, "Оновити", "Refresh");
+            }
+            append_menu_loc(menu, MF_STRING, CMD_NEW_FOLDER as usize, "Нова тека", "New folder");
+        } else if shell_ctx.is_none() {
+            append_menu_loc(menu, MF_STRING, CMD_OPEN as usize, "Відкрити", "Open");
+            append_menu_loc(menu, MF_STRING, CMD_RENAME as usize, "Перейменувати", "Rename");
+            append_menu_loc(menu, MF_STRING, CMD_DELETE as usize, "Видалити", "Delete");
+            append_menu_loc(menu, MF_STRING, CMD_PROPERTIES as usize, "Властивості", "Properties");
+        } else if first.as_ref().is_some_and(|path| !is_shell_namespace_path(path)) {
+            match labels
+                .iter()
+                .find(|label| label.id != u32::MAX && is_rename_label(&label.text))
+            {
+                Some(label) => reroute.push((label.id, CMD_RENAME)),
+                None => insert_rename_item(menu, &labels),
+            }
+        }
+        if matches!(items, [path] if path.is_dir()) {
+            reroute.extend(reroute_folder_open(&labels));
+        }
+        let open_with_target = match items {
+            [path] if path.is_file() && !pinnable_path(path) => Some(path.clone()),
+            _ => None,
+        };
+        if open_with_target.is_some()
+            && !crate::shell_ops::replace_open_with_submenu(menu, CMD_OPEN_WITH)
+        {
+            append_menu_loc(menu, MF_STRING, CMD_OPEN_WITH as usize, "Відкрити за допомогою…", "Open with…");
+        }
+        let pin_target = match items {
+            [path] if pinnable_path(path) => Some(path.to_string_lossy().into_owned()),
+            _ => None,
+        };
+        if let Some(path) = pin_target.as_ref() {
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            let (uk, en) = if crate::pins::is_pinned(&crate::pins::load_user_pins(), path) {
+                ("Відкріпити з панелі", "Unpin from taskbar")
+            } else {
+                ("Закріпити на панелі", "Pin to taskbar")
+            };
+            append_menu_loc(menu, MF_STRING, CMD_PIN as usize, uk, en);
+        }
+
+        let picked = crate::shell_ops::track_shell_menu_at(owner, menu, shell_ctx.as_ref(), None);
+        let cmd = reroute
+            .iter()
+            .find(|(shell_id, _)| *shell_id == picked)
+            .map_or(picked, |(_, ours)| *ours);
+        if cmd >= crate::shell_ops::SHELL_CMD_FIRST {
+            if let Some(ctx) = shell_ctx.as_ref() {
+                crate::shell_ops::invoke_shell_command(ctx, owner, cmd - crate::shell_ops::SHELL_CMD_FIRST);
+            }
+            let _ = DestroyMenu(menu);
+            return FolderMenuPick::Done;
+        }
+        let _ = DestroyMenu(menu);
+        match cmd {
+            0 => FolderMenuPick::Nothing,
+            CMD_PASTE => FolderMenuPick::Paste,
+            CMD_NEW_FOLDER => FolderMenuPick::NewFolder,
+            CMD_REFRESH => FolderMenuPick::Refresh,
+            CMD_RENAME => first.map_or(FolderMenuPick::Nothing, FolderMenuPick::Rename),
+            CMD_OPEN => match first {
+                Some(path) if path.is_dir() => FolderMenuPick::Enter(path),
+                Some(path) => {
+                    crate::files::open_path(&path);
+                    FolderMenuPick::Nothing
+                }
+                None => FolderMenuPick::Nothing,
+            },
+            CMD_NEW_WINDOW => first.map_or(FolderMenuPick::Nothing, FolderMenuPick::NewWindow),
+            CMD_DELETE => {
+                delete_items(owner, items, false, true);
+                FolderMenuPick::Done
+            }
+            CMD_PROPERTIES => {
+                if let Some(path) = first {
+                    crate::shell_ops::show_properties(&path);
+                }
+                FolderMenuPick::Nothing
+            }
+            CMD_OPEN_WITH => {
+                if let Some(path) = open_with_target.as_ref() {
+                    crate::open_with::show_picker(path);
+                }
+                FolderMenuPick::Nothing
+            }
+            CMD_PIN => {
+                if let Some(path) = pin_target {
+                    let title = Path::new(&path)
+                        .file_stem()
+                        .map(|stem| stem.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    crate::pins::request(crate::pins::PinRequest::Toggle { path, title });
+                }
+                FolderMenuPick::Nothing
+            }
+            _ => FolderMenuPick::Nothing,
         }
     }
 }

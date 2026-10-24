@@ -2,11 +2,12 @@
 //! Like the stock one: the screen freezes (shot taken first, so the overlay never captures
 //! itself) and dims; a toolbar at the top of the cursor's monitor picks the mode:
 //! - «Прямокутник» — drag a rectangle (crosshair guides, live size);
+//! - «Довільна форма» — draw an outline; the shot is its bounding box, the outside cut away;
 //! - «Вікно» — the window under the cursor lights up, a click takes it;
 //! - «Екран» — the monitor under the cursor, a click takes it;
 //! - «Усі екрани» — a click (or Enter) takes the whole virtual screen.
 //!
-//! Tab / Shift+Tab or 1–4 switch modes, Enter takes the lit target, Esc / right click cancel.
+//! Tab / Shift+Tab or 1–5 switch modes, Enter takes the lit target, Esc / right click cancel.
 //! The mode is remembered for the next snip. One topmost popup over the whole virtual screen,
 //! plain GDI into a back buffer clipped to the update region, modal message loop on the
 //! calling (worker) thread.
@@ -21,7 +22,8 @@ use windows::Win32::Graphics::Dwm::{
     DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetColorizationColor, DwmGetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, BitBlt, CLEARTYPE_QUALITY,
+    ALTERNATE, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, BitBlt, CLEARTYPE_QUALITY,
+    CombineRgn, CreatePolygonRgn, Polyline, RGN_AND,
     CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection, CreateFontIndirectW, CreatePen,
     CreateRectRgn, CreateSolidBrush, DIB_RGB_COLORS, DT_CENTER, DT_NOPREFIX, DT_SINGLELINE,
     DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, EndPaint, FW_NORMAL, FW_SEMIBOLD, FillRect,
@@ -32,7 +34,7 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_1, VK_4, VK_ESCAPE,
+    GetAsyncKeyState, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_1, VK_5, VK_ESCAPE,
     VK_RETURN, VK_SHIFT, VK_TAB,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -58,12 +60,13 @@ const TOPMOST_EVERY: u32 = 16;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     Rect,
+    Free,
     Window,
     Monitor,
     All,
 }
 
-const MODES: [Mode; 4] = [Mode::Rect, Mode::Window, Mode::Monitor, Mode::All];
+const MODES: [Mode; 5] = [Mode::Rect, Mode::Free, Mode::Window, Mode::Monitor, Mode::All];
 
 /// The mode the last snip ended in (index into `MODES`).
 static LAST_MODE: AtomicU8 = AtomicU8::new(0);
@@ -76,6 +79,7 @@ pub fn set_mode(mode: Mode) {
 fn mode_label(mode: Mode) -> &'static str {
     match mode {
         Mode::Rect => crate::loc::t("Прямокутник", "Rectangle"),
+        Mode::Free => crate::loc::t("Довільна форма", "Freeform"),
         Mode::Window => crate::loc::t("Вікно", "Window"),
         Mode::Monitor => crate::loc::t("Екран", "Screen"),
         Mode::All => crate::loc::t("Усі екрани", "All screens"),
@@ -98,6 +102,9 @@ struct Overlay {
     back: Dc,
     mode: Mode,
     anchor: Option<POINT>,
+    /// «Довільна форма»: the outline drawn so far (client coords) while the button is down.
+    outline: Vec<POINT>,
+    drawing: bool,
     /// The cursor (client coords).
     current: POINT,
     /// Visible top-level windows, front to back (client coords).
@@ -105,7 +112,7 @@ struct Overlay {
     monitors: Vec<RECT>,
     /// Toolbar: the panel, its mode buttons then ✕, and the hint line under it.
     toolbar: RECT,
-    buttons: [RECT; 5],
+    buttons: [RECT; MODES.len() + 1],
     hint: RECT,
     hot: Option<usize>,
     /// A click in Window / Monitor / All mode went down outside the toolbar.
@@ -119,7 +126,7 @@ struct Overlay {
     /// Keys seen down at the last poll (Tab, 1–4, Enter) — edges only, when not focused.
     polled: u16,
     /// `Some(None)` cancelled, `Some(Some(rect))` selected (client coords).
-    result: Option<Option<RECT>>,
+    result: Option<Option<Selection>>,
 }
 
 /// A GDI object deleted on drop.
@@ -180,10 +187,24 @@ thread_local! {
     static STATE: RefCell<Option<Overlay>> = const { RefCell::new(None) };
 }
 
+/// What the user took: `rect`, and for «Довільна форма» the `outline` inside it (both in
+/// virtual-screen pixels; empty = the whole rectangle).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Selection {
+    pub rect: RECT,
+    pub outline: Vec<POINT>,
+}
+
+impl Selection {
+    fn whole(rect: RECT) -> Self {
+        Self { rect, outline: Vec::new() }
+    }
+}
+
 /// `frozen` — the virtual screen `screen` captured just before (stays owned by the caller,
-/// deselected again on return). `Ok(Some(rect))` in virtual-screen pixels, `Ok(None)` if
-/// cancelled, `Err` if the overlay could not be created.
-pub fn select_region(frozen: HBITMAP, screen: RECT) -> Result<Option<RECT>, String> {
+/// deselected again on return). `Ok(Some(selection))` in virtual-screen pixels, `Ok(None)`
+/// if cancelled, `Err` if the overlay could not be created.
+pub fn select_region(frozen: HBITMAP, screen: RECT) -> Result<Option<Selection>, String> {
     // Before the overlay exists: it must not be among the windows to pick.
     let windows = visible_windows(screen);
     let monitors: Vec<RECT> = crate::work_area::list_monitor_rects()
@@ -200,9 +221,14 @@ pub fn select_region(frozen: HBITMAP, screen: RECT) -> Result<Option<RECT>, Stri
     if let Some(o) = overlay.as_ref() {
         set_mode(o.mode);
     }
-    Ok(overlay
-        .and_then(|o| o.result.flatten())
-        .map(|r| offset(r, screen.left, screen.top)))
+    Ok(overlay.and_then(|o| o.result.flatten()).map(|sel| Selection {
+        rect: offset(sel.rect, screen.left, screen.top),
+        outline: sel
+            .outline
+            .iter()
+            .map(|p| POINT { x: p.x + screen.left, y: p.y + screen.top })
+            .collect(),
+    }))
 }
 
 fn offset(r: RECT, dx: i32, dy: i32) -> RECT {
@@ -398,7 +424,7 @@ unsafe fn build(
                 right: left + total,
                 bottom: top + button_h + pad * 2,
             };
-            let mut buttons = [RECT::default(); 5];
+            let mut buttons = [RECT::default(); MODES.len() + 1];
             let mut x = left + pad;
             for (i, w) in widths.iter().enumerate() {
                 buttons[i] = RECT {
@@ -424,6 +450,8 @@ unsafe fn build(
                 back,
                 mode,
                 anchor: None,
+                outline: Vec::new(),
+                drawing: false,
                 current,
                 windows,
                 monitors,
@@ -453,7 +481,20 @@ impl Overlay {
     }
 
     fn toolbar_visible(&self) -> bool {
-        self.anchor.is_none()
+        self.anchor.is_none() && !self.drawing
+    }
+
+    /// Bounding box of the outline (half-open), `None` while it is empty.
+    fn outline_bounds(&self) -> Option<RECT> {
+        let first = self.outline.first()?;
+        let mut r = RECT { left: first.x, top: first.y, right: first.x + 1, bottom: first.y + 1 };
+        for p in &self.outline {
+            r.left = r.left.min(p.x);
+            r.top = r.top.min(p.y);
+            r.right = r.right.max(p.x + 1);
+            r.bottom = r.bottom.max(p.y + 1);
+        }
+        Some(r)
     }
 
     fn button_at(&self, p: POINT) -> Option<usize> {
@@ -484,6 +525,8 @@ impl Overlay {
     fn target(&self) -> Option<RECT> {
         match self.mode {
             Mode::Rect => self.anchor.map(|a| selection(a, self.current)),
+            // Drawn as a polygon of its own, not a lit rectangle.
+            Mode::Free => None,
             Mode::Window => {
                 if self.over_toolbar(self.current) {
                     return None;
@@ -539,6 +582,10 @@ impl Overlay {
             if self.mode == Mode::Rect || self.mode == Mode::Window {
                 out.push(self.size_badge(t));
             }
+        }
+        if let Some(b) = self.outline_bounds().filter(|_| self.drawing) {
+            let f = self.px(4.0);
+            out.push(RECT { left: b.left - f, top: b.top - f, right: b.right + f, bottom: b.bottom + f });
         }
         if self.mode == Mode::Rect && self.anchor.is_none() {
             let c = self.current;
@@ -673,7 +720,7 @@ unsafe fn run_window(screen: RECT) -> Result<(), String> {
     }
 }
 
-fn finish(result: Option<RECT>) {
+fn finish(result: Option<Selection>) {
     STATE.with(|s| {
         if let Some(o) = s.borrow_mut().as_mut() {
             o.result.get_or_insert(result);
@@ -741,6 +788,8 @@ fn cycle_mode(o: &mut Overlay, back: bool) {
     let n = MODES.len();
     o.mode = MODES[if back { (i + n - 1) % n } else { (i + 1) % n }];
     o.anchor = None;
+    o.drawing = false;
+    o.outline.clear();
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -777,6 +826,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                             close = true;
                         }
                     } else if o.over_toolbar(pt) {
+                    } else if o.mode == Mode::Free {
+                        o.drawing = true;
+                        o.outline = vec![pt];
                     } else if o.mode == Mode::Rect {
                         o.anchor = Some(pt);
                     } else {
@@ -794,20 +846,38 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 update(hwnd, |o| {
                     o.current = lparam_point(lparam, o.width, o.height);
                     o.hot = o.button_at(o.current);
+                    if o.drawing {
+                        let last = o.outline.last().copied().unwrap_or(o.current);
+                        if (last.x - o.current.x).abs() + (last.y - o.current.y).abs() >= 2 {
+                            o.outline.push(o.current);
+                        }
+                    }
                 });
                 LRESULT(0)
             }
             WM_LBUTTONUP => {
-                let mut picked: Option<RECT> = None;
+                let mut picked: Option<Selection> = None;
                 update(hwnd, |o| {
                     o.current = lparam_point(lparam, o.width, o.height);
-                    if let Some(anchor) = o.anchor.take() {
+                    if std::mem::take(&mut o.drawing) {
+                        o.outline.push(o.current);
+                        let bounds = o.outline_bounds();
+                        let outline = std::mem::take(&mut o.outline);
+                        if let Some(r) = bounds {
+                            if outline.len() >= 3
+                                && r.right - r.left >= MIN_SIDE
+                                && r.bottom - r.top >= MIN_SIDE
+                            {
+                                picked = Some(Selection { rect: r, outline });
+                            }
+                        }
+                    } else if let Some(anchor) = o.anchor.take() {
                         let r = selection(anchor, o.current);
                         if r.right - r.left >= MIN_SIDE && r.bottom - r.top >= MIN_SIDE {
-                            picked = Some(r);
+                            picked = Some(Selection::whole(r));
                         }
                     } else if std::mem::take(&mut o.armed) {
-                        picked = o.target();
+                        picked = o.target().map(Selection::whole);
                     }
                 });
                 match picked {
@@ -829,10 +899,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 } else if key == VK_TAB.0 {
                     let back = GetKeyState(i32::from(VK_SHIFT.0)) < 0;
                     update(hwnd, |o| cycle_mode(o, back));
-                } else if (VK_1.0..=VK_4.0).contains(&key) {
+                } else if (VK_1.0..=VK_5.0).contains(&key) {
                     update(hwnd, |o| {
                         o.mode = MODES[usize::from(key - VK_1.0)];
                         o.anchor = None;
+                        o.drawing = false;
+                        o.outline.clear();
                     });
                 } else if key == VK_RETURN.0 {
                     let target = STATE.with(|s| {
@@ -842,7 +914,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                             .and_then(Overlay::target)
                     });
                     if let Some(r) = target {
-                        finish(Some(r));
+                        finish(Some(Selection::whole(r)));
                     }
                 }
                 LRESULT(0)
@@ -859,7 +931,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                             VK_1.0,
                             VK_1.0 + 1,
                             VK_1.0 + 2,
-                            VK_4.0,
+                            VK_1.0 + 3,
+                            VK_5.0,
                             VK_RETURN.0,
                         ];
                         let mut down = 0u16;
@@ -1031,6 +1104,39 @@ unsafe fn paint(hwnd: HWND) {
                     GUIDE,
                 );
             }
+            if o.drawing && o.outline.len() >= 2 {
+                // Inside the outline undimmed (clipped to it and to the update region), then
+                // the outline itself.
+                if o.outline.len() >= 3 {
+                    if let Some(b) = o.outline_bounds() {
+                        let shape = CreatePolygonRgn(&o.outline, ALTERNATE);
+                        if !shape.is_invalid() {
+                            if have_region {
+                                let _ = CombineRgn(Some(shape), Some(shape), Some(region), RGN_AND);
+                            }
+                            SelectClipRgn(back, Some(shape));
+                            let _ = BitBlt(
+                                back,
+                                b.left,
+                                b.top,
+                                b.right - b.left,
+                                b.bottom - b.top,
+                                Some(o.bright.dc),
+                                b.left,
+                                b.top,
+                                SRCCOPY,
+                            );
+                            SelectClipRgn(back, if have_region { Some(region) } else { None });
+                            let _ = DeleteObject(shape.into());
+                        }
+                    }
+                }
+                let pen = CreatePen(PS_SOLID, o.px(2.0).max(1), COLORREF(0x00FF_FFFF));
+                let old = SelectObject(back, pen.into());
+                let _ = Polyline(back, &o.outline);
+                SelectObject(back, old);
+                let _ = DeleteObject(pen.into());
+            }
             if let Some(t) = o.target() {
                 let _ = BitBlt(
                     back,
@@ -1085,6 +1191,10 @@ unsafe fn paint(hwnd: HWND) {
                     Mode::Rect => crate::loc::t(
                         "Потягніть, щоб виділити · Tab — режим · Esc — скасувати",
                         "Drag to select · Tab — mode · Esc — cancel",
+                    ),
+                    Mode::Free => crate::loc::t(
+                        "Обведіть фрагмент · Tab — режим · Esc — скасувати",
+                        "Draw around it · Tab — mode · Esc — cancel",
                     ),
                     Mode::Window => crate::loc::t(
                         "Клацніть вікно · Tab — режим · Esc — скасувати",
@@ -1207,7 +1317,8 @@ mod tests {
         ]);
         let r = select_region(frozen, screen)
             .expect("overlay")
-            .expect("selection");
+            .expect("selection")
+            .rect;
         assert_eq!((r.left, r.top, r.right, r.bottom), (10, 220, 91, 261));
         drive(&[
             (WM_LBUTTONDOWN, 250 << 16),

@@ -653,6 +653,19 @@ pub fn bar_rect_edge(monitor: RECT, scale: f32, extra_top_dip: f32, edge: BarEdg
         right: monitor.right - m,
         bottom: monitor.bottom - m,
     };
+    // Dock: only as long as what it holds, centred on the edge.
+    let dock = (crate::chrome::dock_len() * scale).round() as i32;
+    let monitor = if dock <= 0 {
+        monitor
+    } else if edge.is_vertical() {
+        let len = dock.min(monitor.bottom - monitor.top);
+        let top = (monitor.top + monitor.bottom - len) / 2;
+        RECT { top, bottom: top + len, ..monitor }
+    } else {
+        let len = dock.min(monitor.right - monitor.left);
+        let left = (monitor.left + monitor.right - len) / 2;
+        RECT { left, right: left + len, ..monitor }
+    };
     match edge {
         BarEdge::Bottom => RECT {
             left: monitor.left,

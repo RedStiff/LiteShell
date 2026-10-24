@@ -43,9 +43,8 @@ pub enum CplDispatchResult {
 
 #[derive(Clone, Copy, Debug)]
 pub struct CplItem {
-    /// Stable id (the former canonical name); not passed to `control.exe` anymore.
-    /// Only the tests look rows up by it.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// Stable id (the former canonical name); not passed to `control.exe` anymore. The
+    /// user's hub layout (`cpl_layout.rs`) keys rows by it.
     pub canonical: &'static str,
     /// English title / category key. Display text: [`CplItem::title`], [`CplItem::category`].
     pub title: &'static str,
