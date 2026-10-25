@@ -425,7 +425,7 @@ enum DisplayCmd {
 }
 
 /// Explorer list actions in the Files window: clicks and keys on the selection.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum FilesSel {
     Click { index: usize, ctrl: bool, shift: bool },
     Step { delta: i32, shift: bool },
@@ -436,6 +436,8 @@ enum FilesSel {
     Delete { permanent: bool },
     Rename,
     Context(usize),
+    /// The rubber band over these rows (`add`: Ctrl held — added to the selection).
+    Band { rows: Vec<usize>, add: bool },
 }
 
 /// What the Win+V window shows: the history when it opened, the row the arrows are on, and
@@ -692,6 +694,8 @@ enum BarCmd {
     FilesNewFolder,
     /// A row dragged out: a shell drag of the selection (with that row).
     FilesDragOut(usize),
+    /// A folder in a Files window of its own (middle click).
+    FilesNewWindow(std::path::PathBuf),
     FilesUndo,
     FilesView(crate::files::ViewOptions),
     FilesOpenExplorer,
@@ -924,6 +928,8 @@ pub fn run(groups: Vec<StartGroup>) {
         logutil::info("shell_swap: HKCU Shell points at LiteShell (B1 registered; active after logon)");
     }
     let mut app = ShellApp::new(groups, proxy);
+    // Folders opened by any program go to Files while it owns folder windows.
+    crate::files_host::register_folder_handler(app.settings.own_folder_windows);
     if let Err(err) = event_loop.run_app(&mut app) {
         logutil::error(&format!("winit event loop exited: {err}"));
     }
@@ -951,6 +957,8 @@ pub(crate) struct GlowSurface {
     transparent: bool,
     /// Last `run_and_swap` presented a frame (a reveal may rely on the buffer).
     painted: bool,
+    /// `destroy` ran (GL objects freed).
+    destroyed: bool,
 }
 
 impl GlowSurface {
@@ -990,6 +998,7 @@ impl GlowSurface {
             user_sized: false,
             transparent,
             painted: false,
+            destroyed: false,
         })
     }
 
@@ -1105,7 +1114,20 @@ impl GlowSurface {
     }
 
     fn destroy(&mut self) {
+        if std::mem::replace(&mut self.destroyed, true) {
+            return;
+        }
+        // The context is shared: current on this window's surface while its GL objects go.
+        let _ = self.make_current();
         self.egui_glow.destroy();
+    }
+}
+
+impl Drop for GlowSurface {
+    /// A surface dropped without `destroy` (an extra bar of a monitor gone): with the GL
+    /// context shared and alive, its textures and buffers would stay allocated for good.
+    fn drop(&mut self) {
+        self.destroy();
     }
 }
 
@@ -1171,6 +1193,14 @@ struct ShellApp {
     files_undo: Vec<crate::files::Undo>,
     /// The Files process's other windows (`FilesSlot`).
     files_others: Vec<FilesSlot>,
+    /// Type-ahead: the letters typed in the list and when the last one came.
+    files_typed: (String, Instant),
+    /// `redraw_popout` nesting (a paint's command repainting at once).
+    redraw_depth: u32,
+    /// The Files process: the last window event, and whether the working set was trimmed
+    /// since.
+    files_last_event: Instant,
+    files_trimmed: bool,
     files_entries: Vec<crate::files::FileEntry>,
     /// Row whose shell menu failed — next Files frame opens the egui verbs for it.
     files_menu_fallback: Option<std::path::PathBuf>,
@@ -1380,6 +1410,10 @@ impl ShellApp {
             files_unfiltered: Vec::new(),
             files_undo: Vec::new(),
             files_others: Vec::new(),
+            files_typed: (String::new(), Instant::now()),
+            redraw_depth: 0,
+            files_last_event: Instant::now(),
+            files_trimmed: false,
             files_entries: Vec::new(),
             files_menu_fallback: None,
             files_selected: Vec::new(),
@@ -2944,7 +2978,10 @@ impl ShellApp {
     /// M2: the user dragged an edge of a resizable floating window — the new size is
     /// theirs, kept for relocks and for the next start.
     fn adopt_user_resize(&mut self, id: PopoutId, size: PhysicalSize<u32>) {
-        if !user_resizable(id) || !FREE_SIZEMOVE.load(AtomicOrdering::Relaxed) {
+        // An app window takes any size it is given — a snap layout, Win+← / →, another
+        // program's SetWindowPos — not only the user's own drag of its edge.
+        let app_window = self.popout(id).is_some_and(|pop| pop.app_window);
+        if !user_resizable(id) || (!FREE_SIZEMOVE.load(AtomicOrdering::Relaxed) && !app_window) {
             return;
         }
         let (min_w, min_h, max_w, max_h) = self.popout_fit_limits(id);
@@ -3758,9 +3795,10 @@ impl ShellApp {
         self.apply_chrome_style(false);
         crate::window_accent::configure(&self.settings);
         if self.files.is_none() {
+            // Not «LiteShell…»: the bar and Task Manager take it for an app window.
             self.files = self.make_resizable_popout(
                 event_loop,
-                "LiteShellFiles",
+                loc::t("Цей ПК — Файли", "This PC — Files"),
                 PopoutId::Files,
                 self.popout_sizes.files_size,
                 (FILES_WIDTH_DIP, FILES_HEIGHT_DIP),
@@ -3781,7 +3819,7 @@ impl ShellApp {
         let start = self.files_host_start.take().unwrap_or_default();
         self.open_files_browser(event_loop);
         if !start.as_os_str().is_empty() {
-            self.files_enter(start, event_loop);
+            self.files_enter_at(start, event_loop);
         }
     }
 
@@ -3873,15 +3911,6 @@ impl ShellApp {
                     self.files_anchor = None;
                     self.files_record(Some(path.as_path()));
                 }
-                if self.files_host && !same {
-                    if let Some(pop) = self.popout(PopoutId::Files) {
-                        pop.surface.window().set_title(&format!(
-                            "{} — {}",
-                            crate::files::display_name(&path),
-                            loc::t("Файли", "Files")
-                        ));
-                    }
-                }
                 self.files_cwd = Some(path);
                 self.files_entries = entries;
                 self.redraw_popout(PopoutId::Files, event_loop);
@@ -3955,6 +3984,20 @@ impl ShellApp {
             }
             FilesSel::All => {
                 self.files_selected = (0..count).collect();
+            }
+            FilesSel::Band { rows, add } => {
+                if !add {
+                    self.files_selected.clear();
+                }
+                for i in rows.iter().copied().filter(|i| *i < count) {
+                    if !self.files_selected.contains(&i) {
+                        self.files_selected.push(i);
+                    }
+                }
+                if let Some(last) = rows.last().copied() {
+                    self.files_focus = Some(last);
+                    self.files_anchor = rows.first().copied();
+                }
             }
             FilesSel::Open => {
                 let rows: Vec<crate::files::FileEntry> = {
@@ -4128,6 +4171,16 @@ impl ShellApp {
             }
             _ => {}
         }
+        // Type-ahead (Explorer): letters typed in the list go to the next row whose name starts
+        // with them; a pause of a second starts a new word.
+        if !ctrl && !alt {
+            if let Some(text) = key.text.as_ref().filter(|t| t.chars().all(|c| !c.is_control()) && !t.is_empty()) {
+                if !matches!(&key.logical_key, WKey::Named(NamedKey::Space)) || !self.files_typed.0.is_empty() {
+                    self.files_type_ahead(text, event_loop);
+                    return true;
+                }
+            }
+        }
         // The icon view: ↑ / ↓ a row of the grid, ← / → one item.
         let cols = FILES_GRID_COLS.load(std::sync::atomic::Ordering::Relaxed) as i32;
         let row = cols.max(1);
@@ -4272,7 +4325,7 @@ impl ShellApp {
         let previous = self.files.as_ref().and_then(|pop| pop.surface.window().outer_position().ok());
         let Some(win) = self.make_resizable_popout(
             event_loop,
-            "LiteShellFiles",
+            loc::t("Цей ПК — Файли", "This PC — Files"),
             PopoutId::Files,
             self.popout_sizes.files_size,
             (FILES_WIDTH_DIP, FILES_HEIGHT_DIP),
@@ -4292,16 +4345,66 @@ impl ShellApp {
                 .set_outer_position(PhysicalPosition::new(at.x + step, at.y + step));
         }
         if let Some(folder) = folder.filter(|f| !f.as_os_str().is_empty()) {
-            self.files_enter(folder, event_loop);
+            self.files_enter_at(folder, event_loop);
         }
         logutil::info(&format!("files host: window {} of {}", self.files_others.len() + 1, self.files_others.len() + 1));
     }
 
-    /// The active window's folder for its watcher and its drop target.
+    fn files_type_ahead(&mut self, text: &str, event_loop: &ActiveEventLoop) {
+        const PAUSE: Duration = Duration::from_millis(1000);
+        let (typed, at) = &mut self.files_typed;
+        if at.elapsed() > PAUSE {
+            typed.clear();
+        }
+        *at = Instant::now();
+        typed.push_str(&text.to_lowercase());
+        let typed = typed.clone();
+        let count = self.files_entries.len();
+        if count == 0 {
+            return;
+        }
+        // One letter again and again cycles the rows that start with it; a word looks
+        // from the row it is on.
+        let repeat = typed.chars().count() > 1 && typed.chars().all(|c| Some(c) == typed.chars().next());
+        let needle: String = if repeat { typed.chars().take(1).collect() } else { typed.clone() };
+        let start = self.files_focus.map_or(0, |f| if typed.chars().count() == 1 || repeat { f + 1 } else { f });
+        let hit = (0..count)
+            .map(|k| (start + k) % count)
+            .find(|&i| self.files_entries[i].name.to_lowercase().starts_with(&needle));
+        if let Some(i) = hit {
+            self.files_selected = vec![i];
+            self.files_anchor = Some(i);
+            self.files_focus = Some(i);
+            self.files_scroll_to = Some(i);
+            self.redraw_popout(PopoutId::Files, event_loop);
+        }
+    }
+
+    /// Open `target`: a folder, or a file's folder with the file selected.
+    fn files_enter_at(&mut self, target: std::path::PathBuf, event_loop: &ActiveEventLoop) {
+        if target.is_file() {
+            if let Some(parent) = target.parent() {
+                self.files_enter(parent.to_path_buf(), event_loop);
+                self.files_select_path(&target);
+                self.redraw_popout(PopoutId::Files, event_loop);
+                return;
+            }
+        }
+        self.files_enter(target, event_loop);
+    }
+
+    /// The active window's folder for its watcher, its drop target and its title.
     fn files_track(&self, cwd: Option<&std::path::Path>) {
         let Some(hwnd) = self.popout(PopoutId::Files).and_then(PopoutWin::hwnd) else {
             return;
         };
+        if let Some(pop) = self.popout(PopoutId::Files).filter(|_| self.files_host) {
+            let place = cwd.map_or_else(
+                || loc::t("Цей ПК", "This PC").to_string(),
+                crate::files::display_name,
+            );
+            pop.surface.window().set_title(&format!("{place} — {}", loc::t("Файли", "Files")));
+        }
         crate::files::watch_dir(hwnd.0 as isize, cwd);
         crate::files_dragdrop::set_cwd(hwnd, cwd.map(std::path::Path::to_path_buf));
     }
@@ -5128,6 +5231,18 @@ impl ShellApp {
             if let Some(hwnd) = pop.surface.hwnd() {
                 set_popout_cloak(hwnd, false);
             }
+            // A hidden flyout keeps no full-size frame buffers: its surface goes to 1×1 (the
+            // next show locks the real size before the first paint). App windows keep theirs
+            // — their size is the user's.
+            if !pop.app_window {
+                let tiny = PhysicalSize::new(1u32, 1u32);
+                pop.surface.locked_size = Some(tiny);
+                let window = pop.surface.window();
+                window.set_min_inner_size(None::<PhysicalSize<u32>>);
+                window.set_max_inner_size(None::<PhysicalSize<u32>>);
+                let _ = window.request_inner_size(tiny);
+                pop.surface.resize(tiny);
+            }
         }
         if id == PopoutId::Wifi {
             self.wifi_opened_at = None;
@@ -5333,9 +5448,10 @@ impl ShellApp {
                 BATTERY_HEIGHT_DIP,
             ),
             // User-resizable (M2): the bounds of the drag and of a saved size.
-            PopoutId::Files => (420.0, 320.0, 1600.0, 1600.0),
-            PopoutId::Personalize => (440.0, 360.0, 1400.0, 1600.0),
-            PopoutId::ControlPanel => (360.0, 320.0, 1200.0, 1600.0),
+            // App windows: no upper bound — a snap layout or a whole screen may want any size.
+            PopoutId::Files => (420.0, 320.0, 8000.0, 8000.0),
+            PopoutId::Personalize => (440.0, 360.0, 8000.0, 8000.0),
+            PopoutId::ControlPanel => (360.0, 320.0, 8000.0, 8000.0),
             PopoutId::Run => (RUN_WIDTH_DIP, RUN_HEIGHT_DIP, RUN_WIDTH_DIP, RUN_HEIGHT_DIP),
             PopoutId::OpenWith => (OPEN_WITH_WIDTH_DIP, 200.0, OPEN_WITH_WIDTH_DIP, OPEN_WITH_HEIGHT_DIP),
             PopoutId::ClipHistory => (CLIP_WIDTH_DIP, 160.0, CLIP_WIDTH_DIP, CLIP_HEIGHT_DIP),
@@ -6772,11 +6888,22 @@ impl ShellApp {
     }
 
     fn redraw_popout(&mut self, id: PopoutId, event_loop: &ActiveEventLoop) {
+        // A paint's command repaints at once (and that paint may send one again): past a
+        // few levels the repaint waits for the next frame instead of recursing on.
+        const DEPTH_MAX: u32 = 4;
+        if self.redraw_depth >= DEPTH_MAX {
+            if let Some(pop) = self.popout(id) {
+                pop.surface.window().request_redraw();
+            }
+            return;
+        }
+        self.redraw_depth += 1;
         match id {
             PopoutId::Start => self.redraw_start(event_loop),
             PopoutId::Overflow => self.redraw_status_popout(id, event_loop),
             _ => self.redraw_status_popout(id, event_loop),
         }
+        self.redraw_depth -= 1;
     }
 
     fn sync_popout_surface(&mut self, id: PopoutId) {
@@ -7426,6 +7553,11 @@ impl ShellApp {
             BarCmd::FilesFilter(text) => self.files_set_filter(text, event_loop),
             BarCmd::FilesNewFolder => self.files_new_folder(event_loop),
             BarCmd::FilesDragOut(index) => self.files_drag_out(index, event_loop),
+            BarCmd::FilesNewWindow(path) => {
+                if self.files_host {
+                    self.files_new_window(Some(path), event_loop);
+                }
+            }
             BarCmd::FilesUndo => self.files_undo(event_loop),
             BarCmd::FilesView(view) => {
                 crate::files::set_view_options(view);
@@ -7690,6 +7822,10 @@ impl ShellApp {
                     self.settings.show_on_all_displays != next.show_on_all_displays;
                 let hide_native_changed =
                     self.settings.hide_native_taskbar != next.hide_native_taskbar;
+                if self.settings.own_folder_windows != next.own_folder_windows {
+                    crate::files::set_own_folder_windows(next.own_folder_windows);
+                    crate::files_host::register_folder_handler(next.own_folder_windows);
+                }
                 let bar_size_changed = (self.settings.bar_scale - next.bar_scale).abs() > f32::EPSILON
                     || self.settings.bar_island != next.bar_island
                     || self.settings.bar_dock != next.bar_dock;
@@ -7951,6 +8087,19 @@ impl ApplicationHandler<UserEvent> for ShellApp {
     ) {
         if self.files_host {
             self.files_activate(window_id);
+            // The user's input wakes it; a repaint (an icon, a thumbnail) does not.
+            if matches!(
+                event,
+                WindowEvent::CursorMoved { .. }
+                    | WindowEvent::MouseInput { .. }
+                    | WindowEvent::MouseWheel { .. }
+                    | WindowEvent::KeyboardInput { .. }
+                    | WindowEvent::Focused(_)
+                    | WindowEvent::Resized(_)
+            ) {
+                self.files_last_event = Instant::now();
+                self.files_trimmed = false;
+            }
         }
         let is_bar = self.bar.as_ref().is_some_and(|bar| bar.window_id() == window_id)
             || self
@@ -8387,7 +8536,24 @@ impl ApplicationHandler<UserEvent> for ShellApp {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         if self.files_host {
-            event_loop.set_control_flow(ControlFlow::Wait);
+            // Idle a few seconds: the working set back to the system (the GL driver, fonts,
+            // textures are paged in again on the next frame — what Explorer's windows get).
+            const TRIM_AFTER: Duration = Duration::from_secs(3);
+            if self.files_trimmed {
+                event_loop.set_control_flow(ControlFlow::Wait);
+            } else if self.files_last_event.elapsed() >= TRIM_AFTER {
+                unsafe {
+                    let _ = windows::Win32::System::Threading::SetProcessWorkingSetSize(
+                        windows::Win32::System::Threading::GetCurrentProcess(),
+                        usize::MAX,
+                        usize::MAX,
+                    );
+                }
+                self.files_trimmed = true;
+                event_loop.set_control_flow(ControlFlow::Wait);
+            } else {
+                event_loop.set_control_flow(ControlFlow::WaitUntil(self.files_last_event + TRIM_AFTER));
+            }
             return;
         }
         self.note_last_app_hwnd();
@@ -12325,6 +12491,26 @@ fn paint_files_panel(
         area = area.vertical_scroll_offset(offset);
     }
     let grid = cwd.is_some() && nav.view.mode == crate::files::ViewMode::Icons;
+    // Rubber band: a drag starting on empty space of the list (rows are on top of it).
+    let band_area = Rect::from_min_size(ui.cursor().min, Vec2::new(ui.available_width(), list_h));
+    let band_response = ui.interact(band_area, Id::new("liteshell-files-band"), Sense::click_and_drag());
+    let band_on_id = Id::new("liteshell-files-band-on");
+    let primary_down = ui.input(|i| i.pointer.primary_down());
+    if !primary_down {
+        ui.data_mut(|d| d.remove::<bool>(band_on_id));
+    }
+    let from_row = ui.data(|d| d.get_temp::<bool>(band_on_id)).unwrap_or(false);
+    let band = ((band_response.dragged() || from_row) && primary_down && cwd.is_some())
+        .then(|| {
+            let (from, to) = ui.input(|i| (i.pointer.press_origin(), i.pointer.latest_pos()));
+            Some(Rect::from_two_pos(from?, to?))
+        })
+        .flatten();
+    // A plain click on empty space clears the selection (Explorer).
+    if band_response.clicked() && !ui.input(|i| i.modifiers.command) && cwd.is_some() {
+        cmd = BarCmd::FilesSel(FilesSel::Band { rows: Vec::new(), add: false });
+    }
+    let mut row_rects: Vec<(usize, Rect)> = Vec::new();
     FILES_GRID_COLS.store(0, std::sync::atomic::Ordering::Relaxed);
     let hot = crate::files_dragdrop::hot_folder();
     let ppp = ui.ctx().pixels_per_point();
@@ -12396,6 +12582,7 @@ fn paint_files_panel(
                         };
                         let is_selected = selected.contains(&index);
                         let (rect, row) = ui.allocate_exact_size(cell, Sense::click_and_drag());
+                        row_rects.push((index, rect));
                         if entry.is_dir {
                             drop_rows.push((
                                 [rect.left() * ppp, rect.top() * ppp, rect.right() * ppp, rect.bottom() * ppp],
@@ -12478,7 +12665,7 @@ fn paint_files_panel(
                         job.halign = Align::Center;
                         let galley = ui.fonts(|f| f.layout_job(job));
                         ui.painter().galley(Pos2::new(rect.center().x, image_box.bottom() + 4.0), galley, color);
-                        files_entry_interact(ui, entry, index, &row, menu_fallback, cwd, &mut cmd);
+                        files_entry_interact(ui, entry, index, &row, None, menu_fallback, cwd, &mut cmd);
                     }
                 });
             }
@@ -12504,10 +12691,12 @@ fn paint_files_panel(
                 } else {
                     full_w
                 };
-                let (row, eject) = ui
+                let (row, eject, grab) = ui
                     .horizontal(|ui| {
                         let (rect, row) =
                             ui.allocate_exact_size(Vec2::new(row_w, row_h - 2.0), Sense::click_and_drag());
+                        row_rects.push((index, rect));
+                        let mut grab = rect;
                         if entry.is_dir {
                             drop_rows.push((
                                 [rect.left() * ppp, rect.top() * ppp, rect.right() * ppp, rect.bottom() * ppp],
@@ -12567,6 +12756,13 @@ fn paint_files_panel(
                         };
                         let name = crate::files::shown_name(entry, nav.view.show_ext);
                         cell(ui, x + ICON_DIP + 6.0, w_name - ICON_DIP - 6.0, &name, false, text_color);
+                        let name_w = ui
+                            .fonts(|f| f.layout_no_wrap(name.clone(), FontId::proportional(13.0), text_color).size().x)
+                            .min(w_name - ICON_DIP - 18.0);
+                        grab = Rect::from_min_max(
+                            rect.min,
+                            Pos2::new(rect.left() + ICON_DIP + 18.0 + name_w, rect.bottom()),
+                        );
                         x += w_name;
                         let muted = if is_selected { text_color } else { chrome::muted() };
                         if cwd.is_some() {
@@ -12590,17 +12786,45 @@ fn paint_files_panel(
                                 "Safely remove the device",
                             ))
                         });
-                        (row, eject)
+                        (row, eject, grab)
                     })
                     .inner;
+                let (row, eject, grab) = (row, eject, grab);
                 if eject.is_some_and(|button| button.clicked()) {
                     cmd = BarCmd::FilesEject(entry.path.clone());
                 }
-                files_entry_interact(ui, entry, index, &row, menu_fallback, cwd, &mut cmd);
+                files_entry_interact(ui, entry, index, &row, Some(grab), menu_fallback, cwd, &mut cmd);
             }
         });
     }
     crate::files_dragdrop::set_folder_rows(drop_rows);
+    if let Some(band) = band {
+        let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, Id::new("files-band-layer")));
+        let accent = chrome::accent();
+        painter.rect_filled(band, 2.0, Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 40));
+        painter.rect_stroke(band, 2.0, egui::Stroke::new(1.0_f32, accent), egui::StrokeKind::Inside);
+        let rows: Vec<usize> = row_rects.iter().filter(|(_, r)| r.intersects(band)).map(|(i, _)| *i).collect();
+        // With Ctrl the band adds to what was selected when it began; the command goes only
+        // when the selection would change (it repaints at once — an unchanged one, sent
+        // again every paint, recursed until the stack ran out).
+        let base_id = Id::new("liteshell-files-band-base");
+        let base: Vec<usize> = ui.data_mut(|d| d.get_temp_mut_or_insert_with(base_id, || selected.to_vec()).clone());
+        let mut target = if ui.input(|i| i.modifiers.command) { base } else { Vec::new() };
+        for i in rows {
+            if !target.contains(&i) {
+                target.push(i);
+            }
+        }
+        let mut now = selected.to_vec();
+        now.sort_unstable();
+        let mut want = target.clone();
+        want.sort_unstable();
+        if matches!(cmd, BarCmd::None) && want != now {
+            cmd = BarCmd::FilesSel(FilesSel::Band { rows: target, add: false });
+        }
+    } else {
+        ui.data_mut(|d| d.remove::<Vec<usize>>(Id::new("liteshell-files-band-base")));
+    }
     ui.ctx().data_mut(|d| d.insert_temp(icon_id, icons));
     if icons_pending {
         ui.ctx().request_repaint();
@@ -12666,13 +12890,26 @@ fn files_entry_interact(
     entry: &crate::files::FileEntry,
     index: usize,
     row: &egui::Response,
+    grab: Option<Rect>,
     menu_fallback: Option<&std::path::Path>,
     cwd: Option<&std::path::Path>,
     cmd: &mut BarCmd,
 ) {
-    // Dragged past the threshold: a shell drag of the selection (with this row in it).
+    // Dragged past the threshold: a shell drag of the selection (with this row in it) — in
+    // the table only from the icon and the name (`grab`), as Explorer: a drag anywhere else
+    // on a row is the rubber band.
     if row.drag_started() && cwd.is_some() {
+        let origin = ui.input(|i| i.pointer.press_origin());
+        if grab.is_some_and(|g| origin.is_some_and(|o| !g.contains(o))) {
+            ui.data_mut(|d| d.insert_temp(Id::new("liteshell-files-band-on"), true));
+            return;
+        }
         *cmd = BarCmd::FilesDragOut(index);
+        return;
+    }
+    // The middle button on a folder: it opens in a window of its own (Explorer's).
+    if row.middle_clicked() && entry.is_dir {
+        *cmd = BarCmd::FilesNewWindow(entry.path.clone());
         return;
     }
                 // ПКМ → shell IContextMenu (E5) for the selection; egui verbs below only if
@@ -14624,6 +14861,27 @@ fn paint_bar_settings_cards(ui: &mut egui::Ui, settings: &Settings) -> BarCmd {
                 ),
             )
             .changed();
+    });
+
+    personalize_caption(ui, loc::t("Теки", "Folders"));
+    personalize_card(ui, |ui| {
+        changed |= ui
+            .checkbox(
+                &mut draft.own_folder_windows,
+                loc::t(
+                    "Відкривати теки у Файлах LiteShell (і ті, що відкривають інші програми)",
+                    "Open folders in LiteShell Files (also those other programs open)",
+                ),
+            )
+            .changed();
+        ui.label(
+            RichText::new(loc::t(
+                "Вимкнено — теки, як раніше, відкриває Explorer.",
+                "Off — Explorer opens folders, as before.",
+            ))
+            .color(chrome::muted())
+            .size(12.0),
+        );
     });
 
     personalize_caption(ui, loc::t("Знімки екрана", "Screenshots"));
@@ -19199,9 +19457,24 @@ fn install_frameless_wnd_proc(hwnd: HWND) {
 
 struct GlutinWindowContext {
     window: Window,
-    gl_context: glutin::context::PossiblyCurrentContext,
+    /// One GL context for every window of this process with the same pixel format
+    /// (`SharedGl`): each window has only its own surface. A context per window cost the
+    /// driver's per-context memory (tens of MB) once for every popout and Files window.
+    gl_context: std::rc::Rc<glutin::context::PossiblyCurrentContext>,
     gl_display: glutin::display::Display,
     gl_surface: glutin::surface::Surface<glutin::surface::WindowSurface>,
+}
+
+/// The process's GL context for windows of one transparency (one pixel format each).
+struct SharedGl {
+    transparent: bool,
+    config: glutin::config::Config,
+    display: glutin::display::Display,
+    context: std::rc::Rc<glutin::context::PossiblyCurrentContext>,
+}
+
+thread_local! {
+    static SHARED_GL: std::cell::RefCell<Vec<SharedGl>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 impl GlutinWindowContext {
@@ -19214,6 +19487,33 @@ impl GlutinWindowContext {
         // A transparent window needs a framebuffer with alpha (per-pixel transparency):
         // without it the alpha the content paints is lost and DWM shows a torn mix.
         let transparent = winit_window_builder.transparent;
+        // A context of this kind exists already: a window in its pixel format and a surface
+        // of its own, the context is shared.
+        let shared = SHARED_GL.with(|all| {
+            all.borrow()
+                .iter()
+                .find(|gl| gl.transparent == transparent)
+                .map(|gl| (gl.config.clone(), gl.display.clone(), gl.context.clone()))
+        });
+        if let Some((gl_config, gl_display, gl_context)) = shared {
+            let window = glutin_winit::finalize_window(event_loop, winit_window_builder, &gl_config)
+                .map_err(|err| format!("finalize_window: {err}"))?;
+            let gl_surface = unsafe { Self::surface_for(&window, &gl_display, &gl_config)? };
+            use glutin::context::PossiblyCurrentGlContext as _;
+            gl_context
+                .make_current(&gl_surface)
+                .map_err(|err| format!("make_current: {err}"))?;
+            let _ = gl_surface.set_swap_interval(
+                &gl_context,
+                glutin::surface::SwapInterval::Wait(NonZeroU32::MIN),
+            );
+            return Ok(Self {
+                window,
+                gl_context,
+                gl_display,
+                gl_surface,
+            });
+        }
         let config_template_builder = glutin::config::ConfigTemplateBuilder::new()
             .prefer_hardware_accelerated(None)
             .with_depth_size(0)
@@ -19262,6 +19562,39 @@ impl GlutinWindowContext {
             None => glutin_winit::finalize_window(event_loop, winit_window_builder, &gl_config)
                 .map_err(|err| format!("finalize_window: {err}"))?,
         };
+        let gl_surface = unsafe { Self::surface_for(&window, &gl_display, &gl_config)? };
+        let gl_context = std::rc::Rc::new(
+            not_current_gl_context
+                .make_current(&gl_surface)
+                .map_err(|err| format!("make_current: {err}"))?,
+        );
+        let _ = gl_surface.set_swap_interval(
+            &gl_context,
+            glutin::surface::SwapInterval::Wait(NonZeroU32::MIN),
+        );
+        SHARED_GL.with(|all| {
+            all.borrow_mut().push(SharedGl {
+                transparent,
+                config: gl_config.clone(),
+                display: gl_display.clone(),
+                context: gl_context.clone(),
+            })
+        });
+
+        Ok(Self {
+            window,
+            gl_context,
+            gl_display,
+            gl_surface,
+        })
+    }
+
+    unsafe fn surface_for(
+        window: &Window,
+        gl_display: &glutin::display::Display,
+        gl_config: &glutin::config::Config,
+    ) -> Result<glutin::surface::Surface<glutin::surface::WindowSurface>, String> {
+        use glutin::display::GlDisplay as _;
         let (width, height): (u32, u32) = window.inner_size().into();
         let width = NonZeroU32::new(width).unwrap_or(NonZeroU32::MIN);
         let height = NonZeroU32::new(height).unwrap_or(NonZeroU32::MIN);
@@ -19275,25 +19608,11 @@ impl GlutinWindowContext {
                     width,
                     height,
                 );
-        let gl_surface = unsafe {
+        unsafe {
             gl_display
-                .create_window_surface(&gl_config, &surface_attributes)
-                .map_err(|err| format!("create_window_surface: {err}"))?
-        };
-        let gl_context = not_current_gl_context
-            .make_current(&gl_surface)
-            .map_err(|err| format!("make_current: {err}"))?;
-        let _ = gl_surface.set_swap_interval(
-            &gl_context,
-            glutin::surface::SwapInterval::Wait(NonZeroU32::MIN),
-        );
-
-        Ok(Self {
-            window,
-            gl_context,
-            gl_display,
-            gl_surface,
-        })
+                .create_window_surface(gl_config, &surface_attributes)
+                .map_err(|err| format!("create_window_surface: {err}"))
+        }
     }
 
     fn window(&self) -> &Window {

@@ -138,6 +138,12 @@ unsafe extern "system" fn show_event(
     }
     crate::window_accent::on_window(hwnd.0 as isize);
     crate::classic_chrome::on_window(hwnd.0 as isize);
+    let mut class = [0u16; 64];
+    let n = unsafe { windows::Win32::UI::WindowsAndMessaging::GetClassNameW(hwnd, &mut class) };
+    if n > 0 {
+        let class = String::from_utf16_lossy(&class[..n as usize]);
+        crate::explorer_takeover::on_window_shown(hwnd, &class);
+    }
 }
 
 unsafe extern "system" fn foreground_event(

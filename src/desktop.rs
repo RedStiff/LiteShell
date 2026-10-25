@@ -205,7 +205,7 @@ fn reroute_folder_open(labels: &[crate::shell_ops::MenuLabel]) -> Vec<(u32, u32)
         .iter()
         .filter(|label| label.id != u32::MAX && label.id >= crate::shell_ops::SHELL_CMD_FIRST)
         .filter_map(|label| match label.text.as_str() {
-            "відкрити" | "open" => Some((label.id, CMD_OPEN)),
+            "відкрити" | "open" | "відкрити у файлах" | "open in files" => Some((label.id, CMD_OPEN)),
             "відкрити в новому вікні" | "open in new window" => Some((label.id, CMD_NEW_WINDOW)),
             _ => None,
         })
@@ -4762,7 +4762,10 @@ fn show_context_menu(
             }
         }
         // A folder icon: «Відкрити» / «… в новому вікні» go to Files, not to Explorer.
-        if hit.is_some_and(|item| item.path.is_dir()) && crate::files::own_folder_windows() {
+        let folder_like = hit.is_some_and(|item| {
+            item.path.is_dir() || item.path.to_string_lossy().eq_ignore_ascii_case(SHELL_THIS_PC)
+        });
+        if folder_like && crate::files::own_folder_windows() {
             reroute.extend(reroute_folder_open(&labels));
         }
         // One file (not a folder, program or namespace icon): LiteShell's picker.

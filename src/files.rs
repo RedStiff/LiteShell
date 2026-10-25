@@ -26,7 +26,8 @@ pub struct FileEntry {
     pub modified: Option<std::time::SystemTime>,
 }
 
-/// Top-level roots shown when the browser opens (Win+E).
+/// «Цей ПК» — what the browser opens with (Win+E): the drives (the known folders are the
+/// side panel's Quick access).
 pub fn roots() -> Vec<FileEntry> {
     let mut out = Vec::new();
     if !own_folder_windows() {
@@ -52,32 +53,10 @@ pub fn roots() -> Vec<FileEntry> {
             modified: None,
         });
     }
-    push_known(&mut out, loc::t("Робочий стіл", "Desktop"), &FOLDERID_Desktop);
-    push_known(
-        &mut out,
-        loc::t("Документи", "Documents"),
-        &FOLDERID_Documents,
-    );
-    push_known(
-        &mut out,
-        loc::t("Завантаження", "Downloads"),
-        &FOLDERID_Downloads,
-    );
-    push_known(
-        &mut out,
-        loc::t("Зображення", "Pictures"),
-        &FOLDERID_Pictures,
-    );
-    push_known(&mut out, loc::t("Музика", "Music"), &FOLDERID_Music);
-    push_known(&mut out, loc::t("Відео", "Videos"), &FOLDERID_Videos);
-    push_known(
-        &mut out,
-        loc::t("Профіль користувача", "User profile"),
-        &FOLDERID_Profile,
-    );
     out
 }
 
+#[allow(dead_code)]
 fn push_known(out: &mut Vec<FileEntry>, name: &str, id: &windows::core::GUID) {
     if let Some(path) = known_folders::known_folder(id) {
         out.push(FileEntry {
@@ -253,6 +232,7 @@ pub fn open_path(path: &Path) {
 }
 
 pub fn open_in_explorer(path: &Path) {
+    crate::explorer_takeover::allow_next();
     let s = path.to_string_lossy();
     if s.eq_ignore_ascii_case("shell:MyComputerFolder") {
         taskbar::open_explorer_home();
@@ -443,9 +423,55 @@ pub fn set_quick_access(list: &[PathBuf]) {
 
 /// A folder's name for the side panel: its last part, or the drive (`C:\`).
 pub fn display_name(path: &Path) -> String {
-    path.file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| path.to_string_lossy().into_owned())
+    static NAMES: std::sync::Mutex<Vec<(PathBuf, String)>> = std::sync::Mutex::new(Vec::new());
+    if let Some(name) = NAMES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|(p, _)| p == path)
+        .map(|(_, n)| n.clone())
+    {
+        return name;
+    }
+    // The shell's own name: «Робочий стіл», «Завантаження», «Локальний диск (C:)» — what
+    // Explorer shows (the folders' desktop.ini names, in the UI language).
+    let name = shell_display_name(path).unwrap_or_else(|| {
+        path.file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.to_string_lossy().into_owned())
+    });
+    let mut names = NAMES.lock().unwrap_or_else(|e| e.into_inner());
+    if names.len() > 512 {
+        names.clear();
+    }
+    names.push((path.to_path_buf(), name.clone()));
+    name
+}
+
+fn shell_display_name(path: &Path) -> Option<String> {
+    use windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES;
+    use windows::Win32::UI::Shell::{SHFILEINFOW, SHGFI_DISPLAYNAME, SHGetFileInfoW};
+    use windows::core::PCWSTR;
+    if is_shell_namespace(path) {
+        return None;
+    }
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let mut info = SHFILEINFOW::default();
+    let ok = unsafe {
+        SHGetFileInfoW(
+            PCWSTR(wide.as_ptr()),
+            FILE_FLAGS_AND_ATTRIBUTES(0),
+            Some(&mut info),
+            std::mem::size_of::<SHFILEINFOW>() as u32,
+            SHGFI_DISPLAYNAME,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    let len = info.szDisplayName.iter().position(|c| *c == 0).unwrap_or(info.szDisplayName.len());
+    let name = String::from_utf16_lossy(&info.szDisplayName[..len]);
+    (!name.is_empty()).then_some(name)
 }
 
 /// (free, total) bytes of the volume holding `path`.

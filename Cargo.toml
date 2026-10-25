@@ -58,6 +58,7 @@ windows = { version = "0.61", features = [
     "Win32_System_DataExchange",
     "Win32_System_Variant",
     "Win32_System_Diagnostics_Debug",
+    "Win32_System_Kernel",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_Environment",
     "Win32_System_IO",
@@ -85,6 +86,8 @@ windows = { version = "0.61", features = [
 
 [profile.release]
 lto = true
+# Line tables in the .pdb only (the exe does not change): crash backtraces with files and lines.
+debug = "line-tables-only"
 codegen-units = 1
 opt-level = 3
 

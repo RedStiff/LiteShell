@@ -23,6 +23,7 @@ mod explorer_factory;
 mod files;
 mod files_dragdrop;
 mod files_host;
+mod explorer_takeover;
 mod hidden_apps;
 mod hotkey;
 mod icons;
@@ -113,6 +114,10 @@ fn main() {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         }
         let path = args.get(at + 1).map(std::path::PathBuf::from);
+        // Started by Windows for a folder (the Directory verb) while Files runs: its window.
+        if files_host::forward(path.as_deref()) {
+            return;
+        }
         ui::run_files_host(path);
         return;
     }

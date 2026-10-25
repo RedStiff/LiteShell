@@ -65,6 +65,102 @@ pub fn open(folder: Option<&Path>) {
     spawn(folder);
 }
 
+/// Hand `folder` to a Files process already running; `false` when none runs (or it did
+/// not answer) — the caller becomes the Files process itself.
+pub fn forward(folder: Option<&Path>) -> bool {
+    let text = folder.map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+    unsafe {
+        let Ok(host) = FindWindowExW(Some(HWND_MESSAGE), None, CLASS, PCWSTR::null()) else {
+            return false;
+        };
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(host, Some(&mut pid));
+        let _ = AllowSetForegroundWindow(pid);
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        let data = COPYDATASTRUCT {
+            dwData: OPEN,
+            cbData: (wide.len() * 2) as u32,
+            lpData: wide.as_ptr() as *mut _,
+        };
+        let mut answer = 0usize;
+        let sent = SendMessageTimeoutW(
+            host,
+            WM_COPYDATA,
+            WPARAM(0),
+            LPARAM(&data as *const COPYDATASTRUCT as isize),
+            SMTO_ABORTIFHUNG,
+            ANSWER.as_millis() as u32,
+            Some(&mut answer),
+        );
+        sent.0 != 0 && answer == 1
+    }
+}
+
+/// Folders and drives opened by any program (`ShellExecute` of a folder, double-click in
+/// a file dialog's «open folder») go to Files while `on`: the default verb of `Directory`
+/// and `Drive` in HKCU runs `liteshell.exe --files "%1"`. Off: the keys go, Explorer's
+/// own verb is the default again.
+pub fn register_folder_handler(on: bool) {
+    use windows::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey,
+        RegCreateKeyExW, RegDeleteTreeW, RegSetValueExW,
+    };
+    const VERB: &str = "LiteShellFiles";
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let command = format!("\"{}\" --files \"%1\"", exe.display());
+    let set = |key: &str, name: Option<&str>, value: &str| unsafe {
+        let key_w: Vec<u16> = key.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut hkey = HKEY::default();
+        if RegCreateKeyExW(HKEY_CURRENT_USER, PCWSTR(key_w.as_ptr()), None, None, REG_OPTION_NON_VOLATILE, KEY_WRITE, None, &mut hkey, None).is_err() {
+            return false;
+        }
+        let name_w: Option<Vec<u16>> = name.map(|n| n.encode_utf16().chain(std::iter::once(0)).collect());
+        let data: Vec<u8> = value.encode_utf16().chain(std::iter::once(0)).flat_map(|u| u.to_le_bytes()).collect();
+        let ok = RegSetValueExW(
+            hkey,
+            name_w.as_ref().map_or(PCWSTR::null(), |n| PCWSTR(n.as_ptr())),
+            None,
+            REG_SZ,
+            Some(&data),
+        )
+        .is_ok();
+        let _ = RegCloseKey(hkey);
+        ok
+    };
+    for class in ["Directory", "Drive"] {
+        let shell = format!(r"Software\Classes\{class}\shell");
+        if on {
+            let ok = set(&shell, None, VERB)
+                && set(&format!(r"{shell}\{VERB}"), None, crate::loc::t("Відкрити у Файлах", "Open in Files"))
+                && set(&format!(r"{shell}\{VERB}\command"), None, &command);
+            logutil::info(&format!("files host: {class} default verb → LiteShell Files ok={ok}"));
+        } else {
+            unsafe {
+                let verb_w: Vec<u16> = format!(r"{shell}\{VERB}").encode_utf16().chain(std::iter::once(0)).collect();
+                let _ = RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(verb_w.as_ptr()));
+                // The default back to Explorer's own: the empty default value of `shell`.
+                let shell_w: Vec<u16> = shell.encode_utf16().chain(std::iter::once(0)).collect();
+                let mut hkey = HKEY::default();
+                if windows::Win32::System::Registry::RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(shell_w.as_ptr()), None, KEY_WRITE, &mut hkey).is_ok() {
+                    let _ = windows::Win32::System::Registry::RegDeleteValueW(hkey, PCWSTR::null());
+                    let _ = RegCloseKey(hkey);
+                }
+            }
+        }
+    }
+    // Explorer and file dialogs read the verbs anew.
+    unsafe {
+        windows::Win32::UI::Shell::SHChangeNotify(
+            windows::Win32::UI::Shell::SHCNE_ASSOCCHANGED,
+            windows::Win32::UI::Shell::SHCNF_IDLIST,
+            None,
+            None,
+        );
+    }
+}
+
 /// A Files process of its own (Ctrl+N: another window) at `folder`.
 pub fn spawn(folder: Option<&Path>) {
     let Ok(exe) = std::env::current_exe() else {

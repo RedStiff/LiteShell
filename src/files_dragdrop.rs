@@ -53,6 +53,9 @@ fn painting() -> isize {
     PAINTING.load(std::sync::atomic::Ordering::Relaxed)
 }
 static REGISTERED: Mutex<Vec<isize>> = Mutex::new(Vec::new());
+/// What Files itself is dragging now: none of it is a place to drop on (a folder onto itself
+/// — the shell's «the destination is a subfolder» box inside the drag loop).
+static DRAGGING: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 static REDRAW: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>> = std::sync::OnceLock::new();
 
 pub fn set_redraw(redraw: impl Fn() + Send + Sync + 'static) {
@@ -137,9 +140,11 @@ pub fn drag_out(hwnd: HWND, paths: &[PathBuf]) -> Option<DROPEFFECT> {
     let data = crate::shell_clipboard::data_object(paths)
         .map_err(|err| logutil::info(&format!("files dragdrop: data object failed: {err}")))
         .ok()?;
+    *DRAGGING.lock().unwrap_or_else(|e| e.into_inner()) = paths.to_vec();
     let result = unsafe {
         SHDoDragDrop(Some(hwnd), &data, None::<&IDropSource>, DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK)
     };
+    DRAGGING.lock().unwrap_or_else(|e| e.into_inner()).clear();
     match result {
         Ok(effect) => Some(effect),
         Err(err) => {
@@ -172,7 +177,9 @@ impl FilesDropTarget {
         unsafe {
             let _ = ScreenToClient(self.hwnd(), &mut client);
         }
-        let spot = spot_at(self.hwnd, client);
+        let spot = spot_at(self.hwnd, client).filter(|(path, _)| {
+            !DRAGGING.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|d| path.starts_with(d))
+        });
         let allowed = unsafe { *effect };
         let mut current = self.current.borrow_mut();
         if let Some(cur) = current.as_ref().filter(|c| c.spot == spot) {

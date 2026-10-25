@@ -55,7 +55,65 @@ pub fn install_panic_hook() {
             "Box<dyn Any>".to_string()
         };
         error(&format!("panic at {location}: {payload}"));
+        error(&format!("panic backtrace:
+{}", std::backtrace::Backtrace::force_capture()));
     }));
+    install_crash_logger();
+}
+
+/// Hardware faults (access violation, stack overflow, a fault inside a window procedure)
+/// kill the process without a panic: the first sight of one is logged with where it was
+/// and the stack, before Windows ends the process.
+fn install_crash_logger() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use windows::Win32::System::Diagnostics::Debug::{AddVectoredExceptionHandler, EXCEPTION_POINTERS};
+    static LOGGING: AtomicBool = AtomicBool::new(false);
+    unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
+        const CONTINUE_SEARCH: i32 = 0;
+        let record = unsafe { info.as_ref().and_then(|i| i.ExceptionRecord.as_ref()) };
+        let Some(record) = record else {
+            return CONTINUE_SEARCH;
+        };
+        let code = record.ExceptionCode.0 as u32;
+        // Faults only — not the exceptions programs throw and catch (C++, RPC, debug output).
+        let fatal = matches!(
+            code,
+            0xC000_0005 // access violation
+                | 0xC000_00FD // stack overflow
+                | 0xC000_001D // illegal instruction
+                | 0xC000_0094 // integer divide by zero
+                | 0xC000_0409 // fail fast
+                | 0xC000_041D // fault in a user callback
+                | 0xC000_0374 // heap corruption
+        );
+        if !fatal || LOGGING.swap(true, Ordering::SeqCst) {
+            return CONTINUE_SEARCH;
+        }
+        let module = unsafe { windows::Win32::System::LibraryLoader::GetModuleHandleW(None) }
+            .map(|h| h.0 as usize)
+            .unwrap_or(0);
+        let at = record.ExceptionAddress as usize;
+        let detail = if code == 0xC000_0005 && record.NumberParameters >= 2 {
+            let kind = match record.ExceptionInformation[0] { 0 => "read", 1 => "write", 8 => "execute", _ => "?" };
+            format!(" ({kind} of {:#x})", record.ExceptionInformation[1])
+        } else {
+            String::new()
+        };
+        error(&format!(
+            "crash: exception {code:#010x}{detail} at {at:#x} (exe+{:#x})",
+            at.wrapping_sub(module)
+        ));
+        // A stack overflow has no stack left for this.
+        if code != 0xC000_00FD {
+            error(&format!("crash backtrace:
+{}", std::backtrace::Backtrace::force_capture()));
+        }
+        LOGGING.store(false, Ordering::SeqCst);
+        CONTINUE_SEARCH
+    }
+    unsafe {
+        let _ = AddVectoredExceptionHandler(1, Some(handler));
+    }
 }
 
 pub fn info(message: &str) {
