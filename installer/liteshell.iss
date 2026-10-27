@@ -57,6 +57,7 @@ Source: "{#PkgDir}\install-liteshell.ps1"; DestDir: "{app}"; Flags: ignoreversio
 Source: "{#PkgDir}\uninstall-liteshell.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#PkgDir}\set-liteshell-shell.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#PkgDir}\restore-explorer-shell.ps1"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#PkgDir}\diag-browser.ps1"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\bin\{#MyAppExeName}"
@@ -74,4 +75,30 @@ Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -Fil
 function InitializeSetup(): Boolean;
 begin
   Result := True;
+end;
+
+procedure SHChangeNotify(wEventId: Integer; uFlags: Cardinal; dwItem1, dwItem2: Integer);
+  external 'SHChangeNotify@shell32.dll stdcall';
+
+{ Folders open in Explorer again: LiteShell's «Open in Files» default verb points at the exe
+  being removed — left behind, every folder fails to open. Only our own verb and default. }
+procedure RemoveFolderVerb(const ClassName: String);
+var
+  ShellKey, Value: String;
+begin
+  ShellKey := 'Software\Classes\' + ClassName + '\shell';
+  RegDeleteKeyIncludingSubkeys(HKCU, ShellKey + '\LiteShellFiles');
+  if RegQueryStringValue(HKCU, ShellKey, '', Value) and (Value = 'LiteShellFiles') then
+    RegDeleteValue(HKCU, ShellKey, '');
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  if CurUninstallStep = usUninstall then
+  begin
+    RemoveFolderVerb('Directory');
+    RemoveFolderVerb('Drive');
+    { SHCNE_ASSOCCHANGED, SHCNF_IDLIST }
+    SHChangeNotify($08000000, 0, 0, 0);
+  end;
 end;

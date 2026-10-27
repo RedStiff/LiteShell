@@ -63,7 +63,10 @@ liteshell.exe --files    (хост Files: свій winit-цикл, N вікон,
   «Відкрити за допомогою» (воно чекало бару, якого там нема).
 - **Теки інших програм (2026-10-25).** Поки `own_folder_windows` (Personalize → «Система» → «Теки»): дія за
   замовчуванням `Directory` і `Drive` у HKCU — `liteshell.exe --files "%1"` (`files_host::register_folder_handler`;
-  вимкнення ключі прибирає); такий `--files` при запущеному Files лише передає теку (`files_host::forward`).
+  вимкнення ключі прибирає; **видалення LiteShell теж** (2026-10-26) — деінсталятор Inno `[Code]
+  CurUninstallStepChanged`, `uninstall-liteshell.ps1` і `restore-explorer-shell.ps1` видаляють `shell\LiteShellFiles`
+  і значення за замовчуванням, лише якщо воно `LiteShellFiles`: інакше після видалення жодна тека не відкривалась);
+  такий `--files` при запущеному Files лише передає теку (`files_host::forward`).
   Вікна Explorer, які програми відкривають самі (`explorer /select,…`, спеціальні теки на кшталт Fonts), перехоплює
   шел (`explorer_takeover.rs`: хук показу вікна → `IShellWindows` → тека й один виділений файл → `Quit` → Files з
   виділеним файлом). Простори імен (Кошик, Панель керування), архів як тека і вікно, яке LiteShell відкрив сам

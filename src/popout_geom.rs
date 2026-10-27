@@ -29,11 +29,16 @@ pub enum FrameHit {
     TopRight,
     BottomLeft,
     BottomRight,
+    /// A window the user sizes: the minimise / maximise buttons left of close — the system's
+    /// own (`HTMINBUTTON` / `HTMAXBUTTON`), so hovering maximise shows the snap layouts.
+    Minimize,
+    Maximize,
 }
 
 /// Hit test of `(x, y)` — physical px from the window's top-left — in a `width`×`height`
 /// floating window at `scale`. Edges and corners size the window when `resizable`; the top
-/// band is the title bar except its right end, where the close button is.
+/// band is the title bar except its right end, where the close button is (and, when
+/// `resizable`, maximise and minimise left of it, a zone each).
 pub fn frame_hit(x: i32, y: i32, width: i32, height: i32, scale: f32, resizable: bool) -> FrameHit {
     if x < 0 || y < 0 || x >= width || y >= height {
         return FrameHit::Client;
@@ -73,7 +78,18 @@ pub fn frame_hit(x: i32, y: i32, width: i32, height: i32, scale: f32, resizable:
             return FrameHit::Bottom;
         }
     }
-    if y < px(CAPTION_DIP) && x < width - px(CLOSE_ZONE_DIP) {
+    if y < px(CAPTION_DIP) {
+        let zone = px(CLOSE_ZONE_DIP);
+        let from_right = width - x;
+        if from_right <= zone {
+            return FrameHit::Client;
+        }
+        if resizable && from_right <= 2 * zone {
+            return FrameHit::Maximize;
+        }
+        if resizable && from_right <= 3 * zone {
+            return FrameHit::Minimize;
+        }
         return FrameHit::Caption;
     }
     FrameHit::Client
@@ -147,11 +163,17 @@ mod tests {
 
     #[test]
     fn whole_top_band_is_caption_except_close() {
-        for x in [10, 20, 200, 400, W - 49] {
+        for x in [10, 20, 200, 300, W - 145] {
             for y in [8, 24, 47] {
                 assert_eq!(frame_hit(x, y, W, H, 1.0, true), FrameHit::Caption, "{x},{y}");
             }
         }
+        // A resizable window: maximise and minimise left of close; a fixed one has none.
+        assert_eq!(frame_hit(W - 49, 24, W, H, 1.0, true), FrameHit::Maximize);
+        assert_eq!(frame_hit(W - 96, 24, W, H, 1.0, true), FrameHit::Maximize);
+        assert_eq!(frame_hit(W - 97, 24, W, H, 1.0, true), FrameHit::Minimize);
+        assert_eq!(frame_hit(W - 144, 24, W, H, 1.0, true), FrameHit::Minimize);
+        assert_eq!(frame_hit(W - 49, 24, W, H, 1.0, false), FrameHit::Caption);
         // The close button zone and everything below the band stay with egui.
         assert_eq!(frame_hit(W - 24, 24, W, H, 1.0, true), FrameHit::Client);
         assert_eq!(frame_hit(W - 47, 10, W, H, 1.0, true), FrameHit::Client);
@@ -193,6 +215,7 @@ mod tests {
         assert_eq!(frame_hit(300, 70, 810, 1230, 1.5, true), FrameHit::Caption);
         assert_eq!(frame_hit(300, 72, 810, 1230, 1.5, true), FrameHit::Client);
         assert_eq!(frame_hit(810 - 70, 30, 810, 1230, 1.5, true), FrameHit::Client);
+        assert_eq!(frame_hit(810 - 73, 30, 810, 1230, 1.5, true), FrameHit::Maximize);
         assert_eq!(frame_hit(8, 600, 810, 1230, 1.5, true), FrameHit::Left);
         assert_eq!(frame_hit(9, 600, 810, 1230, 1.5, true), FrameHit::Client);
     }

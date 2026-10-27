@@ -38,7 +38,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetClientRect, GetCursorPos, GetForegroundWindow, GetWindowLongW, GetWindowRect,
     GetWindowThreadProcessId, SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongPtrW,
     SetWindowLongW, SetWindowPos, WindowFromPoint, ASFW_ANY, GA_ROOT, GWL_EXSTYLE, GWLP_WNDPROC, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT,
-    HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HTTRANSPARENT,
+    HTCAPTION, HTCLIENT, HTMAXBUTTON, HTMINBUTTON, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HTTRANSPARENT,
     HWND_TOPMOST, LWA_ALPHA, SWP_NOACTIVATE, SWP_NOREDRAW, SWP_SHOWWINDOW, WM_ENTERSIZEMOVE,
     WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_NCACTIVATE, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCPAINT,
     WM_NCRBUTTONDOWN, WM_NCRBUTTONUP, WS_EX_LAYERED, WNDPROC,
@@ -105,6 +105,11 @@ const FILES_WIDTH_DIP: f32 = 560.0;
 const FILES_HEIGHT_DIP: f32 = 640.0;
 /// «У Explorer» row under the Files list.
 const FILES_FOOTER_DIP: f32 = 52.0;
+/// The preview pane's width (Alt+P).
+const FILES_PREVIEW_DIP: f32 = 300.0;
+/// A table column the user sizes: from, to (DIP).
+const COLUMN_MIN_DIP: f32 = 48.0;
+const COLUMN_MAX_DIP: f32 = 480.0;
 const BATTERY_LOW_PERCENT: u8 = 15;
 const BT_WIDTH_DIP: f32 = 340.0;
 const BT_HEIGHT_DIP: f32 = 440.0;
@@ -691,11 +696,17 @@ enum BarCmd {
     FilesRoots,
     /// The filter box's text: the rows of the folder whose names contain it.
     FilesFilter(String),
+    /// Enter in the filter field: look in the subfolders too.
+    FilesSearch(String),
     FilesNewFolder,
     /// A row dragged out: a shell drag of the selection (with that row).
     FilesDragOut(usize),
-    /// A folder in a Files window of its own (middle click).
+    /// A folder in a Files window of its own.
     FilesNewWindow(std::path::PathBuf),
+    /// Tabs: activate, close, a new one (at a folder, `None` = «Цей ПК»).
+    FilesTab(usize),
+    FilesTabClose(usize),
+    FilesTabNew(Option<std::path::PathBuf>),
     FilesUndo,
     FilesView(crate::files::ViewOptions),
     FilesOpenExplorer,
@@ -805,6 +816,30 @@ pub fn run_files_host(path: Option<PathBuf>) {
         logutil::error(&format!("files host: event loop exited: {err}"));
     }
     logutil::info("files host: exit");
+    // Done: the windows are gone, the sizes saved. The process ends here, without the
+    // teardown after `main` (DLL detach — on another PC's GL driver it spun for good and the
+    // closed Files window hung «not responding»).
+    files_host_terminate();
+}
+
+/// End the Files process at once.
+fn files_host_terminate() {
+    unsafe {
+        let _ = windows::Win32::System::Threading::TerminateProcess(
+            windows::Win32::System::Threading::GetCurrentProcess(),
+            0,
+        );
+    }
+}
+
+/// The last Files window closed: whatever stalls the way out (a GL driver, a COM call), the
+/// process is gone in a few seconds.
+fn arm_files_exit_watchdog() {
+    let _ = std::thread::Builder::new().name("liteshell-files-exit".into()).spawn(|| {
+        std::thread::sleep(Duration::from_secs(3));
+        logutil::error("files host: exit stalled 3 s — terminated");
+        files_host_terminate();
+    });
 }
 
 pub fn run(groups: Vec<StartGroup>) {
@@ -959,6 +994,26 @@ pub(crate) struct GlowSurface {
     painted: bool,
     /// `destroy` ran (GL objects freed).
     destroyed: bool,
+    /// For a fresh egui context (`reset_egui`): its repaint callback wakes the loop.
+    proxy: EventLoopProxy<UserEvent>,
+}
+
+/// An egui context on `gl` for the window `source`: LiteShell's fonts and style, repaints
+/// asked through `proxy`.
+fn new_egui(
+    event_loop: &ActiveEventLoop,
+    gl: &Arc<glow::Context>,
+    proxy: EventLoopProxy<UserEvent>,
+    source: WindowId,
+) -> egui_glow::EguiGlow {
+    let egui_glow = egui_glow::EguiGlow::new(event_loop, Arc::clone(gl), None, None, true);
+    chrome::apply(&egui_glow.egui_ctx);
+    egui_glow.egui_ctx.set_request_repaint_callback(move |info| {
+        if info.delay.is_zero() {
+            let _ = proxy.send_event(UserEvent::RequestRedraw(Some(source)));
+        }
+    });
+    egui_glow
 }
 
 impl GlowSurface {
@@ -977,16 +1032,19 @@ impl GlowSurface {
                 gl_window.get_proc_address(&cstr)
             })
         });
-        let egui_glow = egui_glow::EguiGlow::new(event_loop, Arc::clone(&gl), None, None, true);
-        chrome::apply(&egui_glow.egui_ctx);
-        let source = gl_window.window().id();
-        egui_glow
-            .egui_ctx
-            .set_request_repaint_callback(move |info| {
-                if info.delay.is_zero() {
-                    let _ = proxy.send_event(UserEvent::RequestRedraw(Some(source)));
-                }
-            });
+        static RENDERER_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !RENDERER_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            use glow::HasContext as _;
+            let (vendor, renderer, version) = unsafe {
+                (
+                    gl.get_parameter_string(glow::VENDOR),
+                    gl.get_parameter_string(glow::RENDERER),
+                    gl.get_parameter_string(glow::VERSION),
+                )
+            };
+            logutil::info(&format!("ui GL: {vendor} / {renderer} / {version}"));
+        }
+        let egui_glow = new_egui(event_loop, &gl, proxy.clone(), gl_window.window().id());
         Ok(Self {
             gl_window,
             gl,
@@ -999,7 +1057,20 @@ impl GlowSurface {
             transparent,
             painted: false,
             destroyed: false,
+            proxy,
         })
+    }
+
+    /// A hidden flyout gives its egui context back: the font atlas (CPU image + GL texture,
+    /// a few MB each, one per context — egui shares none), the painter's buffers and the
+    /// memory of its widgets. The next showing builds them again in a frame.
+    fn reset_egui(&mut self, event_loop: &ActiveEventLoop) -> [usize; 2] {
+        let atlas = self.egui_glow.egui_ctx.fonts(|f| f.font_image_size());
+        let _ = self.make_current();
+        self.egui_glow.destroy();
+        self.egui_glow = new_egui(event_loop, &self.gl, self.proxy.clone(), self.window_id());
+        self.painted = false;
+        atlas
     }
 
     pub(crate) fn window(&self) -> &Window {
@@ -1047,6 +1118,10 @@ impl GlowSurface {
         };
         let window = self.window();
         if self.user_sized {
+            // Maximised or minimised, the system owns the size.
+            if window.is_maximized() || window.is_minimized() == Some(true) {
+                return;
+            }
             // A drag of the user owns the size until the system size / move loop ends.
             if !FREE_SIZEMOVE.load(AtomicOrdering::Relaxed) && window.inner_size() != size {
                 let _ = window.request_inner_size(size);
@@ -1191,8 +1266,17 @@ struct ShellApp {
     files_unfiltered: Vec<crate::files::FileEntry>,
     /// What Ctrl+Z takes back, latest last.
     files_undo: Vec<crate::files::Undo>,
+    /// Enter in the filter field: a search through the subfolders (`files::search`), its
+    /// rows the list while it lasts.
+    files_search: Option<crate::files::Search>,
+    /// What Ctrl+Z took back, for Ctrl+Y (a new action clears it).
+    files_redo: Vec<crate::files::Undo>,
     /// The Files process's other windows (`FilesSlot`).
     files_others: Vec<FilesSlot>,
+    /// The active window's other tabs (in order, the active tab left out) and the active
+    /// tab's place among them.
+    files_tabs: Vec<FilesSlot>,
+    files_tab_at: usize,
     /// Type-ahead: the letters typed in the list and when the last one came.
     files_typed: (String, Instant),
     /// `redraw_popout` nesting (a paint's command repainting at once).
@@ -1257,7 +1341,8 @@ struct ShellApp {
     update_win: Option<PopoutWin>,
     update_state: UpdateState,
     bar: Option<GlowSurface>,
-    textures: HashMap<String, TextureHandle>,
+    /// Start's app icons (`icon_atlas.rs`: a few textures, not one per icon).
+    textures: crate::icon_atlas::IconAtlas,
     query: String,
     selected: usize,
     focus_search: bool,
@@ -1275,6 +1360,9 @@ struct ShellApp {
     task_nav: Option<usize>,
     create_failed: bool,
     dismiss_retries: u8,
+    /// The next timer tick (clock, layout, polls) — fixed once set: events in between do
+    /// not push it back.
+    tick_at: std::cell::Cell<Option<Instant>>,
     /// Tools launch pending its foreground re-check (`LAUNCH_DISMISS_MS`).
     launch_dismiss_at: Option<Instant>,
     /// Last run of `tick_foreground`.
@@ -1409,7 +1497,11 @@ impl ShellApp {
             files_filter: String::new(),
             files_unfiltered: Vec::new(),
             files_undo: Vec::new(),
+            files_search: None,
+            files_redo: Vec::new(),
             files_others: Vec::new(),
+            files_tabs: Vec::new(),
+            files_tab_at: 0,
             files_typed: (String::new(), Instant::now()),
             redraw_depth: 0,
             files_last_event: Instant::now(),
@@ -1462,7 +1554,7 @@ impl ShellApp {
             popout_sizes: popout_geom::load(),
             popout_sizes_dirty: false,
             bar: None,
-            textures: HashMap::new(),
+            textures: crate::icon_atlas::IconAtlas::default(),
             query: String::new(),
             selected: 0,
             focus_search: true,
@@ -1475,6 +1567,7 @@ impl ShellApp {
             task_nav: None,
             create_failed: false,
             dismiss_retries: 0,
+            tick_at: std::cell::Cell::new(None),
             launch_dismiss_at: None,
             fg_poll_at: Instant::now(),
             accent_sweep_at: Instant::now(),
@@ -1843,7 +1936,7 @@ impl ShellApp {
             // alpha of their background only — the content stays opaque (needs the alpha GL
             // config of `GlutinWindowContext`).
             .with_transparent(resize_limits.is_some());
-        if free {
+        if free && resize_limits.is_none() {
             // Its title bar is a real one to the system (M1) — but never maximise / snap.
             attrs = attrs.with_enabled_buttons(WindowButtons::CLOSE);
         }
@@ -1863,6 +1956,13 @@ impl ShellApp {
                         install_frameless_wnd_proc(hwnd);
                         if free {
                             register_free_popout(hwnd, resize_limits.is_some());
+                        }
+                        if resize_limits.is_some() {
+                            // `floating_header` draws minimise / maximise for this window.
+                            surface
+                                .egui_glow
+                                .egui_ctx
+                                .data_mut(|d| d.insert_temp(Id::new(APP_HWND_KEY), hwnd.0 as isize));
                         }
                         logutil::info(&format!("ui {title} hwnd={:?}", hwnd.0));
                     }
@@ -1905,9 +2005,7 @@ impl ShellApp {
                 if self.textures.contains_key(&key) {
                     continue;
                 }
-                if let Some(texture) = load_icon_texture(&ctx, item) {
-                    self.textures.insert(key, texture);
-                } else {
+                if !load_icon_into(&ctx, &mut self.textures, key, item) {
                     pending.push(item.clone());
                 }
             }
@@ -1963,8 +2061,8 @@ impl ShellApp {
             return;
         };
         let ctx = start.surface.egui_glow.egui_ctx.clone();
-        if let Some(texture) = icons::load_texture(&ctx, &key, &rgba, px) {
-            self.textures.insert(key, texture);
+        let px = px.max(0) as usize;
+        if self.textures.insert(&ctx, key, &rgba, px, px) {
             if self.popout_visible(PopoutId::Start) {
                 if let Some(pop) = self.popout(PopoutId::Start) {
                     pop.surface.window().request_redraw();
@@ -2988,10 +3086,13 @@ impl ShellApp {
         let Some(pop) = self.popout_mut(id) else {
             return;
         };
+        // Minimised, the window is the system's little placeholder (129 × 28) — taken as
+        // the window's size it came back that small.
         if !pop.visible
             || size.width == 0
             || size.height == 0
             || pop.surface.locked_size == Some(size)
+            || pop.surface.window().is_minimized() == Some(true)
         {
             return;
         }
@@ -3005,6 +3106,10 @@ impl ShellApp {
         }
         pop.width_dip = width;
         pop.height_dip = height;
+        // Maximised is not the window's own size — it restores to the one saved before.
+        if pop.surface.window().is_maximized() {
+            return;
+        }
         let saved = Some([width, height]);
         match id {
             PopoutId::Files => self.popout_sizes.files_size = saved,
@@ -3068,8 +3173,8 @@ impl ShellApp {
         if unsafe { GetWindowRect(hwnd, &mut rc) }.is_err() {
             return;
         }
-        // Parked off-screen while `present_popout` paints the first frame.
-        if rc.left <= -30_000 || rc.top <= -30_000 {
+        // Parked off-screen while `present_popout` paints the first frame; minimised.
+        if rc.left <= -30_000 || rc.top <= -30_000 || pop.surface.window().is_minimized() == Some(true) {
             return;
         }
         let pos = PhysicalPosition::new(rc.left, rc.top);
@@ -3078,6 +3183,13 @@ impl ShellApp {
         }
         pop.surface.locked_pos = Some(pos);
         pop.placed = true;
+        // A snap layout, Win+← / →, maximise move and size the window at once, and `Moved`
+        // comes before `Resized`: the relock below must keep the size the system gave, not
+        // put the old one back (it did — the window went to the corner at its old size).
+        let given = pop.app_window.then(|| pop.surface.window().inner_size());
+        if let Some(size) = given {
+            self.adopt_user_resize(id, size);
+        }
         // Another monitor may have another scale.
         let _ = self.lock_popout_geom(id);
     }
@@ -3870,6 +3982,19 @@ impl ShellApp {
         }
     }
 
+    /// `cwd` keeps `view`'s table / icons and size, and the sort — `files::folder_view`.
+    fn files_remember_view(&self, cwd: &std::path::Path, view: crate::files::ViewOptions) {
+        crate::files::remember_folder_view(
+            cwd,
+            crate::files::FolderView {
+                mode: view.mode,
+                icon_px: view.icon_px,
+                sort: self.files_sort.0,
+                descending: self.files_sort.1,
+            },
+        );
+    }
+
     fn files_enter(&mut self, path: std::path::PathBuf, event_loop: &ActiveEventLoop) {
         if crate::files::is_shell_namespace(&path) {
             // Drive / Recycle namespace — thin Explorer until IShellFolder enum lands (E5).
@@ -3877,6 +4002,16 @@ impl ShellApp {
             return;
         }
         let view = crate::files::view_options();
+        self.files_search = None;
+        // A folder with a view of its own comes back sorted as it was left.
+        if self.files_cwd.as_deref() != Some(path.as_path()) {
+            if let Some(own) = crate::files::folder_view(&path) {
+                self.files_sort = (own.sort, own.descending);
+            } else if crate::files::is_recent_folder(&path) {
+                // Recent reads newest first.
+                self.files_sort = (crate::files::SortKey::Modified, true);
+            }
+        }
         match crate::files::list_dir_with(&path, view.show_hidden) {
             Ok(mut entries) => {
                 crate::files::sort_entries(&mut entries, self.files_sort.0, self.files_sort.1);
@@ -4050,7 +4185,7 @@ impl ShellApp {
                             ),
                             None => crate::files::Undo::Created(made),
                         };
-                        self.files_undo.push(undo);
+                        self.files_push_undo(undo);
                     }
                     self.files_reload(event_loop);
                 }
@@ -4062,6 +4197,10 @@ impl ShellApp {
                     crate::desktop::delete_items(owner, &paths, permanent, true);
                     self.files_reload(event_loop);
                 }
+                return;
+            }
+            FilesSel::Rename if self.files_selected.len() > 1 && self.files_cwd.is_some() => {
+                self.files_rename_batch(event_loop);
                 return;
             }
             FilesSel::Rename => {
@@ -4145,8 +4284,55 @@ impl ShellApp {
                 self.files_new_window(self.files_cwd.clone(), event_loop);
                 return true;
             }
+            (_, Some(KeyCode::KeyP)) if alt => {
+                let mut view = crate::files::view_options();
+                view.preview = !view.preview;
+                crate::files::set_view_options(view);
+                self.redraw_popout(PopoutId::Files, event_loop);
+                return true;
+            }
+            (_, Some(KeyCode::KeyT)) if ctrl => {
+                self.files_tab_new(self.files_cwd.clone(), event_loop);
+                return true;
+            }
+            (_, Some(KeyCode::KeyW)) if ctrl => {
+                self.files_tab_close(self.files_tab_at, event_loop);
+                return true;
+            }
+            (WKey::Named(NamedKey::Tab), _) if ctrl => {
+                let total = self.files_tabs.len() + 1;
+                let next = if shift { (self.files_tab_at + total - 1) % total } else { (self.files_tab_at + 1) % total };
+                self.files_tab_activate(next, event_loop);
+                return true;
+            }
             (_, Some(KeyCode::KeyZ)) if ctrl => {
                 self.files_undo(event_loop);
+                return true;
+            }
+            (_, Some(KeyCode::KeyY)) if ctrl => {
+                self.files_redo(event_loop);
+                return true;
+            }
+            // Ctrl+Shift+C: the selected paths as text, one a line (quoted, as Explorer).
+            (_, Some(KeyCode::KeyC)) if ctrl && shift => {
+                let paths = self.files_selected_paths();
+                let list = if paths.is_empty() { self.files_cwd.iter().cloned().collect() } else { paths };
+                let text: Vec<String> = list.iter().map(|p| format!("\"{}\"", p.display())).collect();
+                if !text.is_empty() {
+                    crate::clip_history::set_text(&text.join("\r\n"));
+                }
+                return true;
+            }
+            // Shift+F10 / the Menu key: the shell menu of the selection (of the folder when
+            // nothing is selected).
+            (WKey::Named(NamedKey::F10), _) if shift => {
+                let paths = self.files_selected_paths();
+                self.files_shell_menu(paths, event_loop);
+                return true;
+            }
+            (WKey::Named(NamedKey::ContextMenu), _) => {
+                let paths = self.files_selected_paths();
+                self.files_shell_menu(paths, event_loop);
                 return true;
             }
             (_, Some(KeyCode::KeyF)) if ctrl => {
@@ -4250,6 +4436,10 @@ impl ShellApp {
             Pick::Nothing => {}
             Pick::Done | Pick::Refresh => self.files_reload(event_loop),
             Pick::Paste => self.files_selection_cmd(FilesSel::Paste, event_loop),
+            // «Перейменувати» on one of several selected: all of them.
+            Pick::Rename(path) if self.files_selected.len() > 1 && self.files_selected_paths().contains(&path) => {
+                self.files_rename_batch(event_loop)
+            }
             Pick::Rename(path) => self.files_rename(path, event_loop),
             Pick::NewFolder => self.files_new_folder(event_loop),
             Pick::Enter(path) => self.files_enter(path, event_loop),
@@ -4261,15 +4451,71 @@ impl ShellApp {
     fn files_rename(&mut self, path: std::path::PathBuf, event_loop: &ActiveEventLoop) {
         let owner = self.popout(PopoutId::Files).and_then(PopoutWin::hwnd);
         if let Some(renamed) = crate::shell_ops::rename_path(owner, &path) {
-            self.files_undo.push(crate::files::Undo::Renamed { from: path, to: renamed.clone() });
+            self.files_push_undo(crate::files::Undo::Renamed { from: path, to: renamed.clone() });
             self.files_reload(event_loop);
             self.files_select_path(&renamed);
         }
     }
 
+    /// Several selected: one name for all, numbered (Explorer's batch rename) — asked in
+    /// the rename window, as one item is; one Ctrl+Z puts every name back.
+    fn files_rename_batch(&mut self, event_loop: &ActiveEventLoop) {
+        let mut picked: Vec<usize> = self.files_selected.clone();
+        picked.sort_unstable();
+        let paths: Vec<std::path::PathBuf> =
+            picked.iter().filter_map(|i| self.files_entries.get(*i)).map(|e| e.path.clone()).collect();
+        let Some(first) = paths.first() else {
+            return;
+        };
+        let owner = self.popout(PopoutId::Files).and_then(PopoutWin::hwnd);
+        let default = if first.is_dir() {
+            first.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+        } else {
+            first.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+        };
+        let prompt = loc::owned(
+            format!("Нове ім'я для {} елементів («#» — номер, інакше «ім'я (1)», «ім'я (2)»…):", paths.len()),
+            format!("New name for {} items («#» is the number, else «name (1)», «name (2)»…):", paths.len()),
+        );
+        let Some(pattern) = crate::shell_ops::prompt_text_owned(owner, &prompt, loc::t("Перейменувати", "Rename"), &default) else {
+            return;
+        };
+        let result = crate::files::batch_targets(&pattern, &paths)
+            .and_then(|targets| crate::files::batch_rename(&paths, &targets).map(|done| (targets, done)));
+        match result {
+            Ok((targets, done)) => {
+                logutil::info(&format!("files: batch rename {} items", done.len()));
+                if !done.is_empty() {
+                    self.files_push_undo(crate::files::Undo::Moved(done));
+                }
+                self.files_reload(event_loop);
+                // The renamed items stay selected.
+                self.files_selected = self
+                    .files_entries
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, e)| targets.contains(&e.path))
+                    .map(|(i, _)| i)
+                    .collect();
+                self.files_focus = self.files_selected.first().copied();
+                self.redraw_popout(PopoutId::Files, event_loop);
+            }
+            Err(why) => crate::shell_ops::info_owned(owner, &why, loc::t("Перейменувати", "Rename")),
+        }
+    }
+
+    /// A window: its surface, its tabs and its active tab's state.
     fn files_swap(&mut self, slot: &mut FilesSlot) {
         use std::mem::swap;
         swap(&mut self.files, &mut slot.win);
+        swap(&mut self.files_tabs, &mut slot.tabs);
+        swap(&mut self.files_tab_at, &mut slot.tab_at);
+        self.files_swap_state(slot);
+    }
+
+    /// A tab: the folder, its rows, selection, history, filter, undo.
+    fn files_swap_state(&mut self, slot: &mut FilesSlot) {
+        use std::mem::swap;
         swap(&mut self.files_cwd, &mut slot.cwd);
         swap(&mut self.files_entries, &mut slot.entries);
         swap(&mut self.files_selected, &mut slot.selected);
@@ -4282,8 +4528,75 @@ impl ShellApp {
         swap(&mut self.files_filter, &mut slot.filter);
         swap(&mut self.files_unfiltered, &mut slot.unfiltered);
         swap(&mut self.files_undo, &mut slot.undo);
+        swap(&mut self.files_redo, &mut slot.redo);
         swap(&mut self.files_focus_address, &mut slot.focus_address);
         swap(&mut self.files_focus_filter, &mut slot.focus_filter);
+    }
+
+    /// Tab `k` (in the strip's order) becomes the active one.
+    fn files_tab_activate(&mut self, k: usize, event_loop: &ActiveEventLoop) {
+        let total = self.files_tabs.len() + 1;
+        if k >= total || k == self.files_tab_at {
+            return;
+        }
+        let mut current = FilesSlot::default();
+        self.files_swap_state(&mut current);
+        self.files_tabs.insert(self.files_tab_at, current);
+        let mut next = self.files_tabs.remove(k);
+        self.files_swap_state(&mut next);
+        self.files_tab_at = k;
+        self.files_track(self.files_cwd.clone().as_deref());
+        self.redraw_popout(PopoutId::Files, event_loop);
+    }
+
+    /// Ctrl+T, a middle click on a folder: a tab right of the active one, at `folder`
+    /// («Цей ПК» for `None`).
+    fn files_tab_new(&mut self, folder: Option<std::path::PathBuf>, event_loop: &ActiveEventLoop) {
+        let at = self.files_tab_at;
+        self.files_tabs.insert(at, FilesSlot::default());
+        // The new blank state sits right after the active tab.
+        let mut current = FilesSlot::default();
+        self.files_swap_state(&mut current);
+        // `current` (the old active tab) goes before the new one.
+        self.files_tabs[at] = current;
+        self.files_tab_at = at + 1;
+        self.files_entries = crate::files::roots();
+        self.files_track(None);
+        match folder.filter(|f| !f.as_os_str().is_empty()) {
+            Some(folder) => self.files_enter_at(folder, event_loop),
+            None => self.redraw_popout(PopoutId::Files, event_loop),
+        }
+    }
+
+    /// Ctrl+W, a tab's ✕: the last tab closes the window.
+    fn files_tab_close(&mut self, k: usize, event_loop: &ActiveEventLoop) {
+        let total = self.files_tabs.len() + 1;
+        if k >= total {
+            return;
+        }
+        if total == 1 {
+            self.hide_popout(PopoutId::Files, event_loop);
+            return;
+        }
+        if k == self.files_tab_at {
+            // The neighbour on the right (the left one for the last tab) takes over.
+            let next = if k + 1 < total { k + 1 } else { k - 1 };
+            self.files_tab_activate(next, event_loop);
+        }
+        let at = self.files_tab_at;
+        let index = if k < at { k } else { k - 1 };
+        self.files_tabs.remove(index);
+        if k < at {
+            self.files_tab_at -= 1;
+        }
+        self.redraw_popout(PopoutId::Files, event_loop);
+    }
+
+    /// The strip's titles, in order, and which one is active.
+    fn files_tab_titles(&self) -> (Vec<String>, usize) {
+        let mut titles: Vec<String> = self.files_tabs.iter().map(|t| files_place_name(&t.cwd)).collect();
+        titles.insert(self.files_tab_at.min(titles.len()), files_place_name(&self.files_cwd));
+        (titles, self.files_tab_at)
     }
 
     /// Make the Files window `window_id` the active one (an event of it is coming).
@@ -4484,9 +4797,47 @@ impl ShellApp {
         self.redraw_popout(PopoutId::Files, event_loop);
     }
 
+    /// Enter in the filter field: the folder and its subfolders searched (in the
+    /// background); the list shows what is found as it comes.
+    fn files_start_search(&mut self, text: String, event_loop: &ActiveEventLoop) {
+        let Some(cwd) = self.files_cwd.clone() else {
+            return;
+        };
+        if text.trim().is_empty() {
+            return;
+        }
+        let proxy = self.proxy.clone();
+        let view = crate::files::view_options();
+        self.files_filter = text.clone();
+        self.files_search = Some(crate::files::search(&cwd, &text, view.show_hidden, move || {
+            let _ = proxy.send_event(UserEvent::FilesRedraw);
+        }));
+        self.files_entries.clear();
+        self.files_selected.clear();
+        self.files_anchor = None;
+        self.files_focus = None;
+        self.redraw_popout(PopoutId::Files, event_loop);
+    }
+
+    /// The rows a running search found so far become the list.
+    fn files_sync_search(&mut self) {
+        let Some(search) = self.files_search.as_ref() else {
+            return;
+        };
+        let found = search.found.lock().unwrap_or_else(|e| e.into_inner());
+        if found.len() != self.files_entries.len() {
+            self.files_entries = found.clone();
+            crate::files::sort_entries(&mut self.files_entries, self.files_sort.0, self.files_sort.1);
+        }
+    }
+
     fn files_set_filter(&mut self, text: String, event_loop: &ActiveEventLoop) {
         if self.files_cwd.is_none() || text == self.files_filter {
             return;
+        }
+        // Typing again: back to the folder's own rows.
+        if self.files_search.take().is_some() {
+            self.files_entries = self.files_unfiltered.clone();
         }
         self.files_filter = text;
         self.files_entries = crate::files::filter_entries(&self.files_unfiltered, &self.files_filter);
@@ -4511,7 +4862,7 @@ impl ShellApp {
         let owner = self.popout(PopoutId::Files).and_then(PopoutWin::hwnd);
         let made = crate::shell_ops::rename_path(owner, &path).unwrap_or(path);
         logutil::info(&format!("files: new folder {}", made.display()));
-        self.files_undo.push(crate::files::Undo::Created(vec![made.clone()]));
+        self.files_push_undo(crate::files::Undo::Created(vec![made.clone()]));
         self.files_filter.clear();
         self.files_enter(cwd, event_loop);
         self.files_select_path(&made);
@@ -4561,10 +4912,44 @@ impl ShellApp {
 
     /// Ctrl+Z: the last rename / new folder / paste taken back (a delete is in the Recycle
     /// Bin — restore it there).
+    /// A new action: Ctrl+Z can take it back; what Ctrl+Y could redo is gone.
+    fn files_push_undo(&mut self, undo: crate::files::Undo) {
+        self.files_redo.clear();
+        self.files_undo.push(undo);
+    }
+
+    /// Ctrl+Y: the last thing Ctrl+Z took back, done again (renames and moves; what went to
+    /// the Recycle Bin is not brought back out of it).
+    fn files_redo(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(step) = self.files_redo.pop() else {
+            return;
+        };
+        let done = crate::files::undo_moves(&step);
+        logutil::info(&format!("files: redo {step:?} ok={}", done.is_some()));
+        if let Some(back) = done {
+            self.files_undo.push(back);
+        }
+        self.files_reload(event_loop);
+    }
+
     fn files_undo(&mut self, event_loop: &ActiveEventLoop) {
         let Some(last) = self.files_undo.pop() else {
             return;
         };
+        // Renames and moves: taken back, and Ctrl+Y can do them again.
+        if !matches!(last, crate::files::Undo::Created(_)) {
+            let back = crate::files::undo_moves(&last);
+            logutil::info(&format!("files: undo {last:?} ok={}", back.is_some()));
+            if let Some(back) = back {
+                self.files_redo.push(back);
+            }
+            self.files_reload(event_loop);
+            if let crate::files::Undo::Renamed { from, .. } = &last {
+                let from = from.clone();
+                self.files_select_path(&from);
+            }
+            return;
+        }
         let owner = self.popout(PopoutId::Files).and_then(PopoutWin::hwnd);
         let done = match &last {
             crate::files::Undo::Renamed { from, to } => {
@@ -4597,8 +4982,14 @@ impl ShellApp {
         let Some(cwd) = self.files_cwd.clone() else {
             return;
         };
-        match cwd.parent().filter(|parent| !parent.as_os_str().is_empty()) {
-            Some(parent) => self.files_enter(parent.to_path_buf(), event_loop),
+        // A share's root (`\\server\share\`) goes up to the server's list of shares.
+        let up = cwd
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .map(std::path::Path::to_path_buf)
+            .or_else(|| crate::files::server_of_share(&cwd));
+        match up {
+            Some(parent) => self.files_enter(parent, event_loop),
             None => {
                 self.files_record(None);
                 self.files_cwd = None;
@@ -5200,17 +5591,23 @@ impl ShellApp {
         // The Files host lives for its Files windows: one closed, the next becomes active;
         // the last one closed ends the process.
         if self.files_host && id == PopoutId::Files {
+            // Gone from the screen at once, whatever the rest takes.
+            if let Some(pop) = self.popout(PopoutId::Files) {
+                pop.surface.window().set_visible(false);
+            }
             if let Some(mut slot) = self.files_others.pop() {
                 self.files_track(None);
                 self.save_popout_sizes();
                 self.files_swap(&mut slot);
                 if let Some(mut closed) = slot.win.take() {
+                    logutil::info("files host: window closing — GL objects");
                     closed.surface.destroy();
                 }
                 logutil::info(&format!("files host: window closed, {} left", self.files_others.len() + 1));
                 return;
             }
             logutil::info("files host: window closed — exit");
+            arm_files_exit_watchdog();
             event_loop.exit();
             return;
         }
@@ -5243,6 +5640,16 @@ impl ShellApp {
                 let _ = window.request_inner_size(tiny);
                 pop.surface.resize(tiny);
             }
+            // Flyouts with nothing of theirs outside the context (Start's icon atlas, the
+            // switcher's thumbnails are kept by the shell) start over next time.
+            if flyout_resets(id) {
+                let atlas = pop.surface.reset_egui(event_loop);
+                logutil::info(&format!("ui {id:?} hidden: egui reset (font atlas {}x{})", atlas[0], atlas[1]));
+            }
+        }
+        if id == PopoutId::Overflow && flyout_resets(id) {
+            // Its tray icons were textures of the context just dropped.
+            self.overflow_textures.clear();
         }
         if id == PopoutId::Wifi {
             self.wifi_opened_at = None;
@@ -5879,7 +6286,17 @@ impl ShellApp {
             // Confirm countdown repaints about twice a second.
             ms = ms.min(500);
         }
-        ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(ms))
+        // Anchored: a stream of other events (window hooks, shell messages) re-arming this
+        // after each batch put the tick off for good — the clock and the layout froze
+        // until the mouse over the bar painted it.
+        let now = Instant::now();
+        let fresh = now + Duration::from_millis(ms);
+        let at = match self.tick_at.get() {
+            Some(at) if at > now => at.min(fresh),
+            _ => fresh,
+        };
+        self.tick_at.set(Some(at));
+        ControlFlow::WaitUntil(at)
     }
 
     fn tick_dismiss(&mut self) {
@@ -6493,6 +6910,9 @@ impl ShellApp {
         let toast_remove_denied = self.toast_remove_denied;
         let today = taskbar::local_ymd();
         let (input_layouts, current_langid) = taskbar::input_layouts(self.last_app_hwnd);
+        if id == PopoutId::Files {
+            self.files_sync_search();
+        }
         let files_cwd = self.files_cwd.clone();
         let files_entries = self.files_entries.clone();
         let files_menu_fallback = if id == PopoutId::Files {
@@ -6508,8 +6928,13 @@ impl ShellApp {
             focus_address: id == PopoutId::Files && std::mem::take(&mut self.files_focus_address),
             focus_filter: id == PopoutId::Files && std::mem::take(&mut self.files_focus_filter),
             filter: self.files_filter.clone(),
-            view: crate::files::view_options(),
+            view: crate::files::view_in(self.files_cwd.as_deref()),
             can_undo: !self.files_undo.is_empty(),
+            tabs: self.files_tab_titles(),
+            searching: self
+                .files_search
+                .as_ref()
+                .map(|s| !s.done.load(std::sync::atomic::Ordering::Relaxed)),
         };
         let media_now = if id == PopoutId::Volume {
             crate::media::current()
@@ -6590,14 +7015,19 @@ impl ShellApp {
             } else {
                 Margin::same(chrome::PAD_PANEL)
             };
+            // Maximised, the window has the screen's square corners and no outline (it is
+            // the whole work area — an outline showed as a frame by Start).
+            let maximized = pop.surface.window().is_maximized();
             // The outline that stays when the background goes (transparent windows).
-            let panel_stroke = if pop.surface.transparent {
+            let panel_stroke = if pop.surface.transparent && !maximized {
                 Stroke::new(1.0_f32, chrome::muted())
             } else {
                 Stroke::NONE
             };
             // A transparent window shows its own corners: round them as DWM rounds the frame.
-            let panel_radius = if pop.surface.transparent {
+            let panel_radius = if maximized {
+                egui::CornerRadius::ZERO
+            } else if pop.surface.transparent {
                 egui::CornerRadius::same(chrome::RADIUS_DWM)
             } else {
                 chrome::panel_rounding()
@@ -7551,6 +7981,7 @@ impl ShellApp {
             BarCmd::FilesHistory { back, steps } => self.files_history(back, steps, event_loop),
             BarCmd::FilesRoots => self.files_show_roots(event_loop),
             BarCmd::FilesFilter(text) => self.files_set_filter(text, event_loop),
+            BarCmd::FilesSearch(text) => self.files_start_search(text, event_loop),
             BarCmd::FilesNewFolder => self.files_new_folder(event_loop),
             BarCmd::FilesDragOut(index) => self.files_drag_out(index, event_loop),
             BarCmd::FilesNewWindow(path) => {
@@ -7558,9 +7989,21 @@ impl ShellApp {
                     self.files_new_window(Some(path), event_loop);
                 }
             }
+            BarCmd::FilesTab(k) => self.files_tab_activate(k, event_loop),
+            BarCmd::FilesTabClose(k) => self.files_tab_close(k, event_loop),
+            BarCmd::FilesTabNew(folder) => self.files_tab_new(folder, event_loop),
             BarCmd::FilesUndo => self.files_undo(event_loop),
             BarCmd::FilesView(view) => {
-                crate::files::set_view_options(view);
+                // Table / icons and their size: this folder's own from now on (Explorer's) —
+                // the other folders keep theirs; «Цей ПК» sets the default.
+                let mut global = view;
+                if let Some(cwd) = self.files_cwd.clone() {
+                    let default = crate::files::view_options();
+                    global.mode = default.mode;
+                    global.icon_px = default.icon_px;
+                    self.files_remember_view(&cwd, view);
+                }
+                crate::files::set_view_options(global);
                 self.files_reload(event_loop);
             }
             BarCmd::FilesClose => self.hide_popout(PopoutId::Files, event_loop),
@@ -7571,7 +8014,8 @@ impl ShellApp {
                     .unwrap_or(path);
                 if crate::files::is_shell_namespace(&path) {
                     crate::files::open_path(&path);
-                } else if path.is_dir() {
+                } else if path.is_dir() || crate::files::server_of(&path).is_some() {
+                    // `\\server` alone is no folder to Windows — its shares are its list.
                     self.files_enter(path, event_loop);
                 } else if path.exists() {
                     crate::files::open_path(&path);
@@ -7609,6 +8053,9 @@ impl ShellApp {
             BarCmd::FilesSortBy(key) => {
                 let descending = self.files_sort.0 == key && !self.files_sort.1;
                 self.files_sort = (key, descending);
+                if let Some(cwd) = self.files_cwd.clone() {
+                    self.files_remember_view(&cwd, crate::files::view_in(Some(&cwd)));
+                }
                 // The selection follows its paths through the new order.
                 let keep = self.files_selected_paths();
                 crate::files::sort_entries(&mut self.files_entries, key, descending);
@@ -8268,9 +8715,15 @@ impl ApplicationHandler<UserEvent> for ShellApp {
                 return;
             }
             WindowEvent::Resized(physical_size) => {
-                self.adopt_user_resize(id, *physical_size);
+                // The size the window has now, not the event's: a queued `Resized` of a size
+                // already undone, adopted, made the next relock undo the current one — the
+                // window flipped between two sizes without end and took no snap.
+                let size = self
+                    .popout(id)
+                    .map_or(*physical_size, |pop| pop.surface.window().inner_size());
+                self.adopt_user_resize(id, size);
                 if let Some(pop) = self.popout_mut(id) {
-                    pop.surface.resize(*physical_size);
+                    pop.surface.resize(size);
                     pop.surface.enforce_locked_geom();
                 }
             }
@@ -8518,7 +8971,13 @@ impl ApplicationHandler<UserEvent> for ShellApp {
     }
 
     fn new_events(&mut self, event_loop: &ActiveEventLoop, cause: StartCause) {
-        if matches!(cause, StartCause::ResumeTimeReached { .. }) {
+        // The tick is due (also when other events woke the loop past its time).
+        let due = match cause {
+            StartCause::ResumeTimeReached { .. } => true,
+            StartCause::WaitCancelled { requested_resume: Some(at), .. } => Instant::now() >= at,
+            _ => false,
+        };
+        if due {
             self.note_last_app_hwnd();
             self.tick_dismiss();
             self.tick_launch_dismiss(event_loop);
@@ -8566,11 +9025,13 @@ impl ApplicationHandler<UserEvent> for ShellApp {
         // frozen ShellHost to give back — only its own windows (and the size the user chose).
         if self.files_host {
             self.save_popout_sizes();
+            logutil::info("files host: exiting — GL objects");
             for id in [PopoutId::Files, PopoutId::OpenWith] {
                 if let Some(pop) = self.popout_mut(id) {
                     pop.surface.destroy();
                 }
             }
+            logutil::info("files host: exiting — done");
             return;
         }
         crate::slim_hosts::release_shellhost();
@@ -8625,7 +9086,7 @@ impl ApplicationHandler<UserEvent> for ShellApp {
 fn paint_flyout(
     ctx: &egui::Context,
     groups: &[StartGroup],
-    textures: &HashMap<String, TextureHandle>,
+    textures: &crate::icon_atlas::IconAtlas,
     query: &mut String,
     selected: &mut usize,
     focus_search: &mut bool,
@@ -9594,7 +10055,7 @@ fn paint_flyout(
                                                                 chrome::elevated()
                                                                     .gamma_multiply(0.7),
                                                             );
-                                                            Image::new((tex.id(), ghost)).paint_at(
+                                                            tex.image(ghost).paint_at(
                                                                 ui,
                                                                 Rect::from_center_size(pos, ghost),
                                                             );
@@ -12120,6 +12581,50 @@ fn paint_files_panel(
         FloatingHeader::Drag => cmd = BarCmd::FilesDrag,
         FloatingHeader::None => {}
     }
+    // Tabs (Ctrl+T / Ctrl+W / Ctrl+Tab, the middle button on a folder): a pill each, ✕ on it.
+    let (titles, active) = &nav.tabs;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        for (k, title) in titles.iter().enumerate() {
+            let on = k == *active;
+            Frame::new()
+                .fill(if on { chrome::selected() } else { chrome::elevated() })
+                .corner_radius(chrome::row_rounding())
+                .inner_margin(Margin { left: 10, right: 4, top: 3, bottom: 3 })
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let color = if on { chrome::panel() } else { chrome::text() };
+                        let label = ui.add(
+                            egui::Label::new(RichText::new(title).color(color).size(13.0))
+                                .truncate()
+                                .sense(Sense::click()),
+                        );
+                        if label.clicked() {
+                            cmd = BarCmd::FilesTab(k);
+                        }
+                        if label.middle_clicked() {
+                            cmd = BarCmd::FilesTabClose(k);
+                        }
+                        if ui
+                            .add(Button::new(RichText::new(GLYPH_CLOSE).family(chrome::glyph_family()).color(color).size(9.0)).frame(false))
+                            .on_hover_text(loc::t("Закрити вкладку (Ctrl+W)", "Close tab (Ctrl+W)"))
+                            .clicked()
+                        {
+                            cmd = BarCmd::FilesTabClose(k);
+                        }
+                    });
+                });
+        }
+        if ui
+            .add(Button::new("+").fill(chrome::elevated()).min_size(Vec2::new(26.0, 24.0)))
+            .on_hover_text(loc::t("Нова вкладка (Ctrl+T)", "New tab (Ctrl+T)"))
+            .clicked()
+        {
+            cmd = BarCmd::FilesTabNew(cwd.map(std::path::Path::to_path_buf));
+        }
+    });
+    ui.add_space(4.0);
 
     // Address bar + Up (C4.1).
     let addr_id = Id::new("files-address-draft");
@@ -12299,6 +12804,15 @@ fn paint_files_panel(
             if edit.changed() {
                 cmd = BarCmd::FilesFilter(filter.clone());
             }
+            // Enter: the subfolders too (Explorer's search box).
+            if edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && !filter.trim().is_empty() {
+                cmd = BarCmd::FilesSearch(filter.clone());
+            }
+            let edit = edit.on_hover_text(loc::t(
+                "Фільтр цієї теки; Enter — пошук і в підтеках",
+                "Filter this folder; Enter searches the subfolders too",
+            ));
+            let _ = edit;
             ui.data_mut(|d| d.insert_temp(filter_id, filter));
             if ui
                 .add(Button::new("+").fill(chrome::elevated()).min_size(Vec2::new(28.0, 28.0)))
@@ -12333,6 +12847,7 @@ fn paint_files_panel(
             let mut view = nav.view;
             if ui.checkbox(&mut view.show_hidden, loc::t("Приховані елементи", "Hidden items")).changed()
                 || ui.checkbox(&mut view.show_ext, loc::t("Розширення імен файлів", "File name extensions")).changed()
+                || ui.checkbox(&mut view.preview, loc::t("Область перегляду (Alt+P)", "Preview pane (Alt+P)")).changed()
             {
                 cmd = BarCmd::FilesView(view);
             }
@@ -12365,7 +12880,22 @@ fn paint_files_panel(
             paint_files_side(ui, cwd, &mut cmd);
         });
     }
-    let main = Rect::from_min_max(Pos2::new(full.min.x + side_w + if side_w > 0.0 { 10.0 } else { 0.0 }, full.min.y), full.max);
+    // The preview pane (Alt+P) on the right when the window has room for it and the list.
+    let preview_w = if nav.view.preview && full.width() - side_w > 600.0 { FILES_PREVIEW_DIP } else { 0.0 };
+    let main = Rect::from_min_max(
+        Pos2::new(full.min.x + side_w + if side_w > 0.0 { 10.0 } else { 0.0 }, full.min.y),
+        Pos2::new(full.max.x - if preview_w > 0.0 { preview_w + 10.0 } else { 0.0 }, full.max.y),
+    );
+    if preview_w > 0.0 {
+        let pane = Rect::from_min_size(
+            Pos2::new(full.max.x - preview_w, full.min.y + 4.0),
+            Vec2::new(preview_w, (full.height() - FILES_FOOTER_DIP).max(80.0)),
+        );
+        let picked: Vec<&crate::files::FileEntry> = selected.iter().filter_map(|i| entries.get(*i)).collect();
+        ui.scope_builder(UiBuilder::new().max_rect(pane), |ui| {
+            paint_files_preview(ui, &picked);
+        });
+    }
     ui.scope_builder(UiBuilder::new().max_rect(main), |ui| {
     // Breadcrumbs under the address bar.
     if let Some(cwd) = cwd {
@@ -12374,7 +12904,16 @@ fn paint_files_panel(
             let crumbs = crate::files::breadcrumbs(cwd);
             for (i, crumb) in crumbs.iter().enumerate() {
                 if i > 0 {
-                    ui.label(RichText::new("›").color(chrome::muted()));
+                    // The chevron between two crumbs: the folders beside the next one
+                    // (Explorer's) — the one on the path marked.
+                    let parent = &crumbs[i - 1].path;
+                    let on_path = &crumb.path;
+                    ui.menu_button(RichText::new("›").color(chrome::muted()), |ui| {
+                        if let Some(path) = files_crumb_menu(ui, parent, Some(on_path), nav.view.show_hidden) {
+                            cmd = BarCmd::FilesGoto(path);
+                            ui.close();
+                        }
+                    });
                 }
                 let btn = ui.add(
                     Button::new(RichText::new(&crumb.name).color(chrome::text()).size(12.0))
@@ -12390,6 +12929,15 @@ fn paint_files_panel(
                     cmd = BarCmd::FilesGoto(crumb.path.clone());
                 }
             }
+            // After the last crumb: its own subfolders.
+            if let Some(last) = crumbs.last() {
+                ui.menu_button(RichText::new("›").color(chrome::muted()), |ui| {
+                    if let Some(path) = files_crumb_menu(ui, &last.path, None, nav.view.show_hidden) {
+                        cmd = BarCmd::FilesGoto(path);
+                        ui.close();
+                    }
+                });
+            }
         });
     } else {
         ui.label(
@@ -12404,12 +12952,17 @@ fn paint_files_panel(
     let row_h = 28.0;
     const ICON_DIP: f32 = 20.0;
     let width = ui.available_width();
+    // The widths the user dragged (a drag in progress first), the defaults for the rest.
+    let live_id = Id::new("liteshell-files-columns-live");
+    let live: Option<[f32; 3]> = ui.data(|d| d.get_temp(live_id));
+    let user = live.unwrap_or_else(|| nav.view.columns.map(f32::from));
+    let pick = |k: usize, default: f32| if user[k] > 0.0 { user[k].clamp(COLUMN_MIN_DIP, COLUMN_MAX_DIP) } else { default };
     let (w_date, w_kind, w_size) = if width > 640.0 {
-        (130.0, 70.0, 80.0)
+        (pick(0, 130.0), pick(1, 70.0), pick(2, 80.0))
     } else if width > 480.0 {
-        (124.0, 0.0, 76.0)
+        (pick(0, 124.0), 0.0, pick(2, 76.0))
     } else {
-        (0.0, 0.0, 76.0)
+        (0.0, 0.0, pick(2, 76.0))
     };
     let w_name = (width - w_date - w_kind - w_size - 24.0).max(120.0);
     let columns = [
@@ -12421,9 +12974,37 @@ fn paint_files_panel(
     if cwd.is_some() && nav.view.mode == crate::files::ViewMode::Details {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
-            for (key, title, w) in columns {
+            for (k, (key, title, w)) in columns.into_iter().enumerate() {
                 if w <= 0.0 {
                     continue;
+                }
+                // The left edge of «Змінено» / «Тип» / «Розмір»: drag it to size the
+                // column (left = wider), a double click gives the default back.
+                if k > 0 {
+                    let edge = Rect::from_center_size(Pos2::new(ui.cursor().left(), ui.cursor().top() + 11.0), Vec2::new(8.0, 22.0));
+                    let grip = ui
+                        .interact(edge, Id::new(("liteshell-files-column-edge", k)), Sense::click_and_drag())
+                        .on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
+                    if grip.hovered() || grip.dragged() {
+                        ui.painter().vline(edge.center().x, edge.y_range(), Stroke::new(1.0_f32, chrome::muted()));
+                    }
+                    let mut next = user;
+                    if grip.dragged() {
+                        let base = if user[k - 1] > 0.0 { user[k - 1] } else { w };
+                        next[k - 1] = (base - grip.drag_delta().x).clamp(COLUMN_MIN_DIP, COLUMN_MAX_DIP);
+                        ui.data_mut(|d| d.insert_temp(live_id, next));
+                    }
+                    if grip.drag_stopped() {
+                        ui.data_mut(|d| d.remove::<[f32; 3]>(live_id));
+                        let mut view = nav.view;
+                        view.columns = next.map(|v| v.round() as u16);
+                        cmd = BarCmd::FilesView(view);
+                    }
+                    if grip.double_clicked() {
+                        let mut view = nav.view;
+                        view.columns[k - 1] = 0;
+                        cmd = BarCmd::FilesView(view);
+                    }
                 }
                 let arrow = match sort {
                     (k, false) if k == key => " ▲",
@@ -12444,8 +13025,10 @@ fn paint_files_panel(
     // Icons: one texture per type (per file for programs / shortcuts / icons), in this
     // popout's egui context; at most a couple dozen new ones a frame.
     let icon_id = Id::new("liteshell-files-icons");
-    let mut icons: HashMap<String, TextureHandle> =
-        ui.ctx().data(|d| d.get_temp(icon_id)).unwrap_or_default();
+    // One atlas per window (`icon_atlas.rs`): a thumbnail or an icon each its own texture
+    // cost the GL driver ~1 MB apiece.
+    let atlas: crate::icon_atlas::SharedAtlas = ui.ctx().data_mut(|d| d.get_temp_mut_or_default::<crate::icon_atlas::SharedAtlas>(icon_id).clone());
+    let mut icons = atlas.lock().unwrap_or_else(|e| e.into_inner());
     let mut icon_budget = 24;
     let mut icons_pending = false;
     let icon_key = |entry: &crate::files::FileEntry| -> String {
@@ -12546,8 +13129,10 @@ fn paint_files_panel(
         let mut nothumb: std::collections::HashSet<String> =
             ui.ctx().data(|d| d.get_temp(nothumb_id)).unwrap_or_default();
         // Thumbnails are big: past a few hundred textures the ones of other folders go.
-        if icons.len() > 500 {
-            icons.retain(|k, _| !k.starts_with("thumb:"));
+        // Past 16 pages (64 MB of thumbnails) the atlas starts over (what is on screen comes
+        // back from the shell's thumbnail cache).
+        if icons.pages() > 16 {
+            *icons = crate::icon_atlas::IconAtlas::default();
         }
         let mut grid_area = egui::ScrollArea::vertical()
             .id_salt("liteshell-files-grid")
@@ -12610,12 +13195,7 @@ fn paint_files_panel(
                             if !icons.contains_key(&tkey) && !nothumb.contains(&tkey) {
                                 match crate::thumbs::take(&tkey) {
                                     Some(Some(t)) => {
-                                        let image = egui::ColorImage::from_rgba_unmultiplied(
-                                            [t.width as usize, t.height as usize],
-                                            &t.rgba,
-                                        );
-                                        let tex = ui.ctx().load_texture(&tkey, image, TextureOptions::LINEAR);
-                                        icons.insert(tkey.clone(), tex);
+                                        icons.insert(ui.ctx(), tkey.clone(), &t.rgba, t.width as usize, t.height as usize);
                                     }
                                     Some(None) => {
                                         nothumb.insert(tkey.clone());
@@ -12624,10 +13204,10 @@ fn paint_files_panel(
                                 }
                             }
                             if let Some(tex) = icons.get(&tkey) {
-                                let size = tex.size_vec2() / ppp;
+                                let size = tex.size() / ppp;
                                 let fit = (px / size.x.max(size.y)).min(1.0);
                                 let shown = Rect::from_center_size(image_box.center(), size * fit);
-                                egui::Image::new(tex).paint_at(ui, shown);
+                                tex.image(shown.size()).paint_at(ui, shown);
                                 drawn = true;
                             }
                         }
@@ -12636,18 +13216,13 @@ fn paint_files_panel(
                             if !icons.contains_key(&key) && icon_budget > 0 {
                                 icon_budget -= 1;
                                 if let Some(rgba) = crate::icons::rgba_from_path(&entry.path, phys) {
-                                    let image = egui::ColorImage::from_rgba_unmultiplied(
-                                        [phys as usize, phys as usize],
-                                        &rgba,
-                                    );
-                                    let tex = ui.ctx().load_texture(&key, image, TextureOptions::LINEAR);
-                                    icons.insert(key.clone(), tex);
+                                    icons.insert(ui.ctx(), key.clone(), &rgba, phys as usize, phys as usize);
                                 }
                             } else if !icons.contains_key(&key) {
                                 icons_pending = true;
                             }
                             if let Some(tex) = icons.get(&key) {
-                                egui::Image::new(tex).paint_at(ui, image_box);
+                                tex.image(image_box.size()).paint_at(ui, image_box);
                             }
                         }
                         let color = if is_selected { chrome::panel() } else { chrome::text() };
@@ -12696,7 +13271,7 @@ fn paint_files_panel(
                         let (rect, row) =
                             ui.allocate_exact_size(Vec2::new(row_w, row_h - 2.0), Sense::click_and_drag());
                         row_rects.push((index, rect));
-                        let mut grab = rect;
+                        let grab: Rect;
                         if entry.is_dir {
                             drop_rows.push((
                                 [rect.left() * ppp, rect.top() * ppp, rect.right() * ppp, rect.bottom() * ppp],
@@ -12718,12 +13293,7 @@ fn paint_files_panel(
                             icon_budget -= 1;
                             let px = (ICON_DIP * ui.ctx().pixels_per_point()).round() as i32;
                             if let Some(rgba) = crate::icons::rgba_from_path(&entry.path, px) {
-                                let image = egui::ColorImage::from_rgba_unmultiplied(
-                                    [px as usize, px as usize],
-                                    &rgba,
-                                );
-                                let tex = ui.ctx().load_texture(&key, image, TextureOptions::LINEAR);
-                                icons.insert(key.clone(), tex);
+                                icons.insert(ui.ctx(), key.clone(), &rgba, px as usize, px as usize);
                             }
                         } else if !icons.contains_key(&key) {
                             icons_pending = true;
@@ -12733,7 +13303,7 @@ fn paint_files_panel(
                             Vec2::splat(ICON_DIP),
                         );
                         if let Some(tex) = icons.get(&key) {
-                            egui::Image::new(tex).paint_at(ui, icon_rect);
+                            tex.image(icon_rect.size()).paint_at(ui, icon_rect);
                         }
                         // Columns
                         let mut x = rect.left();
@@ -12773,6 +13343,21 @@ fn paint_files_panel(
                             x += w_kind;
                             let size = entry.size.map(crate::files::size_label).unwrap_or_default();
                             cell(ui, x, w_size, &size, true, muted);
+                        } else if let Some((free, total)) = files_drives_cached(ui.ctx())
+                            .into_iter()
+                            .find(|(root, _, _)| *root == entry.path)
+                            .and_then(|(_, _, space)| space)
+                            .filter(|(_, total)| *total > 0)
+                        {
+                            // «Цей ПК»: a drive's free space (the local ones — a network
+                            // drive is not asked, it may be away).
+                            let text = format!(
+                                "{} {} {}",
+                                crate::files::size_label(free),
+                                loc::t("вільно з", "free of"),
+                                crate::files::size_label(total)
+                            );
+                            cell(ui, x, w_date + w_kind + w_size, &text, true, muted);
                         }
                         let eject = entry.ejectable.then(|| {
                             ui.add_sized(
@@ -12825,7 +13410,7 @@ fn paint_files_panel(
     } else {
         ui.data_mut(|d| d.remove::<Vec<usize>>(Id::new("liteshell-files-band-base")));
     }
-    ui.ctx().data_mut(|d| d.insert_temp(icon_id, icons));
+    drop(icons);
     if icons_pending {
         ui.ctx().request_repaint();
     }
@@ -12845,8 +13430,18 @@ fn paint_files_panel(
     ui.add_space(6.0);
     // Status bar: items, the selection and its size, free space on the drive.
     let picked: Vec<&crate::files::FileEntry> = selected.iter().filter_map(|i| entries.get(*i)).collect();
-    let mut status = format!("{} {}", entries.len(), loc::t("елементів", "items"));
-    if !nav.filter.trim().is_empty() {
+    let mut status = match nav.searching {
+        Some(running) => format!(
+            "{} «{}»: {} {}{}",
+            loc::t("Пошук у підтеках", "Search in subfolders"),
+            nav.filter.trim(),
+            loc::t("знайдено", "found"),
+            entries.len(),
+            if running { loc::t(" · шукаю…", " · searching…") } else { "" }
+        ),
+        None => format!("{} {}", entries.len(), loc::t("елементів", "items")),
+    };
+    if !nav.filter.trim().is_empty() && nav.searching.is_none() {
         status.push_str(&format!(" · {} «{}»", loc::t("фільтр", "filter"), nav.filter.trim()));
     }
     if !picked.is_empty() {
@@ -12907,9 +13502,9 @@ fn files_entry_interact(
         *cmd = BarCmd::FilesDragOut(index);
         return;
     }
-    // The middle button on a folder: it opens in a window of its own (Explorer's).
+    // The middle button on a folder: a new tab there (Windows 11 Explorer's).
     if row.middle_clicked() && entry.is_dir {
-        *cmd = BarCmd::FilesNewWindow(entry.path.clone());
+        *cmd = BarCmd::FilesTabNew(Some(entry.path.clone()));
         return;
     }
                 // ПКМ → shell IContextMenu (E5) for the selection; egui verbs below only if
@@ -13009,8 +13604,13 @@ struct FilesSlot {
     filter: String,
     unfiltered: Vec<crate::files::FileEntry>,
     undo: Vec<crate::files::Undo>,
+    redo: Vec<crate::files::Undo>,
     focus_address: bool,
     focus_filter: bool,
+    /// A window's other tabs (each a `FilesSlot` without a window) and where the active one
+    /// sits among them.
+    tabs: Vec<FilesSlot>,
+    tab_at: usize,
 }
 
 /// Icon view columns of the last paint (0 = the table): ↑ / ↓ step a row of them.
@@ -13025,6 +13625,10 @@ struct FilesNavView {
     filter: String,
     view: crate::files::ViewOptions,
     can_undo: bool,
+    /// The tab strip: titles in order and the active one.
+    tabs: (Vec<String>, usize),
+    /// A search through the subfolders shows: `Some(true)` while it still runs.
+    searching: Option<bool>,
 }
 
 fn files_place_name(place: &Option<std::path::PathBuf>) -> String {
@@ -13099,6 +13703,187 @@ fn files_drives_cached(ctx: &egui::Context) -> Vec<(std::path::PathBuf, String, 
 
 /// Files' side panel: Quick access (pinned folders, right click to unpin / move), This PC and
 /// the drives with a free-space bar.
+/// A breadcrumb chevron's list: `folder`'s subfolders (read when it opens, kept while it is
+/// open), `on_path` marked; the one clicked.
+fn files_crumb_menu(
+    ui: &mut egui::Ui,
+    folder: &std::path::Path,
+    on_path: Option<&std::path::Path>,
+    show_hidden: bool,
+) -> Option<std::path::PathBuf> {
+    const MAX_ROWS: usize = 500;
+    // Keyed by the folder's date too: a subfolder made or removed since is seen.
+    let changed = std::fs::metadata(folder).and_then(|m| m.modified()).ok();
+    let id = Id::new(("liteshell-files-crumb-menu", folder, changed));
+    let cached: Option<std::sync::Arc<Vec<(String, std::path::PathBuf)>>> = ui.ctx().data(|d| d.get_temp(id));
+    let dirs = cached.unwrap_or_else(|| {
+        let mut dirs: Vec<(String, std::path::PathBuf)> = crate::files::list_dir_with(folder, show_hidden)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|e| e.is_dir)
+            .map(|e| (e.name, e.path))
+            .collect();
+        dirs.sort_by_key(|(name, _)| name.to_lowercase());
+        dirs.truncate(MAX_ROWS);
+        let dirs = std::sync::Arc::new(dirs);
+        ui.ctx().data_mut(|d| d.insert_temp(id, dirs.clone()));
+        dirs
+    });
+    if dirs.is_empty() {
+        ui.label(RichText::new(loc::t("Немає підтек", "No subfolders")).color(chrome::muted()));
+        return None;
+    }
+    // Just opened (not painted the pass before): the folder on the path scrolls into view.
+    let pass = ui.ctx().cumulative_pass_nr();
+    let seen_id = Id::new(("liteshell-files-crumb-menu-pass", folder));
+    let last: Option<u64> = ui.ctx().data(|d| d.get_temp(seen_id));
+    let fresh = last.is_none_or(|p| p + 1 < pass);
+    ui.ctx().data_mut(|d| d.insert_temp(seen_id, pass));
+    let mut picked = None;
+    egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
+        ui.set_min_width(200.0);
+        for (name, path) in dirs.iter() {
+            let here = on_path == Some(path.as_path());
+            let row = if here {
+                ui.add(Button::new(RichText::new(name).color(chrome::panel())).fill(chrome::selected()))
+            } else {
+                ui.add(Button::new(RichText::new(name).color(chrome::text())).frame(false))
+            };
+            if here && fresh {
+                row.scroll_to_me(Some(Align::Center));
+            }
+            if row.clicked() {
+                picked = Some(path.clone());
+            }
+        }
+    });
+    picked
+}
+
+/// The preview pane (Alt+P): the selected item's thumbnail or big icon, its name, type,
+/// size and date, a text file's first lines, a folder's item count; several selected —
+/// how many and their size.
+fn paint_files_preview(ui: &mut egui::Ui, picked: &[&crate::files::FileEntry]) {
+    Frame::new()
+        .fill(chrome::elevated())
+        .corner_radius(chrome::row_rounding())
+        .inner_margin(Margin::same(12))
+        .show(ui, |ui| {
+            ui.set_min_size(ui.available_size());
+            let muted = |text: String| RichText::new(text).color(chrome::muted()).size(12.0);
+            let entry = match picked {
+                [] => {
+                    ui.add_space(24.0);
+                    ui.vertical_centered(|ui| {
+                        ui.label(muted(loc::t("Виберіть файл, щоб переглянути його", "Select a file to preview it").to_string()));
+                    });
+                    return;
+                }
+                [one] => *one,
+                many => {
+                    ui.label(RichText::new(format!("{} {}", many.len(), loc::t("елементів вибрано", "items selected"))).color(chrome::text()).size(15.0));
+                    let bytes: u64 = many.iter().filter(|e| !e.is_dir).filter_map(|e| e.size).sum();
+                    if bytes > 0 {
+                        ui.label(muted(crate::files::size_label(bytes)));
+                    }
+                    return;
+                }
+            };
+            // A text file: its first lines (16 KB, read once per file and date) — they are the
+            // preview, in place of the picture (Explorer's).
+            let text = (!entry.is_dir && crate::files::is_text_kind(&entry.path)).then(|| {
+                let id = Id::new(("liteshell-files-preview-text", &entry.path, entry.modified));
+                let text: Option<Option<std::sync::Arc<String>>> = ui.ctx().data(|d| d.get_temp(id));
+                text.unwrap_or_else(|| {
+                    let t = crate::files::text_head(&entry.path).map(std::sync::Arc::new);
+                    ui.ctx().data_mut(|d| d.insert_temp(id, t.clone()));
+                    t
+                })
+            }).flatten();
+            if text.is_none() {
+                paint_files_preview_image(ui, entry);
+                ui.add_space(8.0);
+            }
+            ui.add(egui::Label::new(RichText::new(&entry.name).color(chrome::text()).size(15.0)).wrap());
+            let mut facts = vec![crate::files::kind_label(entry)];
+            if let Some(bytes) = entry.size.filter(|_| !entry.is_dir) {
+                facts.push(crate::files::size_label(bytes));
+            }
+            // A folder: how many items (read once per folder and date).
+            if entry.is_dir {
+                let id = Id::new(("liteshell-files-preview-count", &entry.path, entry.modified));
+                let count: Option<Option<usize>> = ui.ctx().data(|d| d.get_temp(id));
+                let count = count.unwrap_or_else(|| {
+                    let n = crate::files::child_count(&entry.path, 10_000);
+                    ui.ctx().data_mut(|d| d.insert_temp(id, n));
+                    n
+                });
+                if let Some(n) = count {
+                    let more = if n >= 10_000 { "+" } else { "" };
+                    facts.push(format!("{n}{more} {}", loc::t("елементів", "items")));
+                }
+            }
+            ui.label(muted(facts.join(" · ")));
+            if let Some(time) = entry.modified {
+                ui.label(muted(format!("{} {}", loc::t("Змінено", "Modified"), crate::files::time_label(time))));
+            }
+            if let Some(text) = text {
+                ui.add_space(8.0);
+                egui::ScrollArea::both()
+                    .id_salt("liteshell-files-preview-scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.add(egui::Label::new(RichText::new(text.as_str()).monospace().size(11.5).color(chrome::text())).extend());
+                    });
+            }
+        });
+}
+
+/// The preview's picture: the shell's thumbnail, else the big icon — at most 260 DIP and
+/// under half the pane's height (the name and the facts stay in view in a low window).
+fn paint_files_preview_image(ui: &mut egui::Ui, entry: &crate::files::FileEntry) {
+    let ppp = ui.ctx().pixels_per_point();
+    let side = ui.available_width().min(260.0).min(ui.available_height() * 0.45).max(48.0);
+    let phys = (side * ppp).round() as i32;
+    let (image_box, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), side), Sense::hover());
+    let atlas: crate::icon_atlas::SharedAtlas = ui
+        .ctx()
+        .data_mut(|d| d.get_temp_mut_or_default::<crate::icon_atlas::SharedAtlas>(Id::new("liteshell-files-icons")).clone());
+    let mut icons = atlas.lock().unwrap_or_else(|e| e.into_inner());
+    if !entry.is_dir && crate::thumbs::has_thumbnail(&entry.path) {
+        let key = format!("preview:{}:{phys}:{:?}", entry.path.display(), entry.modified);
+        if !icons.contains_key(&key) {
+            match crate::thumbs::take(&key) {
+                Some(Some(t)) => {
+                    icons.insert(ui.ctx(), key.clone(), &t.rgba, t.width as usize, t.height as usize);
+                }
+                Some(None) => {}
+                None => crate::thumbs::request(&key, &entry.path, phys),
+            }
+        }
+        if let Some(tex) = icons.get(&key) {
+            let size = tex.size() / ppp;
+            let fit = (side / size.x.max(size.y)).min(1.0);
+            let shown = Rect::from_center_size(image_box.center(), size * fit);
+            tex.image(shown.size()).paint_at(ui, shown);
+            return;
+        }
+    }
+    // The big icon (the shell's jumbo one), half the box.
+    let icon = (side * 0.5).round();
+    let iphys = (icon * ppp).round() as i32;
+    let key = format!("path:{}@{iphys}", entry.path.display());
+    if !icons.contains_key(&key) {
+        if let Some(rgba) = crate::icons::rgba_from_path(&entry.path, iphys) {
+            icons.insert(ui.ctx(), key.clone(), &rgba, iphys as usize, iphys as usize);
+        }
+    }
+    if let Some(tex) = icons.get(&key) {
+        let shown = Rect::from_center_size(image_box.center(), Vec2::splat(icon));
+        tex.image(shown.size()).paint_at(ui, shown);
+    }
+}
+
 fn paint_files_side(ui: &mut egui::Ui, cwd: Option<&std::path::Path>, cmd: &mut BarCmd) {
     let row = |ui: &mut egui::Ui, text: &str, current: bool| {
         ui.add(
@@ -13147,6 +13932,11 @@ fn paint_files_side(ui: &mut egui::Ui, cwd: Option<&std::path::Path>, cmd: &mut 
             if let Some(next) = change {
                 files_quick_store(ui.ctx(), next);
             }
+            if let Some(recent) = crate::files::recent_folder() {
+                if row(ui, loc::t("Нещодавні файли", "Recent files"), cwd == Some(recent.as_path())).clicked() {
+                    *cmd = BarCmd::FilesGoto(recent);
+                }
+            }
             ui.add_space(8.0);
             if row(ui, loc::t("Цей ПК", "This PC"), cwd.is_none()).clicked() {
                 *cmd = BarCmd::FilesRoots;
@@ -13182,7 +13972,34 @@ fn paint_files_side(ui: &mut egui::Ui, cwd: Option<&std::path::Path>, cmd: &mut 
                     });
                 }
             }
+            // Mapped network drives — no free-space bar: asking a server that is away for it
+            // stalls the window.
+            let network = files_network_cached(ui.ctx());
+            if !network.is_empty() {
+                ui.add_space(8.0);
+                ui.label(RichText::new(loc::t("Мережа", "Network")).color(chrome::muted()).size(12.0));
+                for (root, name) in network {
+                    let current = cwd.is_some_and(|c| c.starts_with(&root));
+                    if row(ui, &name, current).clicked() {
+                        *cmd = BarCmd::FilesGoto(root);
+                    }
+                }
+            }
         });
+}
+
+/// `files::network_drives`, read again every few seconds (a drive mapped meanwhile shows).
+fn files_network_cached(ctx: &egui::Context) -> Vec<(std::path::PathBuf, String)> {
+    let id = Id::new("files-network");
+    let now = ctx.input(|i| i.time);
+    if let Some((at, list)) = ctx.data(|d| d.get_temp::<(f64, Vec<(std::path::PathBuf, String)>)>(id)) {
+        if now - at < 5.0 {
+            return list;
+        }
+    }
+    let list = crate::files::network_drives();
+    ctx.data_mut(|d| d.insert_temp(id, (now, list.clone())));
+    list
 }
 
 fn paint_battery_panel(
@@ -15415,6 +16232,12 @@ enum FloatingHeader {
 
 /// Close (X) hit target, centred in the close zone of the title bar.
 const FLOATING_CLOSE_DIP: f32 = 32.0;
+/// egui temp data of a window the user sizes: its HWND (`floating_header` adds minimise /
+/// maximise for it).
+const APP_HWND_KEY: &str = "liteshell-app-hwnd";
+const GLYPH_MINIMIZE: &str = "\u{E921}";
+const GLYPH_MAXIMIZE: &str = "\u{E922}";
+const GLYPH_RESTORE: &str = "\u{E923}";
 /// Gap between the title bar and the window content.
 const FLOATING_HEADER_GAP_DIP: f32 = 4.0;
 
@@ -15432,18 +16255,30 @@ fn floating_header(ui: &mut egui::Ui, title: &str) -> FloatingHeader {
         Pos2::new(window.left(), strip.top()),
         Pos2::new(window.right(), strip.bottom()),
     );
-    let close_zone = bar.right() - popout_geom::CLOSE_ZONE_DIP;
-    let close_rect = Rect::from_center_size(
-        Pos2::new(close_zone + popout_geom::CLOSE_ZONE_DIP / 2.0, bar.center().y),
-        Vec2::splat(FLOATING_CLOSE_DIP),
-    );
-    let grip_rect = Rect::from_min_max(bar.min, Pos2::new(close_zone, bar.bottom()));
+    let zone = popout_geom::CLOSE_ZONE_DIP;
+    let close_zone = bar.right() - zone;
+    let button_at = |k: f32| {
+        Rect::from_center_size(
+            Pos2::new(bar.right() - zone * (k + 0.5), bar.center().y),
+            Vec2::splat(FLOATING_CLOSE_DIP),
+        )
+    };
+    let close_rect = button_at(0.0);
+    // A window the user sizes: maximise and minimise left of close (the system presses
+    // them — `HTMAXBUTTON` / `HTMINBUTTON`, see `frameless_wnd_proc`).
+    let app_hwnd: Option<isize> = ui.ctx().data(|d| d.get_temp(Id::new(APP_HWND_KEY)));
+    let zoomed = app_hwnd.is_some_and(|hwnd| {
+        unsafe { windows::Win32::UI::WindowsAndMessaging::IsZoomed(HWND(hwnd as *mut c_void)) }.as_bool()
+    });
+    let buttons_left = if app_hwnd.is_some() { bar.right() - 3.0 * zone } else { close_zone };
+    let grip_rect = Rect::from_min_max(bar.min, Pos2::new(buttons_left, bar.bottom()));
 
     // The bar spans the panel margins — outside the clip the content is held to.
     let clip = ui.clip_rect();
     ui.set_clip_rect(clip.union(bar));
     // Top corners as DWM rounds the window (a transparent window shows them).
-    let top = egui::CornerRadius { nw: chrome::RADIUS_DWM, ne: chrome::RADIUS_DWM, sw: 0, se: 0 };
+    let round = if zoomed { 0 } else { chrome::RADIUS_DWM };
+    let top = egui::CornerRadius { nw: round, ne: round, sw: 0, se: 0 };
     ui.painter().rect_filled(bar, top, chrome::caption());
     let grip = ui.interact(
         grip_rect,
@@ -15481,6 +16316,23 @@ fn floating_header(ui: &mut egui::Ui, title: &str) -> FloatingHeader {
         FontId::new(12.0, chrome::glyph_family()),
         chrome::text(),
     );
+    if let Some(hwnd) = app_hwnd {
+        let hot = caption_hot(hwnd);
+        let max_glyph = if zoomed { GLYPH_RESTORE } else { GLYPH_MAXIMIZE };
+        for (k, glyph, hit) in [(1.0, max_glyph, HTMAXBUTTON), (2.0, GLYPH_MINIMIZE, HTMINBUTTON)] {
+            let rect = button_at(k);
+            if hot == hit {
+                ui.painter().rect_filled(rect, chrome::row_rounding(), chrome::elevated());
+            }
+            ui.painter().text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                glyph,
+                FontId::new(12.0, chrome::glyph_family()),
+                chrome::text(),
+            );
+        }
+    }
     ui.set_clip_rect(clip);
     ui.add_space(FLOATING_HEADER_GAP_DIP);
 
@@ -18389,18 +19241,18 @@ fn paths_env_equal(a: &str, b: &str) -> bool {
     ae.eq_ignore_ascii_case(&be)
 }
 
-fn texture_for_path<'a>(
-    textures: &'a HashMap<String, TextureHandle>,
+fn texture_for_path(
+    textures: &crate::icon_atlas::IconAtlas,
     groups: &[StartGroup],
     path: &str,
-) -> Option<&'a TextureHandle> {
+) -> Option<crate::icon_atlas::AtlasIcon> {
     for group in groups {
         for item in &group.items {
             let lnk = item.lnk_path.to_string_lossy();
             if lnk.eq_ignore_ascii_case(path)
                 || item._target_path.eq_ignore_ascii_case(path)
             {
-                return textures.get(lnk.as_ref());
+                return textures.get(&lnk);
             }
         }
     }
@@ -18432,7 +19284,7 @@ fn paint_launcher_app_cell(
     ui: &mut egui::Ui,
     cell_w: f32,
     icon: f32,
-    tex: Option<&TextureHandle>,
+    tex: Option<crate::icon_atlas::AtlasIcon>,
     title: &str,
     sense: Sense,
     fill: Color32,
@@ -18454,7 +19306,7 @@ fn paint_launcher_app_cell(
             .rect_filled(icon_rect.expand(2.0), chrome::row_rounding(), fill);
     }
     if let Some(tex) = tex {
-        Image::new((tex.id(), Vec2::splat(icon)))
+        tex.image(Vec2::splat(icon))
             .fit_to_exact_size(Vec2::splat(icon))
             .paint_at(ui, icon_rect);
     } else {
@@ -18496,7 +19348,7 @@ fn paint_folder_preview(
     ui: &mut egui::Ui,
     rect: Rect,
     folder: &LauncherFolder,
-    textures: &HashMap<String, TextureHandle>,
+    textures: &crate::icon_atlas::IconAtlas,
     groups: &[StartGroup],
     hidden: &[String],
     show_hidden: bool,
@@ -18518,7 +19370,7 @@ fn paint_folder_preview(
         );
         let cell_rect = Rect::from_min_size(Pos2::new(x, y), Vec2::splat(cell));
         if let Some(tex) = texture_for_path(textures, groups, &item.path) {
-            Image::new((tex.id(), Vec2::splat(cell)))
+            tex.image(Vec2::splat(cell))
                 .fit_to_exact_size(Vec2::splat(cell))
                 .paint_at(ui, cell_rect);
         } else {
@@ -18621,15 +19473,24 @@ fn corner_tray_icons<'a>(
     out
 }
 
-fn load_icon_texture(ctx: &egui::Context, item: &StartItem) -> Option<TextureHandle> {
-    let bytes = std::fs::read(&item.icon_path).ok()?;
-    let image = image::load_from_memory(&bytes).ok()?.to_rgba8();
+/// `item`'s cached icon into the atlas under `key`; `false` = not there (yet).
+fn load_icon_into(
+    ctx: &egui::Context,
+    atlas: &mut crate::icon_atlas::IconAtlas,
+    key: String,
+    item: &StartItem,
+) -> bool {
+    let Some(image) = std::fs::read(&item.icon_path)
+        .ok()
+        .and_then(|bytes| image::load_from_memory(&bytes).ok())
+        .map(|image| image.to_rgba8())
+    else {
+        return false;
+    };
     if !icons::pixels_visible(image.as_raw()) {
-        return None;
+        return false;
     }
-    let size = [image.width() as usize, image.height() as usize];
-    let color = ColorImage::from_rgba_unmultiplied(size, image.as_raw());
-    Some(ctx.load_texture(item.lnk_path.to_string_lossy(), color, TextureOptions::LINEAR))
+    atlas.insert(ctx, key, image.as_raw(), image.width() as usize, image.height() as usize)
 }
 
 struct MonitorGeom {
@@ -19020,6 +19881,27 @@ fn free_popout_rect(
     }
 }
 
+/// Flyouts whose egui context goes when they hide (`GlowSurface::reset_egui`).
+fn flyout_resets(id: PopoutId) -> bool {
+    matches!(
+        id,
+        PopoutId::Volume
+            | PopoutId::Wifi
+            | PopoutId::Bluetooth
+            | PopoutId::Calendar
+            | PopoutId::Language
+            | PopoutId::Battery
+            | PopoutId::Settings
+            | PopoutId::WinX
+            | PopoutId::TaskMenu
+            | PopoutId::Overflow
+            | PopoutId::Run
+            | PopoutId::ClipHistory
+            | PopoutId::Display
+            | PopoutId::Update
+    )
+}
+
 fn place_popout_hidden(pop: Option<&PopoutWin>) {
     let Some(pop) = pop else {
         return;
@@ -19231,6 +20113,62 @@ fn free_popout_hit(hwnd: HWND, sx: i32, sy: i32, resizable: bool) -> u32 {
         FrameHit::TopRight => HTTOPRIGHT,
         FrameHit::BottomLeft => HTBOTTOMLEFT,
         FrameHit::BottomRight => HTBOTTOMRIGHT,
+        FrameHit::Minimize => HTMINBUTTON,
+        FrameHit::Maximize => HTMAXBUTTON,
+    }
+}
+
+/// The caption button (`HTMINBUTTON` / `HTMAXBUTTON`) under the pointer, and the window —
+/// the header paints it hot; and the one pressed, acted on at release over it.
+/// Floating windows maximised now (their accent border is off).
+static ZOOMED_POPOUTS: std::sync::Mutex<std::collections::BTreeSet<isize>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+static CAPTION_HOT: std::sync::Mutex<(isize, u32)> = std::sync::Mutex::new((0, 0));
+static CAPTION_DOWN: std::sync::Mutex<(isize, u32)> = std::sync::Mutex::new((0, 0));
+
+fn caption_hot(hwnd: isize) -> u32 {
+    CAPTION_HOT.lock().map(|g| if g.0 == hwnd { g.1 } else { 0 }).unwrap_or(0)
+}
+
+/// A new hot button of `hwnd` (`0` = none): repaint the header.
+fn set_caption_hot(hwnd: HWND, hit: u32) {
+    let changed = CAPTION_HOT.lock().is_ok_and(|mut g| {
+        let next = if hit == 0 { (0, 0) } else { (hwnd.0 as isize, hit) };
+        let was_ours = g.0 == hwnd.0 as isize;
+        if *g == next || (hit == 0 && !was_ours) {
+            return false;
+        }
+        *g = next;
+        true
+    });
+    if !changed {
+        return;
+    }
+    unsafe {
+        if hit != 0 {
+            use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT};
+            let mut track = TRACKMOUSEEVENT {
+                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE | TME_NONCLIENT,
+                hwndTrack: hwnd,
+                dwHoverTime: 0,
+            };
+            let _ = TrackMouseEvent(&mut track);
+        }
+        let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
+    }
+}
+
+/// Minimise / maximise / restore of a caption button released over itself.
+fn caption_button_action(hwnd: HWND, hit: u32) {
+    use windows::Win32::UI::WindowsAndMessaging::{IsZoomed, ShowWindow, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE};
+    unsafe {
+        let show = match hit {
+            HTMINBUTTON => SW_MINIMIZE,
+            _ if IsZoomed(hwnd).as_bool() => SW_RESTORE,
+            _ => SW_MAXIMIZE,
+        };
+        let _ = ShowWindow(hwnd, show);
     }
 }
 
@@ -19327,6 +20265,42 @@ unsafe extern "system" fn frameless_wnd_proc(
             return LRESULT(free_popout_hit(hwnd, sx, sy, resizable) as isize);
         }
     }
+    // The minimise / maximise buttons of a window the user sizes are the system's
+    // (`HTMINBUTTON` / `HTMAXBUTTON`: the snap layouts on hover) — painted by the header,
+    // pressed here: the default handling would track them with the classic frame.
+    if free_popout_resizable(hwnd) == Some(true) {
+        use windows::Win32::UI::WindowsAndMessaging::{WM_MOUSEMOVE, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE};
+        let hit = wparam.0 as u32;
+        let button = hit == HTMINBUTTON || hit == HTMAXBUTTON;
+        match msg {
+            WM_NCMOUSEMOVE => set_caption_hot(hwnd, if button { hit } else { 0 }),
+            WM_NCMOUSELEAVE | WM_MOUSEMOVE => set_caption_hot(hwnd, 0),
+            WM_NCLBUTTONDOWN if button => {
+                if let Ok(mut down) = CAPTION_DOWN.lock() {
+                    *down = (hwnd.0 as isize, hit);
+                }
+                return LRESULT(0);
+            }
+            WM_NCLBUTTONUP if button => {
+                let pressed = CAPTION_DOWN
+                    .lock()
+                    .map(|mut down| std::mem::take(&mut *down) == (hwnd.0 as isize, hit))
+                    .unwrap_or(false);
+                if pressed {
+                    set_caption_hot(hwnd, 0);
+                    caption_button_action(hwnd, hit);
+                }
+                return LRESULT(0);
+            }
+            // A double click on the title bar maximises / restores (the system's own).
+            WM_NCLBUTTONDBLCLK if hit == HTCAPTION => {
+                let original: WNDPROC = unsafe { std::mem::transmute(original) };
+                return unsafe { CallWindowProcW(original, hwnd, msg, wparam, lparam) };
+            }
+            WM_NCLBUTTONDBLCLK if button => return LRESULT(0),
+            _ => {}
+        }
+    }
     if matches!(
         msg,
         WM_ENTERSIZEMOVE | WM_EXITSIZEMOVE | WM_NCLBUTTONDBLCLK | WM_NCRBUTTONDOWN | WM_NCRBUTTONUP
@@ -19340,8 +20314,22 @@ unsafe extern "system" fn frameless_wnd_proc(
                     let _ = proxy.send_event(UserEvent::FloatingSettled);
                 }
             }
-            // The chrome title bar has no maximise and no system menu.
+            // No system menu; a fixed window has no maximise either.
             _ => return LRESULT(0),
+        }
+    }
+
+    // Maximised and back: the accent border goes and comes back (`window_accent`).
+    if msg == windows::Win32::UI::WindowsAndMessaging::WM_SIZE && free_popout_resizable(hwnd) == Some(true) {
+        let zoomed = wparam.0 == windows::Win32::UI::WindowsAndMessaging::SIZE_MAXIMIZED as usize;
+        let changed = ZOOMED_POPOUTS.lock().is_ok_and(|mut set| {
+            if zoomed { set.insert(hwnd.0 as isize) } else { set.remove(&(hwnd.0 as isize)) }
+        });
+        if changed {
+            let original: WNDPROC = unsafe { std::mem::transmute(original) };
+            let result = unsafe { CallWindowProcW(original, hwnd, msg, wparam, lparam) };
+            crate::window_accent::on_window(hwnd.0 as isize);
+            return result;
         }
     }
 
@@ -19489,10 +20477,13 @@ impl GlutinWindowContext {
         let transparent = winit_window_builder.transparent;
         // A context of this kind exists already: a window in its pixel format and a surface
         // of its own, the context is shared.
+        // A `gl-share-off` file beside the settings: a context per window, as before (to
+        // compare memory).
+        let share = !crate::logutil::app_dir().join("gl-share-off").exists();
         let shared = SHARED_GL.with(|all| {
             all.borrow()
                 .iter()
-                .find(|gl| gl.transparent == transparent)
+                .find(|gl| share && gl.transparent == transparent)
                 .map(|gl| (gl.config.clone(), gl.display.clone(), gl.context.clone()))
         });
         if let Some((gl_config, gl_display, gl_context)) = shared {

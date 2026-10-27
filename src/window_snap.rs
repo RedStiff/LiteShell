@@ -280,6 +280,13 @@ fn snap(hwnd: HWND, side: Side) {
         None => (half_rect(work, side, margins), Some(side), normal_rect(hwnd)),
     };
     place(hwnd, target);
+    // A half of this monitor (not a move on to the next one, not back to its own size):
+    // snap assist offers the other half.
+    let first_half = side_now == Some(side) && !matches!(prior, Some(s) if s.side == Some(side));
+    if first_half {
+        let other = if side == Side::Left { Side::Right } else { Side::Left };
+        crate::snap_assist::offer(hwnd, vec![half_rect(work, other, (0, 0, 0, 0))]);
+    }
     if let Ok(mut map) = snapped().lock() {
         match side_now {
             Some(side) => {
@@ -385,7 +392,7 @@ fn app_windows() -> Vec<HWND> {
 
 /// An elevated process's window (Task Manager, an admin console): UIPI keeps LiteShell from
 /// minimizing it, so Win+D / Win+M neither try nor count it as still open.
-fn elevated(hwnd: HWND) -> bool {
+pub(crate) fn elevated(hwnd: HWND) -> bool {
     use windows::Win32::Foundation::{CloseHandle, HANDLE};
     use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
     use windows::Win32::System::Threading::{

@@ -53,7 +53,126 @@ pub fn roots() -> Vec<FileEntry> {
             modified: None,
         });
     }
+    for (root, name) in network_drives() {
+        out.push(FileEntry { name, path: root, is_dir: true, ejectable: false, size: None, modified: None });
+    }
     out
+}
+
+/// Mapped network drives (`Z:` → `\\server\share`): the root and «share (\\server) (Z:)».
+/// From the local mapping list only (`WNetGetConnectionW`) — a server that is away does not
+/// stall the list.
+pub fn network_drives() -> Vec<(PathBuf, String)> {
+    use windows::Win32::NetworkManagement::WNet::WNetGetConnectionW;
+    use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
+    const DRIVE_REMOTE: u32 = 4;
+    let mask = unsafe { GetLogicalDrives() };
+    let mut out = Vec::new();
+    for i in 0..26u32 {
+        if mask & (1 << i) == 0 {
+            continue;
+        }
+        let letter = (b'A' + i as u8) as char;
+        let root = format!("{letter}:\\");
+        let root_w: Vec<u16> = root.encode_utf16().chain(std::iter::once(0)).collect();
+        if unsafe { GetDriveTypeW(windows::core::PCWSTR(root_w.as_ptr())) } != DRIVE_REMOTE {
+            continue;
+        }
+        let local: Vec<u16> = format!("{letter}:").encode_utf16().chain(std::iter::once(0)).collect();
+        let mut remote = [0u16; 512];
+        let mut len = remote.len() as u32;
+        let ok = unsafe { WNetGetConnectionW(windows::core::PCWSTR(local.as_ptr()), Some(windows::core::PWSTR(remote.as_mut_ptr())), &mut len) };
+        let unc = if ok.0 == 0 {
+            let end = remote.iter().position(|&c| c == 0).unwrap_or(remote.len());
+            String::from_utf16_lossy(&remote[..end])
+        } else {
+            String::new()
+        };
+        out.push((PathBuf::from(&root), network_drive_name(letter, &unc)));
+    }
+    out
+}
+
+/// «share (\\server) (Z:)» as Explorer names a mapped drive; «Z:» when the mapping is unknown.
+fn network_drive_name(letter: char, unc: &str) -> String {
+    let mut parts = unc.trim_start_matches('\\').splitn(2, '\\');
+    match (parts.next(), parts.next()) {
+        (Some(server), Some(share)) if !server.is_empty() && !share.is_empty() => {
+            format!("{share} (\\\\{server}) ({letter}:)")
+        }
+        _ => format!("{} ({letter}:)", loc::t("Мережевий диск", "Network drive")),
+    }
+}
+
+/// `\\server` alone (no share): its shares are what it lists.
+pub fn server_of(path: &Path) -> Option<String> {
+    let s = path.to_string_lossy();
+    let rest = s.strip_prefix("\\\\")?.trim_end_matches('\\');
+    (!rest.is_empty() && !rest.contains('\\')).then(|| rest.to_string())
+}
+
+/// `\\server` for a share's root `\\server\share\` (its «up»); `None` for anything else.
+pub fn server_of_share(path: &Path) -> Option<PathBuf> {
+    let s = path.to_string_lossy();
+    let rest = s.strip_prefix(r"\\")?.trim_end_matches('\\');
+    let (server, share) = rest.split_once('\\')?;
+    (!server.is_empty() && !share.is_empty() && !share.contains('\\')).then(|| PathBuf::from(format!(r"\\{server}")))
+}
+
+/// A server's disk shares (`NetShareEnum`, the `$` admin ones left out), asked on a thread of
+/// its own: a server that does not answer gives up after a few seconds, not the window.
+pub fn server_shares(server: &str) -> Result<Vec<FileEntry>, String> {
+    const WAIT: std::time::Duration = std::time::Duration::from_secs(4);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let name = server.to_string();
+    let _ = std::thread::Builder::new().name("liteshell-shares".into()).spawn(move || {
+        let _ = tx.send(enum_shares(&name));
+    });
+    let shares = rx.recv_timeout(WAIT).map_err(|_| format!("\\\\{server}: no answer"))??;
+    Ok(shares
+        .into_iter()
+        .map(|share| FileEntry {
+            path: PathBuf::from(format!("\\\\{server}\\{share}\\")),
+            name: share,
+            is_dir: true,
+            ejectable: false,
+            size: None,
+            modified: None,
+        })
+        .collect())
+}
+
+fn enum_shares(server: &str) -> Result<Vec<String>, String> {
+    use windows::Win32::NetworkManagement::NetManagement::{NetApiBufferFree, MAX_PREFERRED_LENGTH};
+    use windows::Win32::Storage::FileSystem::{NetShareEnum, SHARE_INFO_1, STYPE_DISKTREE, STYPE_MASK, STYPE_SPECIAL};
+    let wide: Vec<u16> = format!("\\\\{server}").encode_utf16().chain(std::iter::once(0)).collect();
+    let mut buf: *mut u8 = std::ptr::null_mut();
+    let (mut read, mut total) = (0u32, 0u32);
+    let status = unsafe { NetShareEnum(windows::core::PCWSTR(wide.as_ptr()), 1, &mut buf, MAX_PREFERRED_LENGTH, &mut read, &mut total, None) };
+    if status != 0 || buf.is_null() {
+        return Err(format!("NetShareEnum \\\\{server}: {status}"));
+    }
+    let rows = unsafe { std::slice::from_raw_parts(buf as *const SHARE_INFO_1, read as usize) };
+    let mut shares: Vec<String> = rows
+        .iter()
+        .filter(|r| r.shi1_type.0 & STYPE_MASK.0 == STYPE_DISKTREE.0 && r.shi1_type.0 & STYPE_SPECIAL.0 == 0)
+        .filter_map(|r| unsafe { r.shi1_netname.to_string() }.ok())
+        .filter(|n| !n.ends_with('$'))
+        .collect();
+    unsafe {
+        NetApiBufferFree(Some(buf as *const _));
+    }
+    shares.sort_by_key(|s| s.to_lowercase());
+    Ok(shares)
+}
+
+/// The user's Recent folder (`FOLDERID_Recent`): shortcuts to the files opened last.
+pub fn recent_folder() -> Option<PathBuf> {
+    known_folders::known_folder(&windows::Win32::UI::Shell::FOLDERID_Recent)
+}
+
+pub fn is_recent_folder(path: &Path) -> bool {
+    recent_folder().is_some_and(|r| r.as_os_str().eq_ignore_ascii_case(path.as_os_str()))
 }
 
 #[allow(dead_code)]
@@ -76,12 +195,20 @@ pub fn list_dir(path: &Path) -> Result<Vec<FileEntry>, String> {
 
 /// The folder's rows, folders first; hidden / system ones only with `show_hidden`.
 pub fn list_dir_with(path: &Path, show_hidden: bool) -> Result<Vec<FileEntry>, String> {
+    if let Some(server) = server_of(path) {
+        return server_shares(&server);
+    }
+    // Recent: the shortcuts only — the jump list stores beside them are not the user's.
+    let recent = is_recent_folder(path);
     let rd = fs::read_dir(path).map_err(|err| format!("read_dir {}: {err}", path.display()))?;
     let mut entries = Vec::new();
     for item in rd.flatten() {
         let path = item.path();
         let name = item.file_name().to_string_lossy().into_owned();
         let is_dir = item.file_type().map(|t| t.is_dir()).unwrap_or(false);
+        if recent && is_dir {
+            continue;
+        }
         // One `GetFileInformationByHandle`-free call: `DirEntry::metadata` comes from the
         // directory listing itself on Windows.
         let meta = item.metadata().ok();
@@ -118,7 +245,8 @@ pub fn own_folder_windows() -> bool {
 }
 
 /// Column the Files list is sorted by (folders always first).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum SortKey {
     #[default]
     Name,
@@ -500,6 +628,11 @@ pub struct ViewOptions {
     pub mode: ViewMode,
     /// Icon view: the icon / thumbnail side (DIP; Ctrl+wheel steps through `ICON_SIZES`).
     pub icon_px: u16,
+    /// The preview pane on the right (Alt+P, Explorer's «Область перегляду»).
+    pub preview: bool,
+    /// The table's «Змінено» / «Тип» / «Розмір» widths the user dragged (DIP; 0 = the
+    /// default); «Ім'я» takes the rest.
+    pub columns: [u16; 3],
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -542,7 +675,7 @@ impl ViewOptions {
 
 impl Default for ViewOptions {
     fn default() -> Self {
-        Self { show_hidden: false, show_ext: true, mode: ViewMode::Details, icon_px: 96 }
+        Self { show_hidden: false, show_ext: true, mode: ViewMode::Details, icon_px: 96, preview: false, columns: [0; 3] }
     }
 }
 
@@ -557,7 +690,8 @@ pub fn view_options() -> ViewOptions {
     *guard.get_or_insert_with(|| {
         fs::read_to_string(view_path())
             .ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
+            // A BOM (a file saved by Notepad / PowerShell) is not JSON: skipped.
+            .and_then(|t| serde_json::from_str(t.trim_start_matches('\u{feff}')).ok())
             .unwrap_or_default()
     })
 }
@@ -571,6 +705,120 @@ pub fn set_view_options(next: ViewOptions) {
     }
 }
 
+/// A folder's own view (Explorer remembers it per folder): table or icons, their size, the
+/// sort. `files_folders.json`, the folders seen last kept (`FOLDER_VIEWS_MAX`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct FolderView {
+    pub mode: ViewMode,
+    pub icon_px: u16,
+    pub sort: SortKey,
+    pub descending: bool,
+}
+
+const FOLDER_VIEWS_MAX: usize = 500;
+
+/// Most recent last.
+static FOLDER_VIEWS: std::sync::Mutex<Option<Vec<(String, FolderView)>>> = std::sync::Mutex::new(None);
+
+fn folder_key(folder: &Path) -> String {
+    folder.to_string_lossy().trim_end_matches(['\\', '/']).to_lowercase()
+}
+
+fn folder_views_path() -> PathBuf {
+    crate::logutil::app_dir().join("files_folders.json")
+}
+
+fn with_folder_views<R>(f: impl FnOnce(&mut Vec<(String, FolderView)>) -> R) -> R {
+    let mut guard = FOLDER_VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    let views = guard.get_or_insert_with(|| {
+        if cfg!(test) {
+            return Vec::new();
+        }
+        fs::read_to_string(folder_views_path())
+            .ok()
+            .and_then(|t| serde_json::from_str(t.trim_start_matches('\u{feff}')).ok())
+            .unwrap_or_default()
+    });
+    f(views)
+}
+
+/// The view `folder` was left with, if it has one of its own.
+pub fn folder_view(folder: &Path) -> Option<FolderView> {
+    let key = folder_key(folder);
+    with_folder_views(|views| views.iter().find(|(k, _)| *k == key).map(|(_, v)| *v))
+}
+
+/// `folder` keeps `view` from now on (and moves to the recent end).
+pub fn remember_folder_view(folder: &Path, view: FolderView) {
+    let key = folder_key(folder);
+    let json = with_folder_views(|views| {
+        if views.iter().any(|(k, v)| *k == key && *v == view) {
+            return None;
+        }
+        views.retain(|(k, _)| *k != key);
+        views.push((key, view));
+        if views.len() > FOLDER_VIEWS_MAX {
+            let extra = views.len() - FOLDER_VIEWS_MAX;
+            views.drain(..extra);
+        }
+        serde_json::to_string(views).ok()
+    });
+    if let Some(json) = json.filter(|_| !cfg!(test)) {
+        if let Err(err) = fs::write(folder_views_path(), json) {
+            crate::logutil::error(&format!("files: folder views save failed: {err}"));
+        }
+    }
+}
+
+/// The view options in `folder`: the global ones, its own table / icons and size over them.
+pub fn view_in(folder: Option<&Path>) -> ViewOptions {
+    let mut view = view_options();
+    if let Some(own) = folder.and_then(folder_view) {
+        view.mode = own.mode;
+        view.icon_px = own.icon_px;
+    }
+    view
+}
+
+/// Kinds the preview pane shows as text (by extension).
+pub fn is_text_kind(path: &Path) -> bool {
+    let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    matches!(
+        ext.as_str(),
+        "txt" | "md" | "log" | "ini" | "cfg" | "conf" | "toml" | "json" | "jsonc" | "xml" | "csv"
+            | "tsv" | "yaml" | "yml" | "rs" | "c" | "h" | "cpp" | "hpp" | "cs" | "py" | "js" | "ts"
+            | "tsx" | "jsx" | "html" | "htm" | "css" | "ps1" | "psm1" | "bat" | "cmd" | "sh" | "reg"
+            | "sql" | "lua" | "go" | "java" | "kt" | "rb" | "php" | "srt" | "nfo" | "gitignore"
+    )
+}
+
+/// The first lines of a text file for the preview pane: at most `PREVIEW_BYTES` read,
+/// UTF-8 (a BOM skipped; UTF-16 with its BOM decoded), `None` when it does not read as text.
+pub fn text_head(path: &Path) -> Option<String> {
+    const PREVIEW_BYTES: usize = 16 * 1024;
+    const PREVIEW_LINES: usize = 200;
+    use std::io::Read;
+    let mut buf = Vec::with_capacity(PREVIEW_BYTES);
+    fs::File::open(path).ok()?.take(PREVIEW_BYTES as u64).read_to_end(&mut buf).ok()?;
+    let text = if buf.starts_with(&[0xFF, 0xFE]) {
+        let units: Vec<u16> = buf[2..].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        String::from_utf16_lossy(&units)
+    } else {
+        let body = buf.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&buf);
+        // A binary file has NULs; a cut multi-byte character at the end is fine.
+        if body.contains(&0) {
+            return None;
+        }
+        String::from_utf8_lossy(body).into_owned()
+    };
+    Some(text.lines().take(PREVIEW_LINES).collect::<Vec<_>>().join("\n"))
+}
+
+/// How many items a folder holds (the preview pane), counted up to `cap`.
+pub fn child_count(folder: &Path, cap: usize) -> Option<usize> {
+    Some(fs::read_dir(folder).ok()?.take(cap).count())
+}
+
 /// Hidden / system by attribute, or a dot-file.
 fn is_hidden(name: &str, meta: Option<&fs::Metadata>) -> bool {
     use std::os::windows::fs::MetadataExt;
@@ -582,6 +830,10 @@ fn is_hidden(name: &str, meta: Option<&fs::Metadata>) -> bool {
 /// How a row's name reads: without the extension when extensions are off (folders keep
 /// theirs — «v1.2» is a folder name, not a type).
 pub fn shown_name(entry: &FileEntry, show_ext: bool) -> String {
+    // A shortcut never shows «.lnk» (Explorer's): it reads as what it points to.
+    if !entry.is_dir && entry.name.to_lowercase().ends_with(".lnk") {
+        return entry.name[..entry.name.len() - 4].to_string();
+    }
     if show_ext || entry.is_dir {
         return entry.name.clone();
     }
@@ -707,6 +959,181 @@ pub enum Undo {
     Moved(Vec<(PathBuf, PathBuf)>),
 }
 
+/// Batch rename (Explorer's, in a window of its own): `paths` in order get `pattern` — the
+/// first run of `#` becomes the number (zero-padded to the run's length or the count's
+/// width), without one « (n)» follows the name. Each file keeps its own extension; a folder
+/// gets the name alone. `Err` (and nothing renamed) for a bad name or a name taken.
+pub fn batch_targets(pattern: &str, paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
+    let pattern = pattern.trim();
+    if pattern.is_empty() || pattern.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|']) {
+        return Err(loc::t("Недопустиме ім'я", "Invalid name").to_string());
+    }
+    let width = paths.len().to_string().len();
+    let mut targets: Vec<PathBuf> = Vec::with_capacity(paths.len());
+    for (i, path) in paths.iter().enumerate() {
+        let n = i + 1;
+        let stem = match pattern.find('#') {
+            Some(at) => {
+                let run = pattern[at..].chars().take_while(|c| *c == '#').count();
+                let number = format!("{n:0w$}", w = run.max(width));
+                format!("{}{number}{}", &pattern[..at], &pattern[at + run..])
+            }
+            None => format!("{pattern} ({n})"),
+        };
+        let ext = if path.is_dir() {
+            String::new()
+        } else {
+            path.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default()
+        };
+        let parent = path.parent().ok_or_else(|| path.display().to_string())?;
+        targets.push(parent.join(format!("{stem}{ext}")));
+    }
+    let lower = |p: &Path| p.to_string_lossy().to_lowercase();
+    let sources: Vec<String> = paths.iter().map(|p| lower(p)).collect();
+    for (i, target) in targets.iter().enumerate() {
+        let key = lower(target);
+        let twice = targets[..i].iter().any(|t| lower(t) == key);
+        // Taken by an item that is not being renamed (one of the batch frees its name).
+        let taken = target.exists() && !sources.contains(&key);
+        if twice || taken {
+            let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            return Err(format!("{} «{name}»", loc::t("Ім'я вже зайняте:", "Name already taken:")));
+        }
+    }
+    Ok(targets)
+}
+
+/// Rename `paths` to `targets` (from `batch_targets`); through temporary names when a target
+/// is another item's current name. The pairs done, `(now, was)` — Ctrl+Z moves them back.
+pub fn batch_rename(paths: &[PathBuf], targets: &[PathBuf]) -> Result<Vec<(PathBuf, PathBuf)>, String> {
+    let lower = |p: &Path| p.to_string_lossy().to_lowercase();
+    let sources: Vec<String> = paths.iter().map(|p| lower(p)).collect();
+    let crossing = targets.iter().zip(paths).any(|(t, p)| lower(t) != lower(p) && sources.contains(&lower(t)));
+    let mut done: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut staged: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for (path, target) in paths.iter().zip(targets) {
+        if path == target {
+            continue;
+        }
+        let step = if crossing {
+            let stage = path.with_file_name(format!(".liteshell-rename-{}-{}", std::process::id(), staged.len()));
+            fs::rename(path, &stage).map(|()| stage)
+        } else {
+            fs::rename(path, target).map(|()| target.clone())
+        };
+        match step {
+            Ok(now) if crossing => staged.push((now, path.clone())),
+            Ok(now) => done.push((now, path.clone())),
+            Err(err) => return Err(format!("{}: {err}", path.display())).inspect_err(|_| undo_pairs(&done, &staged)),
+        }
+    }
+    for ((stage, was), target) in staged.iter().zip(targets.iter().zip(paths).filter(|(t, p)| t != p).map(|(t, _)| t)) {
+        if let Err(err) = fs::rename(stage, target) {
+            undo_pairs(&done, &staged);
+            return Err(format!("{}: {err}", was.display()));
+        }
+        done.push((target.clone(), was.clone()));
+    }
+    Ok(done)
+}
+
+/// A failed batch puts back what it moved (best effort).
+fn undo_pairs(done: &[(PathBuf, PathBuf)], staged: &[(PathBuf, PathBuf)]) {
+    for (now, was) in done.iter().chain(staged) {
+        if now.exists() && !was.exists() {
+            let _ = fs::rename(now, was);
+        }
+    }
+}
+
+/// A search through a folder and its subfolders (Enter in the filter field), on a thread of
+/// its own: the found rows grow in `found` (each named by its path under the folder), `done`
+/// once the walk ends; dropped — the walk stops.
+pub struct Search {
+    pub query: String,
+    pub found: std::sync::Arc<std::sync::Mutex<Vec<FileEntry>>>,
+    pub done: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Drop for Search {
+    fn drop(&mut self) {
+        self.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// At most this many rows (a search for «e» on a drive is not a list anyone reads).
+const SEARCH_MAX: usize = 5000;
+
+/// Start a search under `root` for names containing `query` (case-insensitive); `wake` is
+/// called (on the search thread) when rows came in and when it ends.
+pub fn search(root: &Path, query: &str, show_hidden: bool, wake: impl Fn() + Send + 'static) -> Search {
+    use std::sync::atomic::Ordering;
+    use std::sync::{Arc, Mutex, atomic::AtomicBool};
+    let found = Arc::new(Mutex::new(Vec::new()));
+    let done = Arc::new(AtomicBool::new(false));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (root, needle) = (root.to_path_buf(), query.trim().to_lowercase());
+    let (found_t, done_t, cancel_t) = (found.clone(), done.clone(), cancel.clone());
+    let _ = std::thread::Builder::new().name("liteshell-search".into()).spawn(move || {
+        let mut queue = std::collections::VecDeque::from([root.clone()]);
+        let mut batch: Vec<FileEntry> = Vec::new();
+        let mut total = 0usize;
+        let mut last_wake = std::time::Instant::now();
+        while let Some(dir) = queue.pop_front() {
+            if cancel_t.load(Ordering::Relaxed) || total >= SEARCH_MAX {
+                break;
+            }
+            let Ok(rows) = list_dir_with(&dir, show_hidden) else {
+                continue;
+            };
+            for mut row in rows {
+                // Junctions and symlinks are not walked into (loops, the same files twice).
+                let link = fs::symlink_metadata(&row.path).is_ok_and(|m| m.file_type().is_symlink());
+                if row.is_dir && !link {
+                    queue.push_back(row.path.clone());
+                }
+                if row.name.to_lowercase().contains(&needle) && total < SEARCH_MAX {
+                    if let Ok(rel) = row.path.strip_prefix(&root) {
+                        row.name = rel.display().to_string();
+                    }
+                    batch.push(row);
+                    total += 1;
+                }
+            }
+            if !batch.is_empty() && last_wake.elapsed() >= std::time::Duration::from_millis(150) {
+                found_t.lock().unwrap_or_else(|e| e.into_inner()).append(&mut batch);
+                last_wake = std::time::Instant::now();
+                wake();
+            }
+        }
+        found_t.lock().unwrap_or_else(|e| e.into_inner()).append(&mut batch);
+        done_t.store(true, Ordering::Relaxed);
+        wake();
+    });
+    Search { query: query.trim().to_string(), found, done, cancel }
+}
+
+/// Take a rename / move back (Ctrl+Z) or do it again (Ctrl+Y): the step that would reverse
+/// what was just done, `None` when nothing could be moved (a name taken meanwhile).
+pub fn undo_moves(step: &Undo) -> Option<Undo> {
+    match step {
+        Undo::Renamed { from, to } => {
+            (!from.exists() && fs::rename(to, from).is_ok()).then(|| Undo::Renamed { from: to.clone(), to: from.clone() })
+        }
+        Undo::Moved(pairs) => {
+            let mut back = Vec::new();
+            for (now, was) in pairs {
+                if !was.exists() && fs::rename(now, was).is_ok() {
+                    back.push((was.clone(), now.clone()));
+                }
+            }
+            (!back.is_empty()).then_some(Undo::Moved(back))
+        }
+        Undo::Created(_) => None,
+    }
+}
+
 /// What a paste into `dir` made: the names there now that were not there `before`.
 pub fn new_children(dir: &Path, before: &[PathBuf]) -> Vec<PathBuf> {
     fs::read_dir(dir)
@@ -716,6 +1143,114 @@ pub fn new_children(dir: &Path, before: &[PathBuf]) -> Vec<PathBuf> {
 
 pub fn children(dir: &Path) -> Vec<PathBuf> {
     fs::read_dir(dir).map(|rd| rd.flatten().map(|e| e.path()).collect()).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod batch_tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("LiteShellBatch-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn search_finds_names_in_subfolders() {
+        let dir = temp_dir("search");
+        fs::create_dir_all(dir.join("one").join("two")).unwrap();
+        fs::write(dir.join("Report.txt"), b"x").unwrap();
+        fs::write(dir.join("one").join("two").join("old report.md"), b"x").unwrap();
+        fs::write(dir.join("one").join("other.txt"), b"x").unwrap();
+        let s = search(&dir, "REPORT", false, || {});
+        let start = std::time::Instant::now();
+        while !s.done.load(std::sync::atomic::Ordering::Relaxed) && start.elapsed().as_secs() < 5 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let mut names: Vec<String> = s.found.lock().unwrap().iter().map(|e| e.name.clone()).collect();
+        names.sort();
+        assert_eq!(names, ["Report.txt", r"one\two\old report.md"]);
+        drop(s);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn long_paths_list_and_rename() {
+        let dir = temp_dir("long");
+        let mut deep = dir.clone();
+        while deep.as_os_str().len() < 300 {
+            deep = deep.join("a-rather-long-folder-name-for-the-test");
+        }
+        fs::create_dir_all(&deep).unwrap();
+        let file = deep.join("file.txt");
+        fs::write(&file, b"x").unwrap();
+        let rows = list_dir_with(&deep, false).unwrap();
+        assert_eq!(rows.len(), 1);
+        let targets = batch_targets("renamed", &[file.clone()]).unwrap();
+        batch_rename(&[file], &targets).unwrap();
+        assert!(targets[0].exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn undo_then_redo_a_batch() {
+        let dir = temp_dir("redo");
+        let a = dir.join("a.txt");
+        fs::write(&a, b"A").unwrap();
+        let paths = vec![a.clone()];
+        let targets = batch_targets("b", &paths).unwrap();
+        let done = batch_rename(&paths, &targets).unwrap();
+        let back = undo_moves(&Undo::Moved(done)).expect("undo");
+        assert!(a.exists() && !targets[0].exists());
+        let again = undo_moves(&back).expect("redo");
+        assert!(!a.exists() && targets[0].exists());
+        assert!(undo_moves(&again).is_some() && a.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn numbering_keeps_extensions_and_pads() {
+        let dir = temp_dir("names");
+        let paths: Vec<PathBuf> = ["b.jpg", "a.PNG", "c"].iter().map(|n| dir.join(n)).collect();
+        for p in &paths {
+            fs::write(p, b"x").unwrap();
+        }
+        let names = |pattern: &str| -> Vec<String> {
+            batch_targets(pattern, &paths)
+                .unwrap()
+                .iter()
+                .map(|t| t.file_name().unwrap().to_string_lossy().into_owned())
+                .collect()
+        };
+        assert_eq!(names("Trip"), ["Trip (1).jpg", "Trip (2).PNG", "Trip (3)"]);
+        assert_eq!(names("IMG_###"), ["IMG_001.jpg", "IMG_002.PNG", "IMG_003"]);
+        assert_eq!(names("# day"), ["1 day.jpg", "2 day.PNG", "3 day"]);
+        assert!(batch_targets("a/b", &paths).is_err());
+        assert!(batch_targets("  ", &paths).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_taken_name_stops_the_batch_and_crossing_names_swap() {
+        let dir = temp_dir("swap");
+        let a = dir.join("x (1).txt");
+        let b = dir.join("x (2).txt");
+        fs::write(&a, b"A").unwrap();
+        fs::write(&b, b"B").unwrap();
+        // Reversed order: each takes the other's name — through temporary names.
+        let paths = vec![b.clone(), a.clone()];
+        let targets = batch_targets("x", &paths).unwrap();
+        let done = batch_rename(&paths, &targets).unwrap();
+        assert_eq!(fs::read(&a).unwrap(), b"B");
+        assert_eq!(fs::read(&b).unwrap(), b"A");
+        assert_eq!(done.len(), 2);
+        // A name held by an item outside the batch: nothing happens.
+        fs::write(dir.join("y (1).txt"), b"other").unwrap();
+        assert!(batch_targets("y", &[a.clone()]).is_err());
+        assert_eq!(fs::read(&a).unwrap(), b"B");
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]
@@ -787,6 +1322,69 @@ mod nav_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Asks this PC's server service (run by hand: `cargo test -- --ignored local_shares`).
+    #[test]
+    #[ignore]
+    fn local_shares() {
+        let shares = list_dir_with(Path::new(r"\\localhost"), false).expect("localhost answers");
+        for share in &shares {
+            assert!(share.is_dir && share.path.to_string_lossy().starts_with(r"\\localhost\"), "{share:?}");
+            assert!(!share.name.ends_with('$'));
+        }
+        eprintln!("localhost shares: {:?}", shares.iter().map(|s| &s.name).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn network_names_and_servers() {
+        assert_eq!(network_drive_name('Z', r"\\nas\media"), r"media (\\nas) (Z:)");
+        assert!(network_drive_name('Y', "").ends_with("(Y:)"));
+        assert_eq!(server_of(Path::new(r"\\nas")), Some("nas".to_string()));
+        assert_eq!(server_of(Path::new(r"\\nas\")), Some("nas".to_string()));
+        assert_eq!(server_of(Path::new(r"\\nas\media")), None);
+        assert_eq!(server_of(Path::new(r"C:\nas")), None);
+        assert_eq!(server_of_share(Path::new(r"\\nas\media\")), Some(PathBuf::from(r"\\nas")));
+        assert_eq!(server_of_share(Path::new(r"\\nas\media\films")), None);
+        assert_eq!(server_of_share(Path::new(r"C:\media")), None);
+        let lnk = FileEntry { name: "Звіт.docx.lnk".into(), path: PathBuf::new(), is_dir: false, ejectable: false, size: None, modified: None };
+        assert_eq!(shown_name(&lnk, true), "Звіт.docx");
+    }
+
+    #[test]
+    fn folder_views_are_per_folder_and_bounded() {
+        let view = |px| FolderView { mode: ViewMode::Icons, icon_px: px, sort: SortKey::Size, descending: true };
+        remember_folder_view(Path::new(r"C:\Test\Photos"), view(192));
+        // The same folder however it is spelt.
+        assert_eq!(folder_view(Path::new(r"c:\test\photos\")), Some(view(192)));
+        assert_eq!(folder_view(Path::new(r"C:\Test\Other")), None);
+        for i in 0..FOLDER_VIEWS_MAX + 5 {
+            remember_folder_view(Path::new(&format!(r"C:\Many\{i}")), view(64));
+        }
+        // The oldest went first.
+        assert_eq!(folder_view(Path::new(r"C:\Test\Photos")), None);
+        assert_eq!(folder_view(Path::new(&format!(r"C:\Many\{}", FOLDER_VIEWS_MAX + 4))), Some(view(64)));
+    }
+
+    #[test]
+    fn text_head_reads_text_and_refuses_binary() {
+        let dir = std::env::temp_dir().join(format!("LiteShellPreviewTest-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let utf8 = dir.join("a.txt");
+        fs::write(&utf8, b"\xEF\xBB\xBFfirst\nsecond\n").unwrap();
+        assert_eq!(text_head(&utf8).as_deref(), Some("first\nsecond"));
+        let utf16 = dir.join("b.txt");
+        let mut bytes = vec![0xFF, 0xFE];
+        bytes.extend("тека".encode_utf16().flat_map(u16::to_le_bytes));
+        fs::write(&utf16, bytes).unwrap();
+        assert_eq!(text_head(&utf16).as_deref(), Some("тека"));
+        let binary = dir.join("c.txt");
+        fs::write(&binary, [0x4D, 0x5A, 0x00, 0x01]).unwrap();
+        assert_eq!(text_head(&binary), None);
+        assert_eq!(child_count(&dir, 10), Some(3));
+        assert_eq!(child_count(&dir, 2), Some(2));
+        assert!(is_text_kind(Path::new("x.RS")) && !is_text_kind(Path::new("x.exe")));
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn roots_resolve_some_known_folders() {

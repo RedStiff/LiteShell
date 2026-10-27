@@ -1104,6 +1104,8 @@ fn list_from_notify_settings() -> Vec<TrayIcon> {
         }
         let order = read_ui_order_list(root);
         let mut by_key: HashMap<String, TrayIcon> = HashMap::new();
+        // The open windows by program, made once for all the entries (on demand).
+        let mut owners: Option<HashMap<String, isize>> = None;
         let mut index = 0u32;
         loop {
             let mut name_buf = [0u16; 64];
@@ -1146,7 +1148,7 @@ fn list_from_notify_settings() -> Vec<TrayIcon> {
             let snapshot = reg_binary(sub, w!("IconSnapshot"));
             let _ = RegCloseKey(sub);
 
-            let (running, hwnd) = probe_notify_owner(&guid, uid, &exe);
+            let (running, hwnd) = probe_notify_owner(&guid, uid, &exe, &mut owners);
             // Skip stale history entries that are not live and not promoted.
             if !running && !promoted {
                 continue;
@@ -1155,8 +1157,7 @@ fn list_from_notify_settings() -> Vec<TrayIcon> {
             // Prefer live shell icon from the exe — IconSnapshot often keeps old badges
             // (Defender alert / Intel update) long after the app tip is fine.
             let rgba = if !exe.is_empty() {
-                icons::rgba_from_path(std::path::Path::new(&exe), crate::chrome::BAR_ICON_SIZE as i32)
-                    .or_else(|| snapshot.as_deref().and_then(png_bytes_to_rgba))
+                exe_icon_cached(&exe).or_else(|| snapshot.as_deref().and_then(png_bytes_to_rgba))
             } else {
                 snapshot.as_deref().and_then(png_bytes_to_rgba)
             };
@@ -1380,7 +1381,70 @@ fn png_bytes_to_rgba(bytes: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// Resolve owner hwnd without Explorer's Shell_NotifyIconGetRect.
-fn probe_notify_owner(guid: &GUID, uid: u32, exe: &str) -> (bool, isize) {
+/// A program's icon for the tray list, kept a few minutes: the list is read every two
+/// seconds, and taking the icon out of the exe each time (for every registry entry) was
+/// most of the bar's frame.
+fn exe_icon_cached(exe: &str) -> Option<Vec<u8>> {
+    const KEEP: std::time::Duration = std::time::Duration::from_secs(300);
+    static ICONS: Mutex<Option<HashMap<String, (std::time::Instant, Option<Vec<u8>>)>>> = Mutex::new(None);
+    let key = exe.to_ascii_lowercase();
+    if let Some(hit) = ICONS
+        .lock()
+        .ok()
+        .and_then(|m| m.as_ref()?.get(&key).filter(|(at, _)| at.elapsed() < KEEP).map(|(_, rgba)| rgba.clone()))
+    {
+        return hit;
+    }
+    let rgba = icons::rgba_from_path(std::path::Path::new(exe), crate::chrome::BAR_ICON_SIZE as i32);
+    if let Ok(mut m) = ICONS.lock() {
+        let m = m.get_or_insert_with(HashMap::new);
+        if m.len() > 256 {
+            m.clear();
+        }
+        m.insert(key, (std::time::Instant::now(), rgba.clone()));
+    }
+    rgba
+}
+
+/// The first top-level window of each program (lower-case exe path → hwnd): one pass over
+/// the windows, each process asked for its path once.
+fn windows_by_exe() -> HashMap<String, isize> {
+    use windows::Win32::UI::WindowsAndMessaging::EnumWindows;
+    unsafe extern "system" fn push(hwnd: HWND, lparam: LPARAM) -> windows::core::BOOL {
+        let list = unsafe { &mut *(lparam.0 as *mut Vec<(u32, isize)>) };
+        let mut pid = 0u32;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        }
+        if pid != 0 {
+            list.push((pid, hwnd.0 as isize));
+        }
+        windows::core::BOOL(1)
+    }
+    let mut list: Vec<(u32, isize)> = Vec::new();
+    unsafe {
+        let _ = EnumWindows(Some(push), LPARAM(&mut list as *mut _ as isize));
+    }
+    let mut done: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let mut out: HashMap<String, isize> = HashMap::new();
+    for (pid, hwnd) in list {
+        if !done.insert(pid) {
+            continue;
+        }
+        let path = icons::exe_path_for_window(HWND(hwnd as *mut _)).to_ascii_lowercase();
+        if !path.is_empty() {
+            out.entry(path).or_insert(hwnd);
+        }
+    }
+    out
+}
+
+fn probe_notify_owner(
+    guid: &GUID,
+    uid: u32,
+    exe: &str,
+    owners: &mut Option<HashMap<String, isize>>,
+) -> (bool, isize) {
     if let Ok(guard) = host_icons().lock() {
         if let Some(found) = guard.values().find(|icon| {
             (*guid != GUID::default() && icon.guid == *guid)
@@ -1395,8 +1459,9 @@ fn probe_notify_owner(guid: &GUID, uid: u32, exe: &str) -> (bool, isize) {
         }
     }
     if !exe.is_empty() {
-        if let Some(hwnd) = windows_for_exe(exe).into_iter().next() {
-            return (true, hwnd);
+        let owners = owners.get_or_insert_with(windows_by_exe);
+        if let Some(hwnd) = owners.get(&exe.to_ascii_lowercase()) {
+            return (true, *hwnd);
         }
     }
     (false, 0)

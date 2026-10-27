@@ -13,7 +13,7 @@ $ErrorActionPreference = "Stop"
 $repo = Split-Path $PSScriptRoot -Parent
 $release = Join-Path $repo "target\release"
 $binaries = @("liteshell.exe", "liteshell_tray_hook.dll")
-$scripts = @("install-liteshell.ps1", "uninstall-liteshell.ps1", "set-liteshell-shell.ps1", "restore-explorer-shell.ps1")
+$scripts = @("install-liteshell.ps1", "uninstall-liteshell.ps1", "set-liteshell-shell.ps1", "restore-explorer-shell.ps1", "diag-browser.ps1")
 
 if (-not $SkipBuild) {
     Push-Location $repo

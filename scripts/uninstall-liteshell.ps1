@@ -114,6 +114,19 @@ public class LiteShellUninstall {
     }
 }
 
+# Folders open in Explorer again: LiteShell's «Open in Files» default verb points at the exe
+# being removed (every folder would fail to open). Only our own verb and default.
+foreach ($class in "Directory", "Drive") {
+    $shellKey = "HKCU:\Software\Classes\$class\shell"
+    Remove-Item -Path "$shellKey\LiteShellFiles" -Recurse -Force -ErrorAction SilentlyContinue
+    $reg = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("Software\Classes\$class\shell", $true)
+    if ($reg) {
+        if ($reg.GetValue("") -eq "LiteShellFiles") { $reg.DeleteValue("", $false) }
+        $reg.Close()
+    }
+}
+Write-Host "Folder verb -> Explorer"
+
 $lnk = Join-Path ([Environment]::GetFolderPath("Programs")) "$ShortcutName.lnk"
 if (Test-Path $lnk) {
     Remove-Item -Path $lnk -Force

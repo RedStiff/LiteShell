@@ -217,20 +217,42 @@ pub fn pin_matches_task(pin_path: &str, pin_title: &str, exe_path: &str, window_
     true
 }
 
+/// A shortcut's target, kept this long: the bar matches every pin with every window each
+/// frame — resolving the `.lnk` (COM, a file read) each time cost ~20 ms a frame.
+const LNK_CACHE_FOR: std::time::Duration = std::time::Duration::from_secs(60);
+
 fn canonical_pin_key(path: &str) -> String {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::time::Instant;
+    static RESOLVED: Mutex<Option<HashMap<String, (Instant, String)>>> = Mutex::new(None);
     let p = Path::new(path);
-    let resolved = if p
+    let is_lnk = p
         .extension()
         .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("lnk"))
+        .is_some_and(|e| e.eq_ignore_ascii_case("lnk"));
+    if !is_lnk {
+        return path.to_lowercase();
+    }
+    if let Some(key) = RESOLVED
+        .lock()
+        .ok()
+        .and_then(|cache| cache.as_ref()?.get(path).filter(|(at, _)| at.elapsed() < LNK_CACHE_FOR).map(|(_, key)| key.clone()))
     {
-        crate::icons::resolve_lnk_target(p)
-            .map(|t| t.to_string_lossy().into_owned())
-            .unwrap_or_else(|| path.to_string())
-    } else {
-        path.to_string()
-    };
-    resolved.to_lowercase()
+        return key;
+    }
+    let key = crate::icons::resolve_lnk_target(p)
+        .map(|t| t.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_string())
+        .to_lowercase();
+    if let Ok(mut cache) = RESOLVED.lock() {
+        let cache = cache.get_or_insert_with(HashMap::new);
+        if cache.len() > 512 {
+            cache.clear();
+        }
+        cache.insert(path.to_string(), (Instant::now(), key.clone()));
+    }
+    key
 }
 
 pub fn reorder(pins: &mut Vec<Pin>, from: usize, to: usize) {

@@ -7,6 +7,19 @@ $winlogon = "HKCU:\Software\Microsoft\Windows NT\CurrentVersion\Winlogon"
 Set-ItemProperty -Path $winlogon -Name Shell -Value "explorer.exe" -Type String
 Write-Host "HKCU Winlogon Shell -> explorer.exe"
 
+# Folders open in Explorer again: LiteShell's «Open in Files» default verb goes (it points
+# at liteshell.exe — after an uninstall every folder would fail to open). Only our own.
+foreach ($class in "Directory", "Drive") {
+    $shellKey = "HKCU:\Software\Classes\$class\shell"
+    Remove-Item -Path "$shellKey\LiteShellFiles" -Recurse -Force -ErrorAction SilentlyContinue
+    $reg = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("Software\Classes\$class\shell", $true)
+    if ($reg) {
+        if ($reg.GetValue("") -eq "LiteShellFiles") { $reg.DeleteValue("", $false) }
+        $reg.Close()
+    }
+}
+Write-Host "Folder verb -> Explorer"
+
 # B5 revert (best-effort; mirrors slim_hosts::restore_declutter for the
 # kill-without-restore path). Deletes only values LiteShell created.
 $b5 = @(

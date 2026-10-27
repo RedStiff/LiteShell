@@ -180,6 +180,8 @@ struct Drag {
     moving: Option<bool>,
     /// Where it goes on drop.
     target: Option<(RECT, bool)>,
+    /// The rest of the target's layout (visible-frame rects): snap assist offers them.
+    others: Vec<RECT>,
     dpi: u32,
     location_hook: Option<HWINEVENTHOOK>,
 }
@@ -396,6 +398,7 @@ fn on_drag_moved() {
         return;
     };
     let mut target: Option<(RECT, bool)> = None;
+    let mut others: Vec<RECT> = Vec::new();
     with_overlay(|o| {
         o.dpi = dpi;
         let (size, cells) = picker_geometry(dpi);
@@ -416,6 +419,10 @@ fn on_drag_moved() {
             if let Some((l, c)) = hit {
                 let zone = frac_rect(pwork, LAYOUTS[l][c]);
                 target = Some((zone, false));
+                others = crate::snap_assist::others_in(LAYOUTS[l], LAYOUTS[l][c])
+                    .into_iter()
+                    .map(|f| frac_rect(pwork, f))
+                    .collect();
             } else if local.y > size.1 + scale(PICKER_KEEP_DIP, dpi)
                 || local.x < -scale(PICKER_KEEP_DIP, dpi)
                 || local.x > size.0 + scale(PICKER_KEEP_DIP, dpi)
@@ -429,7 +436,17 @@ fn on_drag_moved() {
         }
         if target.is_none() && o.hovered.is_none() {
             match edge_zone(pt, mon, work, dpi) {
-                Some(EdgeZone::Place(f)) => target = Some((frac_rect(work, f), f == MAXIMIZED)),
+                Some(EdgeZone::Place(f)) => {
+                    target = Some((frac_rect(work, f), f == MAXIMIZED));
+                    // A half: the other half; a quarter: the other three.
+                    others = LAYOUTS
+                        .iter()
+                        .find(|layout| layout.contains(&f) && (layout.len() == 2 || layout.len() == 4))
+                        .map(|layout| {
+                            crate::snap_assist::others_in(layout, f).into_iter().map(|g| frac_rect(work, g)).collect()
+                        })
+                        .unwrap_or_default();
+                }
                 Some(EdgeZone::Picker) if o.picker_at.is_none() => {
                     let x = work.left + (work.right - work.left - size.0) / 2;
                     let y = work.top + scale(GAP_DIP, dpi);
@@ -481,6 +498,7 @@ fn on_drag_moved() {
         if let Some(drag) = d.borrow_mut().as_mut() {
             if drag.hwnd == hwnd {
                 drag.target = target;
+                drag.others = others;
             }
         }
     });
@@ -579,6 +597,7 @@ fn start_drag(hwnd: HWND) {
             restore: window_snap::normal_rect(hwnd),
             moving: None,
             target: None,
+            others: Vec::new(),
             dpi,
             location_hook: (!location_hook.is_invalid()).then_some(location_hook),
         });
@@ -618,6 +637,7 @@ fn end_drag(hwnd: HWND) {
             let restore = window_snap::take_snapped(hwnd).unwrap_or(drag.restore);
             window_snap::place(hwnd, with_margins(hwnd, zone));
             window_snap::remember_zone(hwnd, restore);
+            crate::snap_assist::offer(hwnd, drag.others.clone());
             logutil::info(&format!(
                 "drag_snap: {:#x} → {},{} {}x{}",
                 hwnd.0 as isize,

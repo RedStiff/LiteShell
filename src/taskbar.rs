@@ -135,8 +135,10 @@ fn layout_for_hwnd(app_hwnd: Option<isize>) -> HKL {
     unsafe {
         if let Some(raw) = app_hwnd.filter(|h| *h != 0) {
             let hwnd = HWND(raw as *mut std::ffi::c_void);
-            let mut tid = 0u32;
-            let _ = GetWindowThreadProcessId(hwnd, Some(&mut tid));
+            // The thread is what it returns; its out-parameter is the process — a process
+            // id taken for the thread asked about no thread, and Windows answered with the
+            // default language (UK whatever the window typed in).
+            let tid = GetWindowThreadProcessId(hwnd, None);
             if tid != 0 {
                 return GetKeyboardLayout(tid);
             }

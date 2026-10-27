@@ -21,6 +21,9 @@ use crate::settings::Settings;
 
 /// `DWMWA_COLOR_DEFAULT` — back to the system border colour.
 const COLOR_DEFAULT: u32 = 0xFFFF_FFFF;
+/// `DWMWA_COLOR_NONE` — no border: a maximised window (it hangs past the screen edges, and
+/// its top border lay across the bar).
+const COLOR_NONE: u32 = 0xFFFF_FFFE;
 /// A new window (Explorer most of all) finishes its own frame setup after it is shown and
 /// can drop a border set that early — until it is this old every event re-applies.
 const SETTLE: Duration = Duration::from_secs(3);
@@ -183,7 +186,8 @@ fn apply_to(hwnd: HWND, config: Config) {
     };
     let state = guard.get_or_insert_with(State::default);
     let (class, scope) = scope_of(hwnd);
-    let wanted = wanted_color(config, scope);
+    let zoomed = unsafe { windows::Win32::UI::WindowsAndMessaging::IsZoomed(hwnd) }.as_bool();
+    let wanted = wanted_color(config, scope).map(|color| if zoomed { COLOR_NONE } else { color });
     let current = state
         .tinted
         .get(&key)

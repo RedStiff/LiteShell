@@ -288,7 +288,7 @@ unsafe fn hdrop_paths(hdrop: HDROP) -> Vec<PathBuf> {
     }
 }
 
-fn set_text(text: &str) -> bool {
+pub fn set_text(text: &str) -> bool {
     let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
     unsafe {
         let Ok(global) = GlobalAlloc(GMEM_MOVEABLE, wide.len() * 2) else {
