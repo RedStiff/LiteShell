@@ -808,6 +808,19 @@ pub fn wave_target(index: usize, center: Option<usize>) -> f32 {
     }
 }
 
+/// The most the wave lengthens a row of buttons `lens` long (whichever one is under the
+/// cursor): the room a dock keeps so the magnified row stays clear of its neighbours.
+pub fn wave_headroom(lens: &[f32]) -> f32 {
+    (0..lens.len())
+        .map(|center| {
+            lens.iter()
+                .enumerate()
+                .map(|(i, len)| (wave_target(i, Some(center)) - 1.0) * len)
+                .sum::<f32>()
+        })
+        .fold(0.0, f32::max)
+}
+
 pub fn wave_eased_value(from: f32, to: f32, progress: f32) -> f32 {
     let t = progress.clamp(0.0, 1.0);
     // Quintic smoothstep — softer than cubic; pairs with WAVE_ANIM_SECS ≈ 0.30.
@@ -1979,6 +1992,16 @@ mod tests {
         assert!(!cursor_on_auto_hide_edge(100, 1000, mon, 10, DockEdge::Bottom));
         assert!(cursor_on_auto_hide_edge(5, 100, mon, 10, DockEdge::Left));
         assert!(!cursor_on_auto_hide_edge(50, 100, mon, 10, DockEdge::Left));
+    }
+
+    #[test]
+    fn wave_headroom_is_the_widest_wave() {
+        assert_eq!(wave_headroom(&[]), 0.0);
+        assert_eq!(wave_headroom(&[36.0]), 36.0);
+        // Two neighbours each side at 1.5×: 36 + 4 × 18.
+        assert_eq!(wave_headroom(&[36.0; 7]), 108.0);
+        // At the end of a short row only one side has neighbours.
+        assert_eq!(wave_headroom(&[36.0; 2]), 54.0);
     }
 
     #[test]

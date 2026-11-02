@@ -79,14 +79,66 @@ pub fn hot_folder() -> Option<PathBuf> {
 fn set_hot(key: isize, hot: Option<PathBuf>) {
     let changed = with_spots(key, |s| {
         let changed = s.hot != hot;
-        s.hot = hot;
+        s.hot = hot.clone();
         changed
     });
     if changed {
         if let Some(redraw) = REDRAW.get() {
             redraw();
         }
+        ring(key, hot.as_ref());
     }
+}
+
+thread_local! {
+    /// The accent box over the folder a drag of Files' own rows hovers.
+    static RING: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+}
+
+/// A drag that started in Files runs the shell's modal loop on the UI thread: no frame is
+/// painted until it ends, so the lit row never showed. A small translucent window of the
+/// accent colour over the row does it instead (as the snap preview).
+fn ring(key: isize, hot: Option<&PathBuf>) {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Gdi::{ClientToScreen, CreateSolidBrush};
+    use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, ShowWindow};
+    let own_drag = !DRAGGING.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+    let row = hot.filter(|_| own_drag).and_then(|hot| {
+        let all = SPOTS.lock().unwrap_or_else(|e| e.into_inner());
+        let spots = &all.iter().find(|(k, _)| *k == key)?.1;
+        spots.folders.iter().find(|(_, path)| path == hot).map(|(r, _)| *r)
+    });
+    let Some(r) = row else {
+        let ring = RING.with(std::cell::Cell::get);
+        if ring != 0 {
+            unsafe {
+                let _ = ShowWindow(HWND(ring as *mut _), SW_HIDE);
+            }
+        }
+        return;
+    };
+    let mut ring = RING.with(std::cell::Cell::get);
+    if ring == 0 {
+        let brush = unsafe { CreateSolidBrush(crate::drag_snap::colorref(crate::chrome::accent())) };
+        if let Some(hwnd) = crate::drag_snap::make_overlay_window(
+            windows::core::w!("LiteShellFilesDropRing"),
+            crate::drag_snap::preview_proc,
+            brush,
+            90,
+        ) {
+            ring = hwnd.0 as isize;
+            RING.with(|c| c.set(ring));
+        } else {
+            return;
+        }
+    }
+    let mut a = POINT { x: r[0] as i32, y: r[1] as i32 };
+    let mut b = POINT { x: r[2] as i32, y: r[3] as i32 };
+    unsafe {
+        let _ = ClientToScreen(HWND(key as *mut _), &mut a);
+        let _ = ClientToScreen(HWND(key as *mut _), &mut b);
+    }
+    crate::drag_snap::show_at(HWND(ring as *mut _), RECT { left: a.x, top: a.y, right: b.x, bottom: b.y });
 }
 
 /// Where a drop at `client` of window `key` goes: the folder row under it, else the open
@@ -145,6 +197,7 @@ pub fn drag_out(hwnd: HWND, paths: &[PathBuf]) -> Option<DROPEFFECT> {
         SHDoDragDrop(Some(hwnd), &data, None::<&IDropSource>, DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK)
     };
     DRAGGING.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    ring(hwnd.0 as isize, None);
     match result {
         Ok(effect) => Some(effect),
         Err(err) => {

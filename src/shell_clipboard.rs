@@ -286,8 +286,12 @@ mod tests {
         assert_eq!(units, expected);
     }
 
-    /// Real clipboard round-trip (overwrites, then empties, the user's clipboard).
+    /// Real clipboard round-trip (overwrites, then empties, the user's clipboard). By hand
+    /// only (`cargo test -- --ignored files_round_trip`): a clipboard monitor running beside
+    /// it (LiteShell's own Win+V history, Windows' history) takes the clipboard over between
+    /// the set and the get, and the run failed for no fault of the code.
     #[test]
+    #[ignore]
     fn files_round_trip_through_clipboard() {
         let dir = std::env::temp_dir().join(format!("LiteShellClipTest-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

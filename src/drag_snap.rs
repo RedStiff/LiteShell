@@ -207,7 +207,7 @@ fn blend(a: egui::Color32, b: egui::Color32, t: f32) -> egui::Color32 {
     egui::Color32::from_rgb(mix(a.r(), b.r()), mix(a.g(), b.g()), mix(a.b(), b.b()))
 }
 
-fn colorref(c: egui::Color32) -> COLORREF {
+pub(crate) fn colorref(c: egui::Color32) -> COLORREF {
     COLORREF(u32::from(c.r()) | u32::from(c.g()) << 8 | u32::from(c.b()) << 16)
 }
 
@@ -227,7 +227,7 @@ pub fn install() {
     logutil::info(&format!("drag_snap: installed={}", !hook.is_invalid()));
 }
 
-unsafe extern "system" fn preview_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+pub(crate) unsafe extern "system" fn preview_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
 }
 
@@ -239,7 +239,7 @@ unsafe extern "system" fn picker_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
     unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
 }
 
-fn make_overlay_window(class: windows::core::PCWSTR, proc_: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT, brush: HBRUSH, alpha: u8) -> Option<HWND> {
+pub(crate) fn make_overlay_window(class: windows::core::PCWSTR, proc_: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT, brush: HBRUSH, alpha: u8) -> Option<HWND> {
     unsafe {
         let instance = GetModuleHandleW(None).ok()?;
         let wc = WNDCLASSW {
@@ -299,7 +299,7 @@ fn with_overlay<R>(f: impl FnOnce(&mut Overlay) -> R) -> Option<R> {
     })
 }
 
-fn show_at(hwnd: HWND, r: RECT) {
+pub(crate) fn show_at(hwnd: HWND, r: RECT) {
     unsafe {
         let _ = SetWindowPos(
             hwnd,

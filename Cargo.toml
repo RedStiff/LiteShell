@@ -20,7 +20,9 @@ crate-type = ["cdylib"]
 [dependencies]
 egui = "0.32"
 egui_glow = { version = "0.32", default-features = false, features = ["winit"] }
-egui-winit = { version = "0.32", default-features = false }
+egui-winit = { version = "0.32", default-features = false, features = ["clipboard"] }
+# Already in through egui-winit's clipboard: Paste in the text fields' right-click menu.
+arboard = { version = "3.3", default-features = false }
 glutin = "0.32"
 glutin-winit = "0.5"
 glow = "0.16"

@@ -18,7 +18,7 @@ use windows::core::{Interface, w};
 use crate::logutil;
 
 /// How long a new Explorer window gets to reach its folder before it is left alone.
-const SETTLE: Duration = Duration::from_millis(2500);
+const SETTLE: Duration = Duration::from_millis(4000);
 
 /// Set by LiteShell right before it opens an Explorer window on purpose («У Explorer»):
 /// that window is not taken over (any process of the session may set it).
@@ -67,9 +67,11 @@ pub fn on_window_shown(hwnd: HWND, class: &str) {
                 let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
             }
             let started = Instant::now();
+            // When the folder first showed: «show in folder» selects the file a moment after.
+            let mut folder_seen: Option<Instant> = None;
             while started.elapsed() < SETTLE {
                 std::thread::sleep(Duration::from_millis(150));
-                match read_and_close(raw) {
+                match read_and_close(raw, &mut folder_seen) {
                     Some(Some(target)) => {
                         logutil::info(&format!("explorer takeover: {} → Files", target.display()));
                         crate::files_host::open(Some(&target));
@@ -86,7 +88,9 @@ pub fn on_window_shown(hwnd: HWND, class: &str) {
 
 /// `None` = not ready yet; `Some(None)` = not a real folder (left open); `Some(Some(path))`
 /// = closed, open `path` (the one selected file, else the folder) in Files.
-fn read_and_close(hwnd: isize) -> Option<Option<PathBuf>> {
+fn read_and_close(hwnd: isize, folder_seen: &mut Option<Instant>) -> Option<Option<PathBuf>> {
+    /// How long a shown folder may stay without a selection before it is taken as is.
+    const SELECTION_WAIT: Duration = Duration::from_millis(1200);
     unsafe {
         let windows: IShellWindows = CoCreateInstance(&ShellWindows, None, CLSCTX_ALL).ok()?;
         let count = windows.Count().ok()?;
@@ -116,6 +120,13 @@ fn read_and_close(hwnd: isize) -> Option<Option<PathBuf>> {
                     .and_then(|item| item.Path().ok())
                     .map(|p| PathBuf::from(p.to_string()))
             });
+            // «Show in folder» (`explorer /select,…`, `SHOpenFolderAndSelectItems`): Explorer
+            // selects the file only after the folder shows — closed at once, Files got the
+            // folder without it. Wait a little for a selection.
+            let seen = *folder_seen.get_or_insert_with(Instant::now);
+            if selected.is_none() && seen.elapsed() < SELECTION_WAIT {
+                return None;
+            }
             let _ = browser.Quit();
             return Some(Some(selected.filter(|p| p.exists()).unwrap_or(folder)));
         }

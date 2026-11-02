@@ -36,7 +36,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetWindowLongPtrW, SetWindowPos, ShowWindow, CW_USEDEFAULT, GWLP_USERDATA, GWLP_WNDPROC,
     HICON, HMENU, HWND_BROADCAST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE,
     SW_SHOWNOACTIVATE, WINDOW_EX_STYLE, WM_CONTEXTMENU, WM_COPYDATA, WM_CREATE, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_NCCREATE, WM_NULL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_USER, WNDCLASSW,
+    WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NCCREATE, WM_NULL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_USER, WNDCLASSW,
     WS_POPUP,
 };
 
@@ -585,9 +585,20 @@ pub fn open_native_overflow() -> bool {
     false
 }
 
+/// Which click a tray icon got.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum NotifyClick {
+    Left,
+    /// The second click of a double click: Explorer sends `WM_LBUTTONDBLCLK` + up after
+    /// the first click's down + up. Programs that open on a double click (µTorrent)
+    /// never opened without it.
+    Double,
+    Right,
+}
+
 /// Activate a tray icon by posting to the owner window's uCallbackMessage.
 /// Returns false when callback is unknown (own host not receiving NIM_ADD yet).
-pub fn click_notify_icon_button(icon: &TrayIcon, right: bool) -> bool {
+pub fn click_notify_icon_button(icon: &TrayIcon, click: NotifyClick) -> bool {
     let Some((hwnd, uid, callback)) = resolve_notify_target(icon) else {
         logutil::info(&format!(
             "tray click deferred (no own callback yet) title={}",
@@ -596,16 +607,16 @@ pub fn click_notify_icon_button(icon: &TrayIcon, right: bool) -> bool {
         return false;
     };
     let version = resolve_notify_version(icon);
-    post_notify_click(hwnd, uid, callback, version, right);
+    post_notify_click(hwnd, uid, callback, version, click);
     logutil::info(&format!(
-        "tray {}-click hwnd={hwnd:#x} uid={uid} cb={callback} ver={version} title={}",
-        if right { "right" } else { "left" },
+        "tray {click:?} click hwnd={hwnd:#x} uid={uid} cb={callback} ver={version} title={}",
         icon.title
     ));
     true
 }
 
-fn post_notify_click(hwnd: isize, uid: u32, callback: u32, version: u32, right: bool) {
+fn post_notify_click(hwnd: isize, uid: u32, callback: u32, version: u32, click: NotifyClick) {
+    let right = click == NotifyClick::Right;
     let window = HWND(hwnd as *mut core::ffi::c_void);
     if !unsafe { IsWindow(Some(window)).as_bool() } {
         logutil::info(&format!("tray click: IsWindow=0 hwnd={hwnd:#x}"));
@@ -617,24 +628,28 @@ fn post_notify_click(hwnd: isize, uid: u32, callback: u32, version: u32, right: 
         if pid != 0 {
             let _ = AllowSetForegroundWindow(pid);
         }
-        // TrackPopupMenu in many tray apps needs the owner foreground.
-        let _ = SetForegroundWindow(window);
+        // TrackPopupMenu in many tray apps needs the owner foreground. Not on a left click:
+        // a program that hides to the tray (µTorrent) read its own window in front as
+        // "already open" and hid it again — Explorer only allows it to come forward.
+        if right {
+            let _ = SetForegroundWindow(window);
+        }
 
         let mut cursor = windows::Win32::Foundation::POINT::default();
         let _ = GetCursorPos(&mut cursor);
 
         // Match Explorer/zebar: mouse DOWN+UP, then v3+ extras (NIN_SELECT / WM_CONTEXTMENU).
         // SendNotifyMessage — async, no UI deadlock (unlike SendMessage+AttachThreadInput).
-        let mouse: &[u32] = if right {
-            &[WM_RBUTTONDOWN, WM_RBUTTONUP]
-        } else {
-            &[WM_LBUTTONDOWN, WM_LBUTTONUP]
+        let mouse: &[u32] = match click {
+            NotifyClick::Right => &[WM_RBUTTONDOWN, WM_RBUTTONUP],
+            NotifyClick::Double => &[WM_LBUTTONDBLCLK, WM_LBUTTONUP],
+            NotifyClick::Left => &[WM_LBUTTONDOWN, WM_LBUTTONUP],
         };
         for &ev in mouse {
             notify_icon_message(window, callback, uid, version, ev, cursor);
         }
         // Explorer sends NIN_SELECT / WM_CONTEXTMENU for notify version >= 3.
-        if version >= 3 {
+        if version >= 3 && click != NotifyClick::Double {
             let extra = if right { WM_CONTEXTMENU } else { NIN_SELECT };
             notify_icon_message(window, callback, uid, version, extra, cursor);
         }
@@ -2167,12 +2182,90 @@ unsafe extern "system" fn tray_host_wndproc(
                 if cds.dw_data == 0 {
                     return LRESULT(crate::appbar_host::handle(cds.lp_data, cds.cb_data as usize));
                 }
+                // dwData 3 = `Shell_NotifyIconGetRect`: where the program's icon is.
+                if cds.dw_data == 3 && !cds.lp_data.is_null() {
+                    let bytes = unsafe { std::slice::from_raw_parts(cds.lp_data, cds.cb_data as usize) };
+                    return LRESULT(icon_rect_answer(bytes, icon_rect));
+                }
             }
             handle_copydata(lparam);
             LRESULT(1)
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
+}
+
+/// Where the tray icons are on screen (physical pixels), as the bar last painted them, and
+/// the overflow chevron the hidden ones sit behind — the answer to `Shell_NotifyIconGetRect`.
+struct IconRects {
+    shown: Vec<(isize, u32, GUID, (i32, i32, i32, i32))>,
+    overflow: Option<(i32, i32, i32, i32)>,
+    /// The icons in the open overflow panel (empty while it is closed).
+    in_panel: Vec<(isize, u32, GUID, (i32, i32, i32, i32))>,
+}
+
+static ICON_RECTS: Mutex<IconRects> =
+    Mutex::new(IconRects { shown: Vec::new(), overflow: None, in_panel: Vec::new() });
+
+/// The overflow panel painted these icons there; empty when it closes.
+pub fn set_panel_icon_rects(in_panel: Vec<(isize, u32, GUID, (i32, i32, i32, i32))>) {
+    if let Ok(mut rects) = ICON_RECTS.lock() {
+        rects.in_panel = in_panel;
+    }
+}
+
+/// The bar painted these icons there (screen pixels: left, top, right, bottom).
+pub fn set_icon_rects(shown: Vec<(isize, u32, GUID, (i32, i32, i32, i32))>, overflow: Option<(i32, i32, i32, i32)>) {
+    if let Ok(mut rects) = ICON_RECTS.lock() {
+        rects.shown = shown;
+        rects.overflow = overflow;
+    }
+}
+
+/// The rect of icon (`hwnd`, `uid`) — or `guid` — on the bar, else in the open overflow
+/// panel, else the overflow chevron (where a hidden icon is).
+fn icon_rect(hwnd: isize, uid: u32, guid: GUID) -> Option<(i32, i32, i32, i32)> {
+    let rects = ICON_RECTS.lock().ok()?;
+    let find = |list: &[(isize, u32, GUID, (i32, i32, i32, i32))]| {
+        list.iter()
+            .find(|(h, u, g, _)| (guid != GUID::zeroed() && *g == guid) || (*h == hwnd && *u == uid))
+            .map(|(_, _, _, r)| *r)
+    };
+    find(&rects.shown).or_else(|| find(&rects.in_panel)).or(rects.overflow)
+}
+
+/// `Shell_NotifyIconGetRect`: `WM_COPYDATA` with `dwData` 3 to the taskbar, the data a
+/// `NOTIFYICONIDENTIFIER` of the tray's own (magic, what is asked — 1 the top left corner,
+/// 2 the size —, size, 4 bytes unused, hwnd, uid, guid). The answer is a `MAKELONG(x, y)` pair: the corner,
+/// or width and height (the caller adds them to the corner: answering the bottom right
+/// corner there gave rects twice the screen wide); 0 when the icon is unknown. Without it
+/// a program's tray popup went anywhere.
+fn icon_rect_answer(bytes: &[u8], rect_of: impl Fn(isize, u32, GUID) -> Option<(i32, i32, i32, i32)>) -> isize {
+    if bytes.len() < 24 || u32_at(bytes, 0) != TRAY_MAGIC {
+        return 0;
+    }
+    let corner = u32_at(bytes, 4);
+    let hwnd = u32_at(bytes, 16) as isize;
+    let uid = u32_at(bytes, 20);
+    let guid = bytes
+        .get(24..40)
+        .map(|g| GUID::from_u128(u128::from_be_bytes(guid_be(g))))
+        .unwrap_or(GUID::zeroed());
+    let Some((left, top, right, bottom)) = rect_of(hwnd, uid, guid) else {
+        return 0;
+    };
+    let (x, y) = if corner == 2 { (right - left, bottom - top) } else { (left, top) };
+    ((x as u16 as u32) | ((y as u16 as u32) << 16)) as i32 as isize
+}
+
+/// A GUID's 16 wire bytes (little-endian fields) as the big-endian `u128` of `GUID::from_u128`.
+fn guid_be(g: &[u8]) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    out[0..4].copy_from_slice(&[g[3], g[2], g[1], g[0]]);
+    out[4..6].copy_from_slice(&[g[5], g[4]]);
+    out[6..8].copy_from_slice(&[g[7], g[6]]);
+    out[8..16].copy_from_slice(&g[8..16]);
+    out
 }
 
 fn handle_copydata(lparam: LPARAM) {
@@ -2420,4 +2513,32 @@ fn utf16z_from_bytes(bytes: &[u8]) -> String {
         .collect();
     let end = tip.iter().position(|&c| c == 0).unwrap_or(tip.len());
     String::from_utf16_lossy(&tip[..end]).trim().to_string()
+}
+
+#[cfg(test)]
+mod icon_rect_tests {
+    use super::*;
+
+    fn request(corner: u32, hwnd: u32, uid: u32) -> Vec<u8> {
+        let mut b = Vec::new();
+        for v in [TRAY_MAGIC, corner, 40, 0, hwnd, uid] {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        b.extend_from_slice(&[0u8; 16]);
+        b
+    }
+
+    #[test]
+    fn corners_come_back_packed() {
+        let rect = |h: isize, u: u32, _g: GUID| (h == 0x1021a && u == 7).then_some((2300, 1540, 2340, 1580));
+        let top_left = icon_rect_answer(&request(1, 0x1021a, 7), rect);
+        assert_eq!((top_left & 0xffff, (top_left >> 16) & 0xffff), (2300, 1540));
+        let size = icon_rect_answer(&request(2, 0x1021a, 7), rect);
+        assert_eq!((size & 0xffff, (size >> 16) & 0xffff), (40, 40));
+        // Unknown icon, bad magic: 0 (the call fails as it would in Explorer).
+        assert_eq!(icon_rect_answer(&request(1, 1, 1), rect), 0);
+        let mut bad = request(1, 0x1021a, 7);
+        bad[0] = 0;
+        assert_eq!(icon_rect_answer(&bad, rect), 0);
+    }
 }

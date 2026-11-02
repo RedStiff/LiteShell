@@ -275,7 +275,7 @@ pub fn wallpaper_places() -> Vec<FileEntry> {
                 is_dir: true,
                 ejectable: false,
                 size: None,
-                modified: None,
+                modified: None, created: None,
             });
         }
     };
@@ -546,6 +546,7 @@ pub fn paint_color_picker(ui: &mut egui::Ui, picker: &ColorPicker) -> Option<Col
                             .desired_width(96.0)
                             .char_limit(7),
                     );
+                    let field = crate::ui::text_edit_menu(field, &mut next.hex);
                     if field.changed() {
                         if let Some(rgb) = parse_hex(&next.hex) {
                             next.rgb = rgb;
@@ -754,7 +755,7 @@ mod tests {
             is_dir: true,
             ejectable: false,
             size: None,
-            modified: None,
+            modified: None, created: None,
         }];
         let temp = std::env::temp_dir();
         assert_eq!(

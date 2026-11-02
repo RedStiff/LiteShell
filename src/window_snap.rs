@@ -203,10 +203,11 @@ fn neighbour(areas: &[RECT], current: RECT, side: Side) -> Option<RECT> {
         })
 }
 
-/// The window's normal (restored) rect in screen coordinates, maximized or not.
+/// The window's normal (restored) rect in screen coordinates, maximized, minimized or not
+/// (a minimized window's own rect is the -32000 parking spot).
 pub(crate) fn normal_rect(hwnd: HWND) -> RECT {
     unsafe {
-        if IsZoomed(hwnd).as_bool() {
+        if IsZoomed(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
             let mut placement = WINDOWPLACEMENT {
                 length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
                 ..Default::default()

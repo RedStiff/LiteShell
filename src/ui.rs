@@ -268,6 +268,8 @@ pub enum UserEvent {
     OpenWith(PathBuf),
     /// The Files window at a folder (AutoPlay of a USB drive).
     OpenFilesAt(PathBuf),
+    /// The shell asked Files window `hwnd` to select a file («show in folder»).
+    FilesSelectIn(isize, PathBuf),
     /// The folder Files shows changed on disk (`files::watch_dir`).
     FilesChanged(PathBuf),
     /// A thumbnail is ready / a drag lit another folder row: repaint Files.
@@ -433,7 +435,13 @@ enum DisplayCmd {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum FilesSel {
     Click { index: usize, ctrl: bool, shift: bool },
-    Step { delta: i32, shift: bool },
+    /// Arrows / Home / End / Page: `ctrl` moves the focus alone (the selection stays),
+    /// `shift` stretches the selection from the anchor (with `ctrl`: added to it).
+    Step { delta: i32, shift: bool, ctrl: bool },
+    /// Space: the row in focus selected; Ctrl+Space: in or out of the selection.
+    Toggle { ctrl: bool },
+    /// Every row not selected becomes selected, and the other way round.
+    Invert,
     All,
     Open,
     Copy { cut: bool },
@@ -644,7 +652,8 @@ enum BarCmd {
     ToggleBluetooth,
     ToggleOverflow,
     ToggleSeatOverflow,
-    ClickTray(TrayIcon),
+    /// A left click on a tray icon; `true` = the second of a double click.
+    ClickTray(TrayIcon, bool),
     /// Native right-click menu for a tray icon (Explorer / owner hwnd).
     ContextTray(TrayIcon),
     ToggleCornerTray(String),
@@ -707,6 +716,10 @@ enum BarCmd {
     FilesTab(usize),
     FilesTabClose(usize),
     FilesTabNew(Option<std::path::PathBuf>),
+    /// A tab dragged along the strip: from, to (strip order).
+    FilesTabMove(usize, usize),
+    /// A tab dragged out of the window: a window of its own.
+    FilesTabDetach(usize),
     FilesUndo,
     FilesView(crate::files::ViewOptions),
     FilesOpenExplorer,
@@ -803,12 +816,20 @@ pub fn run_files_host(path: Option<PathBuf>) {
     open_with::set_opener(move |path| {
         let _ = open_with_proxy.send_event(UserEvent::OpenWith(path));
     });
+    let select_proxy = proxy.clone();
+    crate::files_shellwindow::set_select_sink(move |hwnd, path| {
+        let _ = select_proxy.send_event(UserEvent::FilesSelectIn(hwnd, path));
+    });
     logutil::info(&format!("files host: start at {path:?}"));
     // The shell's «open this folder» (Win+E, a folder opened anywhere) comes here.
     let ipc_proxy = proxy.clone();
     crate::files_host::serve(move |folder| {
         let _ = ipc_proxy.send_event(UserEvent::OpenFilesAt(folder));
     });
+    // Pending in the shell's window list before the window exists («show in folder» waits).
+    if let Some(folder) = path.as_deref().filter(|p| p.is_dir()) {
+        crate::files_shellwindow::register_pending(folder);
+    }
     let mut app = ShellApp::new(Vec::new(), proxy);
     app.files_host = true;
     app.files_host_start = Some(path.unwrap_or_default());
@@ -1100,6 +1121,11 @@ impl GlowSurface {
     }
 
     pub(crate) fn on_window_event(&mut self, event: &WindowEvent) -> bool {
+        // The click that picked a text field's menu item also reaches the window under the
+        // menu (Files: a breadcrumb or a row under it navigated, the pasted text was gone).
+        if matches!(event, WindowEvent::MouseInput { .. }) && text_menu_just_closed() {
+            return false;
+        }
         self.egui_glow
             .on_window_event(self.gl_window.window(), event)
             .repaint
@@ -1159,6 +1185,14 @@ impl GlowSurface {
         // can succeed while GetFocus is elsewhere and winit never emits Focused(true).
         if window_has_keyboard_focus(self.hwnd()) || self.window().has_focus() {
             self.egui_glow.egui_winit.egui_input_mut().focused = true;
+        }
+        if let Some(hwnd) = self.hwnd() {
+            let mut origin = POINT::default();
+            if unsafe { ClientToScreen(hwnd, &mut origin) }.as_bool() {
+                self.egui_glow
+                    .egui_ctx
+                    .data_mut(|d| d.insert_temp(Id::new(CLIENT_ORIGIN_PX), (origin.x, origin.y)));
+            }
         }
         self.egui_glow.run(self.gl_window.window(), paint);
         // egui_glow applies viewport resize/move; snap back before present.
@@ -2377,6 +2411,12 @@ impl ShellApp {
             return;
         }
         if let Some(hwnd) = pop.surface.hwnd() {
+            // Minimised from its own header it is still "open": opening it again restores
+            // it (focus alone left Personalize in the taskbar — "did not open twice").
+            use windows::Win32::UI::WindowsAndMessaging::{IsIconic, ShowWindow, SW_RESTORE};
+            if unsafe { IsIconic(hwnd) }.as_bool() {
+                let _ = unsafe { ShowWindow(hwnd, SW_RESTORE) };
+            }
             force_keyboard_focus(hwnd);
         } else {
             pop.surface.window().focus_window();
@@ -2470,7 +2510,7 @@ impl ShellApp {
                 | BarCmd::OpenWinX
                 | BarCmd::OpenControlPanel
                 | BarCmd::OpenSearch
-                | BarCmd::ClickTray(_)
+                | BarCmd::ClickTray(..)
                 | BarCmd::ContextTray(_)
                 | BarCmd::ToggleCornerTray(_)
         )
@@ -2734,7 +2774,9 @@ impl ShellApp {
             |hwnd: isize| hwnd != 0 && !ours.contains(&hwnd) && !hwnd_in_this_process(hwnd);
         // A new press only: a slider dragged out of its flyout (button held since an
         // earlier poll, or the mouse captured by a LiteShell window) is not a click away.
-        let new_press = pressed && !was_down && unsafe { GetCapture() }.0.is_null();
+        // The click that picked an item of a text field's menu landed outside the flyout.
+        let menu_click = TEXT_MENU_CLOSED.swap(false, std::sync::atomic::Ordering::Relaxed);
+        let new_press = pressed && !was_down && !menu_click && unsafe { GetCapture() }.0.is_null();
         let clicked_away = new_press && foreign(window_under_cursor());
         // Opening a flyout shuffles the foreground (native Start dismiss, focus grab).
         let now = Instant::now();
@@ -3991,6 +4033,7 @@ impl ShellApp {
                 icon_px: view.icon_px,
                 sort: self.files_sort.0,
                 descending: self.files_sort.1,
+                group: view.group,
             },
         );
     }
@@ -4015,6 +4058,7 @@ impl ShellApp {
         match crate::files::list_dir_with(&path, view.show_hidden) {
             Ok(mut entries) => {
                 crate::files::sort_entries(&mut entries, self.files_sort.0, self.files_sort.1);
+                crate::files::group_entries(&mut entries, crate::files::view_in(Some(&path)).group);
                 // The same folder again (reload): the selection follows its paths.
                 let same = self.files_cwd.as_deref() == Some(path.as_path());
                 // Another folder: the filter goes (as Explorer's search box does), the
@@ -4100,7 +4144,7 @@ impl ShellApp {
                 }
                 self.files_focus = Some(index);
             }
-            FilesSel::Step { delta, shift } => {
+            FilesSel::Step { delta, shift, ctrl } => {
                 if count == 0 {
                     return;
                 }
@@ -4109,7 +4153,19 @@ impl ShellApp {
                 let to = (from + i64::from(delta)).clamp(0, count as i64 - 1) as usize;
                 if shift {
                     let anchor = self.files_anchor.unwrap_or(to).min(count - 1);
-                    self.files_selected = (anchor.min(to)..=anchor.max(to)).collect();
+                    let range = anchor.min(to)..=anchor.max(to);
+                    if ctrl {
+                        // Ctrl+Shift: the range joins what is selected.
+                        for i in range {
+                            if !self.files_selected.contains(&i) {
+                                self.files_selected.push(i);
+                            }
+                        }
+                    } else {
+                        self.files_selected = range.collect();
+                    }
+                } else if ctrl {
+                    // Ctrl: the focus alone walks (Ctrl+Space then picks rows apart).
                 } else {
                     self.files_selected = vec![to];
                     self.files_anchor = Some(to);
@@ -4119,6 +4175,24 @@ impl ShellApp {
             }
             FilesSel::All => {
                 self.files_selected = (0..count).collect();
+            }
+            FilesSel::Toggle { ctrl } => {
+                let Some(at) = self.files_focus.filter(|i| *i < count) else {
+                    return;
+                };
+                match self.files_selected.iter().position(|&i| i == at) {
+                    Some(pos) if ctrl => {
+                        self.files_selected.remove(pos);
+                    }
+                    Some(_) => {}
+                    None if ctrl => self.files_selected.push(at),
+                    None => self.files_selected = vec![at],
+                }
+                self.files_anchor = Some(at);
+            }
+            FilesSel::Invert => {
+                let was: std::collections::HashSet<usize> = self.files_selected.iter().copied().collect();
+                self.files_selected = (0..count).filter(|i| !was.contains(i)).collect();
             }
             FilesSel::Band { rows, add } => {
                 if !add {
@@ -4359,26 +4433,35 @@ impl ShellApp {
         }
         // Type-ahead (Explorer): letters typed in the list go to the next row whose name starts
         // with them; a pause of a second starts a new word.
+        let space = matches!(&key.logical_key, WKey::Named(NamedKey::Space));
         if !ctrl && !alt {
             if let Some(text) = key.text.as_ref().filter(|t| t.chars().all(|c| !c.is_control()) && !t.is_empty()) {
-                if !matches!(&key.logical_key, WKey::Named(NamedKey::Space)) || !self.files_typed.0.is_empty() {
+                // A space inside a name being typed goes on it.
+                let typing_name = !self.files_typed.0.is_empty()
+                    && self.files_typed.1.elapsed() < Duration::from_millis(1000);
+                if !space || typing_name {
                     self.files_type_ahead(text, event_loop);
                     return true;
                 }
             }
         }
+        // Space: the row in focus selected; Ctrl+Space: in or out (Explorer's).
+        if space && !alt {
+            self.files_selection_cmd(FilesSel::Toggle { ctrl }, event_loop);
+            return true;
+        }
         // The icon view: ↑ / ↓ a row of the grid, ← / → one item.
         let cols = FILES_GRID_COLS.load(std::sync::atomic::Ordering::Relaxed) as i32;
         let row = cols.max(1);
         let cmd = match (&key.logical_key, letter) {
-            (WKey::Named(NamedKey::ArrowUp), _) => FilesSel::Step { delta: -row, shift },
-            (WKey::Named(NamedKey::ArrowDown), _) => FilesSel::Step { delta: row, shift },
-            (WKey::Named(NamedKey::ArrowLeft), _) if cols > 0 => FilesSel::Step { delta: -1, shift },
-            (WKey::Named(NamedKey::ArrowRight), _) if cols > 0 => FilesSel::Step { delta: 1, shift },
-            (WKey::Named(NamedKey::PageUp), _) => FilesSel::Step { delta: -10, shift },
-            (WKey::Named(NamedKey::PageDown), _) => FilesSel::Step { delta: 10, shift },
-            (WKey::Named(NamedKey::Home), _) => FilesSel::Step { delta: i32::MIN / 2, shift },
-            (WKey::Named(NamedKey::End), _) => FilesSel::Step { delta: i32::MAX / 2, shift },
+            (WKey::Named(NamedKey::ArrowUp), _) => FilesSel::Step { delta: -row, shift, ctrl },
+            (WKey::Named(NamedKey::ArrowDown), _) => FilesSel::Step { delta: row, shift, ctrl },
+            (WKey::Named(NamedKey::ArrowLeft), _) if cols > 0 => FilesSel::Step { delta: -1, shift, ctrl },
+            (WKey::Named(NamedKey::ArrowRight), _) if cols > 0 => FilesSel::Step { delta: 1, shift, ctrl },
+            (WKey::Named(NamedKey::PageUp), _) => FilesSel::Step { delta: -10, shift, ctrl },
+            (WKey::Named(NamedKey::PageDown), _) => FilesSel::Step { delta: 10, shift, ctrl },
+            (WKey::Named(NamedKey::Home), _) => FilesSel::Step { delta: i32::MIN / 2, shift, ctrl },
+            (WKey::Named(NamedKey::End), _) => FilesSel::Step { delta: i32::MAX / 2, shift, ctrl },
             (WKey::Named(NamedKey::Enter), _) => FilesSel::Open,
             (WKey::Named(NamedKey::Delete), _) => FilesSel::Delete { permanent: shift },
             (WKey::Named(NamedKey::F2), _) => FilesSel::Rename,
@@ -4592,6 +4675,22 @@ impl ShellApp {
         self.redraw_popout(PopoutId::Files, event_loop);
     }
 
+    /// Tab `from` dragged to place `to` (strip order); the active one stays active.
+    fn files_tab_move(&mut self, from: usize, to: usize, event_loop: &ActiveEventLoop) {
+        let total = self.files_tabs.len() + 1;
+        if from >= total || to >= total || from == to {
+            return;
+        }
+        // The strip with the active tab as `None` in its place.
+        let mut strip: Vec<Option<FilesSlot>> = self.files_tabs.drain(..).map(Some).collect();
+        strip.insert(self.files_tab_at.min(strip.len()), None);
+        let moved = strip.remove(from);
+        strip.insert(to, moved);
+        self.files_tab_at = strip.iter().position(Option::is_none).unwrap_or(0);
+        self.files_tabs = strip.into_iter().flatten().collect();
+        self.redraw_popout(PopoutId::Files, event_loop);
+    }
+
     /// The strip's titles, in order, and which one is active.
     fn files_tab_titles(&self) -> (Vec<String>, usize) {
         let mut titles: Vec<String> = self.files_tabs.iter().map(|t| files_place_name(&t.cwd)).collect();
@@ -4635,7 +4734,13 @@ impl ShellApp {
     /// Another Files window (the shell opened a folder, Ctrl+N, «Відкрити в новому вікні»),
     /// a step down and right of the one before.
     fn files_new_window(&mut self, folder: Option<std::path::PathBuf>, event_loop: &ActiveEventLoop) {
-        let previous = self.files.as_ref().and_then(|pop| pop.surface.window().outer_position().ok());
+        // The window before it, where it is when restored: a minimised one's own position is
+        // the -32000 parking spot (new windows went there — on the bar, not on the screen).
+        let previous = self
+            .files
+            .as_ref()
+            .and_then(|pop| pop.surface.hwnd())
+            .map(crate::window_snap::normal_rect);
         let Some(win) = self.make_resizable_popout(
             event_loop,
             loc::t("Цей ПК — Файли", "This PC — Files"),
@@ -4651,11 +4756,21 @@ impl ShellApp {
             self.files_others.push(slot);
         }
         self.open_files_browser(event_loop);
-        if let (Some(at), Some(pop)) = (previous, self.files.as_ref()) {
+        if let (Some(prev), Some(pop)) = (previous, self.files.as_ref()) {
             let step = (32.0 * pop.surface.window().scale_factor()) as i32;
-            pop.surface
-                .window()
-                .set_outer_position(PhysicalPosition::new(at.x + step, at.y + step));
+            let size = pop.surface.window().outer_size();
+            let monitor = unsafe {
+                MonitorFromPoint(POINT { x: prev.left + step, y: prev.top + step }, MONITOR_DEFAULTTONEAREST)
+            };
+            if let Some(work) = crate::window_snap::work_area(monitor) {
+                let (x, y) = cascade_position(
+                    (prev.left, prev.top),
+                    (size.width as i32, size.height as i32),
+                    (work.left, work.top, work.right, work.bottom),
+                    step,
+                );
+                pop.surface.window().set_outer_position(PhysicalPosition::new(x, y));
+            }
         }
         if let Some(folder) = folder.filter(|f| !f.as_os_str().is_empty()) {
             self.files_enter_at(folder, event_loop);
@@ -4720,6 +4835,10 @@ impl ShellApp {
         }
         crate::files::watch_dir(hwnd.0 as isize, cwd);
         crate::files_dragdrop::set_cwd(hwnd, cwd.map(std::path::Path::to_path_buf));
+        // In the shell's list of folder windows, so «show in folder» finds it.
+        if self.files_host {
+            crate::files_shellwindow::navigate(hwnd.0 as isize, cwd);
+        }
     }
 
     /// Leaving `files_cwd` for `next`: it goes on the Back list, Forward is dropped.
@@ -4828,6 +4947,7 @@ impl ShellApp {
         if found.len() != self.files_entries.len() {
             self.files_entries = found.clone();
             crate::files::sort_entries(&mut self.files_entries, self.files_sort.0, self.files_sort.1);
+            crate::files::group_entries(&mut self.files_entries, crate::files::view_in(self.files_cwd.as_deref()).group);
         }
     }
 
@@ -5600,6 +5720,9 @@ impl ShellApp {
                 self.save_popout_sizes();
                 self.files_swap(&mut slot);
                 if let Some(mut closed) = slot.win.take() {
+                    if let Some(hwnd) = closed.surface.hwnd() {
+                        crate::files_shellwindow::forget(hwnd.0 as isize);
+                    }
                     logutil::info("files host: window closing — GL objects");
                     closed.surface.destroy();
                 }
@@ -5660,6 +5783,9 @@ impl ShellApp {
         }
         if id == PopoutId::TaskMenu {
             self.task_menu_target = None;
+        }
+        if id == PopoutId::Overflow {
+            tray::set_panel_icon_rects(Vec::new());
         }
         if id == PopoutId::Switcher {
             self.switcher_open = false;
@@ -6931,6 +7057,7 @@ impl ShellApp {
             view: crate::files::view_in(self.files_cwd.as_deref()),
             can_undo: !self.files_undo.is_empty(),
             tabs: self.files_tab_titles(),
+            focus: self.files_focus,
             searching: self
                 .files_search
                 .as_ref()
@@ -7814,11 +7941,12 @@ impl ShellApp {
             BarCmd::ToggleSeatOverflow => {
                 self.toggle_overflow_panel(OverflowPanel::Windows, event_loop);
             }
-            BarCmd::ClickTray(icon) => {
+            BarCmd::ClickTray(icon, double) => {
                 if let Some(pop) = self.popout_mut(PopoutId::Overflow) {
                     pop.arm_focus_grace();
                 }
-                if !tray::click_notify_icon_button(&icon, false) {
+                let click = if double { tray::NotifyClick::Double } else { tray::NotifyClick::Left };
+                if !tray::click_notify_icon_button(&icon, click) {
                     logutil::info(&format!(
                         "tray LMB: no callback yet title={}",
                         icon.title
@@ -7832,7 +7960,7 @@ impl ShellApp {
                     pop.ignore_focus_loss_until =
                         Instant::now() + Duration::from_millis(1500);
                 }
-                if !tray::click_notify_icon_button(&icon, true) {
+                if !tray::click_notify_icon_button(&icon, tray::NotifyClick::Right) {
                     logutil::info(&format!(
                         "tray RMB: no callback yet title={}",
                         icon.title
@@ -7992,6 +8120,19 @@ impl ShellApp {
             BarCmd::FilesTab(k) => self.files_tab_activate(k, event_loop),
             BarCmd::FilesTabClose(k) => self.files_tab_close(k, event_loop),
             BarCmd::FilesTabNew(folder) => self.files_tab_new(folder, event_loop),
+            BarCmd::FilesTabMove(from, to) => self.files_tab_move(from, to, event_loop),
+            BarCmd::FilesTabDetach(k) => {
+                if self.files_host && !self.files_tabs.is_empty() {
+                    let folder = if k == self.files_tab_at {
+                        self.files_cwd.clone()
+                    } else {
+                        let index = if k < self.files_tab_at { k } else { k - 1 };
+                        self.files_tabs.get(index).and_then(|t| t.cwd.clone())
+                    };
+                    self.files_tab_close(k, event_loop);
+                    self.files_new_window(folder, event_loop);
+                }
+            }
             BarCmd::FilesUndo => self.files_undo(event_loop),
             BarCmd::FilesView(view) => {
                 // Table / icons and their size: this folder's own from now on (Explorer's) —
@@ -8001,6 +8142,7 @@ impl ShellApp {
                     let default = crate::files::view_options();
                     global.mode = default.mode;
                     global.icon_px = default.icon_px;
+                    global.group = default.group;
                     self.files_remember_view(&cwd, view);
                 }
                 crate::files::set_view_options(global);
@@ -8059,6 +8201,7 @@ impl ShellApp {
                 // The selection follows its paths through the new order.
                 let keep = self.files_selected_paths();
                 crate::files::sort_entries(&mut self.files_entries, key, descending);
+                crate::files::group_entries(&mut self.files_entries, crate::files::view_in(self.files_cwd.as_deref()).group);
                 self.files_selected = self
                     .files_entries
                     .iter()
@@ -8933,7 +9076,16 @@ impl ApplicationHandler<UserEvent> for ShellApp {
             UserEvent::OpenFilesAt(path) if !self.files_host => {
                 crate::files_host::open((!path.as_os_str().is_empty()).then_some(path.as_path()));
             }
+            UserEvent::FilesSelectIn(hwnd, path) => {
+                self.files_activate(WindowId::from(hwnd as u64));
+                self.files_enter_at(path, event_loop);
+                self.activate_popout_foreground(PopoutId::Files);
+                self.redraw_popout(PopoutId::Files, event_loop);
+            }
             UserEvent::OpenFilesAt(path) if self.files_host && self.files.is_some() => {
+                if path.is_dir() {
+                    crate::files_shellwindow::register_pending(&path);
+                }
                 // A folder opened anywhere: a window of its own, as Explorer opens one.
                 self.files_new_window(Some(path), event_loop);
             }
@@ -9025,6 +9177,7 @@ impl ApplicationHandler<UserEvent> for ShellApp {
         // frozen ShellHost to give back — only its own windows (and the size the user chose).
         if self.files_host {
             self.save_popout_sizes();
+            crate::files_shellwindow::forget_all();
             logutil::info("files host: exiting — GL objects");
             for id in [PopoutId::Files, PopoutId::OpenWith] {
                 if let Some(pop) = self.popout_mut(id) {
@@ -9215,7 +9368,7 @@ fn paint_flyout(
                         .id(search_id)
                         .hint_text(RichText::new(hint).color(chrome::muted()).size(14.0));
                     let output = edit.show(ui);
-                    let search = output.response;
+                    let search = text_edit_menu(output.response, query);
                     if search.changed() {
                         // New result set — the old index would point at an unrelated app.
                         *selected = 0;
@@ -10481,7 +10634,8 @@ fn paint_bar_horizontal(
     };
     // Dock: everything at full length — the bar is sized to it (`chrome::dock_len`).
     let apps_all: f32 = lens.iter().map(|l| l + 2.0).sum();
-    note_dock_len(ui, start_w + status_w + apps_all + DOCK_SLACK_DIP);
+    // Plus the wave's widest reach: the magnified row once ran under the status cluster.
+    note_dock_len(ui, start_w + status_w + apps_all + bar_logic::wave_headroom(&lens) + DOCK_SLACK_DIP);
 
     ui.scope_builder(UiBuilder::new().max_rect(launcher_rect), |ui| {
         ui.set_clip_rect(launcher_rect.expand(BAR_HOVER_OUTLINE_PAD));
@@ -10565,6 +10719,10 @@ fn bar_order_ids(settings: &Settings) -> [u8; 3] {
 
 /// Lead space before the app buttons for `Settings::apps_align` (centred = half the slack).
 fn apps_lead(settings: &Settings, centred: f32) -> f32 {
+    // A dock's row sits mid-band: the wave grows into the room left on both sides.
+    if settings.bar_dock {
+        return centred;
+    }
     match settings.apps_align {
         crate::settings::AppsAlign::Start => 0.0,
         crate::settings::AppsAlign::Center => centred,
@@ -10681,6 +10839,21 @@ fn paint_slot_strip(
     let center = ui
         .memory(|m| m.data.get_temp::<usize>(Id::new("task-wave-hover")))
         .or(task_nav);
+    // A dock grows the row both ways from its middle (the room is in `wave_headroom`).
+    let lead = if settings.bar_dock {
+        let grown: f32 = slots
+            .iter()
+            .enumerate()
+            .map(|(index, slot)| {
+                let id = Id::new(("task-wave", slot.hwnd, slot.exe.as_str()));
+                let scale = animate_wave_scale(ui, id, bar_logic::wave_target(index, center));
+                (scale - 1.0) * task_button_len(slot, settings, vertical)
+            })
+            .sum();
+        (lead - grown * 0.5).max(0.0)
+    } else {
+        lead
+    };
     if vertical {
         ui.with_layout(Layout::top_down(outer_align), |ui| {
             if lead > 0.0 {
@@ -10852,7 +11025,10 @@ fn paint_bar_vertical(
             bar_logic::hotseat_tile_capacity(hotseat_rect.height(), pitch),
         );
     });
-    note_dock_len(ui, start_h + status_h + slots.len() as f32 * pitch + DOCK_SLACK_DIP);
+    note_dock_len(
+        ui,
+        start_h + status_h + slots.len() as f32 * pitch + bar_logic::wave_headroom(&vec![tile; slots.len()]) + DOCK_SLACK_DIP,
+    );
     let visible = bar_logic::hotseat_visible_count(hotseat_rect.height(), slots.len(), pitch);
     let show_ellipsis = visible < slots.len();
     let (shown, hidden) = slots.split_at(visible.min(slots.len()));
@@ -11128,6 +11304,11 @@ fn paint_status_cluster(
             *cmd = BarCmd::ToggleLanguage;
         }
     };
+    // Where the tray icons land on screen this frame (`tray::set_icon_rects`, for
+    // `Shell_NotifyIconGetRect`).
+    let tray_rects: std::cell::RefCell<(Vec<(isize, u32, windows::core::GUID, (i32, i32, i32, i32))>, Option<(i32, i32, i32, i32)>)> =
+        std::cell::RefCell::new((Vec::new(), None));
+    let screen_rect = |ui: &egui::Ui, r: Rect| screen_px_rect(ui.ctx(), r);
     let paint_overflow = |ui: &mut egui::Ui, cmd: &mut BarCmd| {
         if !settings.show_overflow {
             return;
@@ -11147,6 +11328,7 @@ fn paint_status_cluster(
         ui.memory_mut(|m| {
             m.data.insert_temp(Id::new("overflow-chip-rect"), ov.rect);
         });
+        tray_rects.borrow_mut().1 = Some(screen_rect(ui, ov.rect));
         if ov
             .on_hover_text(loc::t("Відобразити приховані піктограми", "Show hidden icons"))
             .clicked()
@@ -11187,6 +11369,7 @@ fn paint_status_cluster(
                     "Drag to hide · Right-click: menu · Middle-click: hide",
                 )
             );
+            tray_rects.borrow_mut().0.push((icon.hwnd, icon.uid, icon.guid, screen_rect(ui, button.rect)));
             let response = button.on_hover_text(tip);
             let drag_delta = ui.input(|i| {
                 match (i.pointer.press_origin(), i.pointer.latest_pos()) {
@@ -11215,7 +11398,7 @@ fn paint_status_cluster(
                         *cmd = BarCmd::ToggleCornerTray(icon.pin_key());
                     }
                     bar_logic::TrayIconGesture::Click => {
-                        *cmd = BarCmd::ClickTray(icon.clone());
+                        *cmd = BarCmd::ClickTray(icon.clone(), response.double_clicked());
                     }
                     bar_logic::TrayIconGesture::None => {}
                 }
@@ -11303,6 +11486,11 @@ fn paint_status_cluster(
             M::Recycle if settings.show_recycle => paint_recycle_chip(ui, cmd),
             _ => {}
         }
+    }
+    // Only a bar that painted the tray tells where its icons are (the extra bars have none).
+    let (shown, overflow) = tray_rects.take();
+    if !shown.is_empty() || overflow.is_some() {
+        tray::set_icon_rects(shown, overflow);
     }
 }
 
@@ -12159,6 +12347,17 @@ fn paint_windows_overflow(
     cmd
 }
 
+/// `run_and_swap` keeps the window's client origin (screen pixels) here for the frame.
+const CLIENT_ORIGIN_PX: &str = "client-origin-px";
+
+/// `r` of this frame's window in screen pixels (left, top, right, bottom).
+fn screen_px_rect(ctx: &egui::Context, r: Rect) -> (i32, i32, i32, i32) {
+    let ppp = ctx.pixels_per_point();
+    let (ox, oy) = ctx.data(|d| d.get_temp::<(i32, i32)>(Id::new(CLIENT_ORIGIN_PX))).unwrap_or_default();
+    let px = |v: f32| (v * ppp).round() as i32;
+    (ox + px(r.min.x), oy + px(r.min.y), ox + px(r.max.x), oy + px(r.max.y))
+}
+
 fn paint_tray_overflow(
     ui: &mut egui::Ui,
     overflow: &[TaskEntry],
@@ -12167,6 +12366,8 @@ fn paint_tray_overflow(
     corner_keys: &[String],
 ) -> BarCmd {
     let mut cmd = BarCmd::None;
+    // Where its icons are on screen (`Shell_NotifyIconGetRect` of a program clicked here).
+    let mut panel_rects: Vec<(isize, u32, windows::core::GUID, (i32, i32, i32, i32))> = Vec::new();
     ui.spacing_mut().item_spacing = Vec2::splat(8.0);
     ui.colored_label(
         chrome::text(),
@@ -12273,6 +12474,7 @@ fn paint_tray_overflow(
                             );
                             let response =
                                 paint_icon_button(ui, &icon.title, image, pinned).on_hover_text(tip);
+                            panel_rects.push((icon.hwnd, icon.uid, icon.guid, screen_px_rect(ui.ctx(), response.rect)));
                             let drag_delta = tray_drag_delta(ui, &response);
                             if response.dragged() && drag_delta >= bar_logic::PIN_DRAG_THRESHOLD_DIP {
                                 if let Some(pos) = ui.input(|i| i.pointer.latest_pos()) {
@@ -12297,7 +12499,7 @@ fn paint_tray_overflow(
                                         cmd = BarCmd::ToggleCornerTray(icon.pin_key());
                                     }
                                     bar_logic::TrayIconGesture::Click => {
-                        cmd = BarCmd::ClickTray(icon.clone());
+                        cmd = BarCmd::ClickTray(icon.clone(), response.double_clicked());
                     }
                                     bar_logic::TrayIconGesture::None => {}
                                 }
@@ -12350,6 +12552,7 @@ fn paint_tray_overflow(
             loc::t("Немає прихованих піктограм", "No hidden icons"),
         );
     }
+    tray::set_panel_icon_rects(panel_rects);
     cmd
 }
 
@@ -12583,11 +12786,15 @@ fn paint_files_panel(
     }
     // Tabs (Ctrl+T / Ctrl+W / Ctrl+Tab, the middle button on a folder): a pill each, ✕ on it.
     let (titles, active) = &nav.tabs;
+    // A tab dragged: along the strip it moves there, out of the window it becomes a window.
+    let mut tab_rects: Vec<Rect> = Vec::new();
+    let mut dragged_tab: Option<(usize, bool)> = None;
+    let mut dragging_tab: Option<usize> = None;
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
         for (k, title) in titles.iter().enumerate() {
             let on = k == *active;
-            Frame::new()
+            let tab = Frame::new()
                 .fill(if on { chrome::selected() } else { chrome::elevated() })
                 .corner_radius(chrome::row_rounding())
                 .inner_margin(Margin { left: 10, right: 4, top: 3, bottom: 3 })
@@ -12598,10 +12805,17 @@ fn paint_files_panel(
                         let label = ui.add(
                             egui::Label::new(RichText::new(title).color(color).size(13.0))
                                 .truncate()
-                                .sense(Sense::click()),
+                                .sense(Sense::click_and_drag()),
                         );
                         if label.clicked() {
                             cmd = BarCmd::FilesTab(k);
+                        }
+                        if label.dragged() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                            dragging_tab = Some(k);
+                        }
+                        if label.drag_stopped() {
+                            dragged_tab = Some((k, cursor_outside_window(ui.ctx())));
                         }
                         if label.middle_clicked() {
                             cmd = BarCmd::FilesTabClose(k);
@@ -12615,6 +12829,7 @@ fn paint_files_panel(
                         }
                     });
                 });
+            tab_rects.push(tab.response.rect);
         }
         if ui
             .add(Button::new("+").fill(chrome::elevated()).min_size(Vec2::new(26.0, 24.0)))
@@ -12624,6 +12839,37 @@ fn paint_files_panel(
             cmd = BarCmd::FilesTabNew(cwd.map(std::path::Path::to_path_buf));
         }
     });
+    // Where a dragged tab goes: after every other tab that is before the pointer (rows of
+    // the strip in reading order, a tab's middle the line) — as a browser's tab strip.
+    let slot_of = |k: usize, pos: Pos2| -> usize {
+        tab_rects
+            .iter()
+            .enumerate()
+            .filter(|(i, r)| *i != k && (r.bottom() < pos.y || (r.y_range().contains(pos.y) && r.center().x < pos.x)))
+            .count()
+    };
+    if let (Some(k), Some(pos)) = (dragging_tab, ui.input(|i| i.pointer.latest_pos())) {
+        // The place it would land: a bar at that edge.
+        let slot = slot_of(k, pos);
+        let others: Vec<&Rect> = tab_rects.iter().enumerate().filter(|(i, _)| *i != k).map(|(_, r)| r).collect();
+        let x_y = match others.get(slot) {
+            Some(r) => Some((r.left() - 2.0, r.y_range())),
+            None => others.last().map(|r| (r.right() + 2.0, r.y_range())),
+        };
+        if let Some((x, ys)) = x_y {
+            ui.painter().vline(x, ys, Stroke::new(2.0_f32, chrome::accent()));
+        }
+    }
+    if let Some((k, outside)) = dragged_tab {
+        if outside && titles.len() > 1 {
+            cmd = BarCmd::FilesTabDetach(k);
+        } else if let Some(pos) = ui.input(|i| i.pointer.latest_pos()) {
+            let to = slot_of(k, pos);
+            if to != k {
+                cmd = BarCmd::FilesTabMove(k, to);
+            }
+        }
+    }
     ui.add_space(4.0);
 
     // Address bar + Up (C4.1).
@@ -12743,6 +12989,7 @@ fn paint_files_panel(
                 .desired_width((ui.available_width() - GO_W_DIP - gap - 8.0 - files_tools_w(cwd.is_some(), gap)).max(80.0))
                 .hint_text(loc::t("Шлях, %змінна%, shell:downloads…", "Path, %var%, shell:downloads…")),
         );
+        let edit = text_edit_menu(edit, &mut draft);
         if !suggestions.is_empty() && edit.has_focus() {
             egui::Area::new(Id::new("files-complete"))
                 .order(egui::Order::Foreground)
@@ -12798,6 +13045,7 @@ fn paint_files_panel(
                     .desired_width(FILES_FILTER_DIP)
                     .hint_text(loc::t("Фільтр", "Filter")),
             );
+            let edit = text_edit_menu(edit, &mut filter);
             if nav.focus_filter {
                 edit.request_focus();
             }
@@ -12809,8 +13057,8 @@ fn paint_files_panel(
                 cmd = BarCmd::FilesSearch(filter.clone());
             }
             let edit = edit.on_hover_text(loc::t(
-                "Фільтр цієї теки; Enter — пошук і в підтеках",
-                "Filter this folder; Enter searches the subfolders too",
+                "Фільтр цієї теки; Enter — пошук і в підтеках.\nтип:pdf,docx  розмір:>10мб  дата:сьогодні|тиждень|місяць|рік",
+                "Filter this folder; Enter searches the subfolders too.\ntype:pdf,docx  size:>10mb  date:today|week|month|year",
             ));
             let _ = edit;
             ui.data_mut(|d| d.insert_temp(filter_id, filter));
@@ -12852,6 +13100,24 @@ fn paint_files_panel(
                 cmd = BarCmd::FilesView(view);
             }
             ui.separator();
+            ui.label(RichText::new(loc::t("Групувати", "Group by")).color(chrome::muted()).size(11.0));
+            for (by, name) in [
+                (crate::files::GroupBy::None, loc::t("Немає", "None")),
+                (crate::files::GroupBy::Kind, loc::t("За типом", "Type")),
+                (crate::files::GroupBy::Date, loc::t("За датою зміни", "Date modified")),
+            ] {
+                if ui.radio(nav.view.group == by, name).clicked() {
+                    let mut next = nav.view;
+                    next.group = by;
+                    cmd = BarCmd::FilesView(next);
+                    ui.close();
+                }
+            }
+            ui.separator();
+            if ui.button(loc::t("Інвертувати виділення", "Invert selection")).clicked() {
+                cmd = BarCmd::FilesSel(FilesSel::Invert);
+                ui.close();
+            }
             if ui.add_enabled(nav.can_undo, Button::new(loc::t("Скасувати (Ctrl+Z)", "Undo (Ctrl+Z)"))).clicked() {
                 cmd = BarCmd::FilesUndo;
                 ui.close();
@@ -12952,63 +13218,68 @@ fn paint_files_panel(
     let row_h = 28.0;
     const ICON_DIP: f32 = 20.0;
     let width = ui.available_width();
-    // The widths the user dragged (a drag in progress first), the defaults for the rest.
+    // Every column has its own width (Explorer's): the right edge of a header sizes that
+    // column alone, the ones after it just move. «Ім'я» by default takes what the other
+    // columns' DEFAULT widths leave — never what they are now, so sizing one of them does
+    // not change it.
+    const DEFAULT_W: [f32; 5] = [0.0, 130.0, 130.0, 90.0, 90.0];
     let live_id = Id::new("liteshell-files-columns-live");
-    let live: Option<[f32; 3]> = ui.data(|d| d.get_temp(live_id));
-    let user = live.unwrap_or_else(|| nav.view.columns.map(f32::from));
-    let pick = |k: usize, default: f32| if user[k] > 0.0 { user[k].clamp(COLUMN_MIN_DIP, COLUMN_MAX_DIP) } else { default };
-    let (w_date, w_kind, w_size) = if width > 640.0 {
-        (pick(0, 130.0), pick(1, 70.0), pick(2, 80.0))
-    } else if width > 480.0 {
-        (pick(0, 124.0), 0.0, pick(2, 76.0))
-    } else {
-        (0.0, 0.0, pick(2, 76.0))
+    let live: Option<[f32; 5]> = ui.data(|d| d.get_temp(live_id));
+    let saved = {
+        let mut w = nav.view.widths.map(f32::from);
+        // The older saved widths of «Змінено» / «Тип» / «Розмір».
+        for (slot, old) in [(1, 0), (3, 1), (4, 2)] {
+            if w[slot] <= 0.0 && nav.view.columns[old] > 0 {
+                w[slot] = f32::from(nav.view.columns[old]);
+            }
+        }
+        w
     };
-    let w_name = (width - w_date - w_kind - w_size - 24.0).max(120.0);
+    let user = live.unwrap_or(saved);
+    let on = nav.view.columns_on;
+    // Shown: as the user keeps them (right click on the header); a narrow window drops
+    // «Тип» and «Створено», then the dates.
+    let shown = [
+        true,
+        on[0] && width > 480.0,
+        on[1] && width > 640.0,
+        on[2] && width > 640.0,
+        on[3],
+    ];
+    let default_name =
+        (width - 24.0 - (1..5).filter(|&i| shown[i]).map(|i| DEFAULT_W[i]).sum::<f32>()).max(160.0);
+    let col_w: [f32; 5] = std::array::from_fn(|i| {
+        if !shown[i] {
+            0.0
+        } else if user[i] > 0.0 {
+            user[i].clamp(COLUMN_MIN_DIP, if i == 0 { 2000.0 } else { COLUMN_MAX_DIP })
+        } else if i == 0 {
+            default_name
+        } else {
+            DEFAULT_W[i]
+        }
+    });
+    let [w_name, w_date, w_made, w_kind, w_size] = col_w;
     let columns = [
         (crate::files::SortKey::Name, loc::t("Ім'я", "Name"), w_name),
         (crate::files::SortKey::Modified, loc::t("Змінено", "Modified"), w_date),
+        (crate::files::SortKey::Created, loc::t("Створено", "Created"), w_made),
         (crate::files::SortKey::Kind, loc::t("Тип", "Type"), w_kind),
         (crate::files::SortKey::Size, loc::t("Розмір", "Size"), w_size),
     ];
     if cwd.is_some() && nav.view.mode == crate::files::ViewMode::Details {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
+            // The headers first, their edges after: an edge sits over the next header, and
+            // added before it the header took the press (a click sorted, nothing sized).
+            let mut edges: Vec<(usize, f32, Rect)> = Vec::new();
             for (k, (key, title, w)) in columns.into_iter().enumerate() {
                 if w <= 0.0 {
                     continue;
                 }
-                // The left edge of «Змінено» / «Тип» / «Розмір»: drag it to size the
-                // column (left = wider), a double click gives the default back.
-                if k > 0 {
-                    let edge = Rect::from_center_size(Pos2::new(ui.cursor().left(), ui.cursor().top() + 11.0), Vec2::new(8.0, 22.0));
-                    let grip = ui
-                        .interact(edge, Id::new(("liteshell-files-column-edge", k)), Sense::click_and_drag())
-                        .on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
-                    if grip.hovered() || grip.dragged() {
-                        ui.painter().vline(edge.center().x, edge.y_range(), Stroke::new(1.0_f32, chrome::muted()));
-                    }
-                    let mut next = user;
-                    if grip.dragged() {
-                        let base = if user[k - 1] > 0.0 { user[k - 1] } else { w };
-                        next[k - 1] = (base - grip.drag_delta().x).clamp(COLUMN_MIN_DIP, COLUMN_MAX_DIP);
-                        ui.data_mut(|d| d.insert_temp(live_id, next));
-                    }
-                    if grip.drag_stopped() {
-                        ui.data_mut(|d| d.remove::<[f32; 3]>(live_id));
-                        let mut view = nav.view;
-                        view.columns = next.map(|v| v.round() as u16);
-                        cmd = BarCmd::FilesView(view);
-                    }
-                    if grip.double_clicked() {
-                        let mut view = nav.view;
-                        view.columns[k - 1] = 0;
-                        cmd = BarCmd::FilesView(view);
-                    }
-                }
                 let arrow = match sort {
-                    (k, false) if k == key => " ▲",
-                    (k, true) if k == key => " ▼",
+                    (s, false) if s == key => " ▲",
+                    (s, true) if s == key => " ▼",
                     _ => "",
                 };
                 let header = ui.add_sized(
@@ -13018,6 +13289,70 @@ fn paint_files_panel(
                 );
                 if header.clicked() {
                     cmd = BarCmd::FilesSortBy(key);
+                }
+                edges.push((
+                    k,
+                    w,
+                    Rect::from_center_size(Pos2::new(header.rect.right(), header.rect.center().y), Vec2::new(8.0, 22.0)),
+                ));
+                // Right click: which columns show, and the widths back to the defaults.
+                header.context_menu(|ui| {
+                    let mut view = nav.view;
+                    let names = [
+                        loc::t("Змінено", "Modified"),
+                        loc::t("Створено", "Created"),
+                        loc::t("Тип", "Type"),
+                        loc::t("Розмір", "Size"),
+                    ];
+                    for (i, name) in names.into_iter().enumerate() {
+                        if ui.checkbox(&mut view.columns_on[i], name).changed() {
+                            cmd = BarCmd::FilesView(view);
+                        }
+                    }
+                    ui.separator();
+                    if ui.button(loc::t("Типова ширина колонок", "Default column widths")).clicked() {
+                        view.columns = [0; 3];
+                        view.widths = [0; 5];
+                        cmd = BarCmd::FilesView(view);
+                        ui.close();
+                    }
+                });
+            }
+            // The right edge of each: drag to size that column (right = wider), a double
+            // click gives its default back.
+            for (k, w, edge) in edges {
+                let grip = ui
+                    .interact(edge, Id::new(("liteshell-files-column-edge", k)), Sense::click_and_drag())
+                    .on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
+                if grip.hovered() || grip.dragged() {
+                    ui.painter().vline(edge.center().x, edge.y_range(), Stroke::new(1.0_f32, chrome::muted()));
+                }
+                let mut next = col_w;
+                if grip.dragged() {
+                    next[k] = (w + grip.drag_delta().x).clamp(COLUMN_MIN_DIP, if k == 0 { 2000.0 } else { COLUMN_MAX_DIP });
+                    ui.data_mut(|d| d.insert_temp(live_id, next));
+                }
+                if grip.drag_stopped() {
+                    ui.data_mut(|d| d.remove::<[f32; 5]>(live_id));
+                    let mut view = nav.view;
+                    // Only the column dragged keeps a width of its own.
+                    view.widths[k] = next[k].round() as u16;
+                    for (slot, old) in [(1, 0), (3, 1), (4, 2)] {
+                        if slot == k {
+                            view.columns[old] = 0;
+                        }
+                    }
+                    cmd = BarCmd::FilesView(view);
+                }
+                if grip.double_clicked() {
+                    let mut view = nav.view;
+                    view.widths[k] = 0;
+                    for (slot, old) in [(1, 0), (3, 1), (4, 2)] {
+                        if slot == k {
+                            view.columns[old] = 0;
+                        }
+                    }
+                    cmd = BarCmd::FilesView(view);
                 }
             }
         });
@@ -13055,6 +13390,27 @@ fn paint_files_panel(
     // only the rows in view are laid out (a folder of thousands stays fast) — so a row the
     // arrows reach off screen is scrolled to by offset (it has no widget to scroll to).
     let list_h = (ui.available_height() - FILES_FOOTER_DIP).max(120.0);
+    // Groups (the rows come grouped already): a title row before each group's first row.
+    // (The table only: the icon grid keeps its plain order.)
+    let group_by = if cwd.is_some() && nav.view.mode == crate::files::ViewMode::Details { nav.view.group } else { crate::files::GroupBy::None };
+    let display: Vec<Result<usize, String>> = if group_by == crate::files::GroupBy::None {
+        (0..entries.len()).map(Ok).collect()
+    } else {
+        let today = crate::files::today();
+        let mut out = Vec::with_capacity(entries.len() + 8);
+        let mut last: Option<String> = None;
+        for (i, entry) in entries.iter().enumerate() {
+            let (_, title) = crate::files::group_of(entry, group_by, today);
+            if last.as_deref() != Some(title.as_str()) {
+                out.push(Err(title.clone()));
+                last = Some(title);
+            }
+            out.push(Ok(i));
+        }
+        out
+    };
+    // The row to bring into view, counted with the titles above it.
+    let scroll_to = scroll_to.and_then(|index| display.iter().position(|d| *d == Ok(index)));
     let mut area = egui::ScrollArea::vertical()
         .id_salt("liteshell-files-list")
         .max_height(list_h)
@@ -13183,6 +13539,14 @@ fn paint_files_panel(
                             Color32::TRANSPARENT
                         };
                         ui.painter().rect_filled(rect, chrome::row_rounding(), fill);
+                        if nav.focus == Some(index) && !lit {
+                            ui.painter().rect_stroke(
+                                rect.shrink(0.5),
+                                chrome::row_rounding(),
+                                Stroke::new(1.0_f32, chrome::selected()),
+                                egui::StrokeKind::Inside,
+                            );
+                        }
                         let image_box = Rect::from_min_size(
                             Pos2::new(rect.center().x - px / 2.0, rect.top() + 6.0),
                             Vec2::splat(px),
@@ -13247,7 +13611,7 @@ fn paint_files_panel(
         });
         ui.ctx().data_mut(|d| d.insert_temp(nothumb_id, nothumb));
     } else {
-    area.show_rows(ui, row_h, entries.len().max(1), |ui, range| {
+    area.show_rows(ui, row_h, display.len().max(1), |ui, range| {
             if entries.is_empty() {
                 ui.label(
                     RichText::new(loc::t("Порожня тека", "Empty folder"))
@@ -13255,7 +13619,26 @@ fn paint_files_panel(
                 );
                 return;
             }
-            for index in range {
+            for r in range {
+                let index = match &display[r] {
+                    Ok(index) => *index,
+                    Err(title) => {
+                        let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), row_h - 2.0), Sense::hover());
+                        ui.painter().text(
+                            Pos2::new(rect.left() + 6.0, rect.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            title,
+                            FontId::proportional(13.0),
+                            chrome::accent(),
+                        );
+                        ui.painter().hline(
+                            (rect.left() + 14.0 + title.chars().count() as f32 * 7.5)..=rect.right(),
+                            rect.center().y,
+                            Stroke::new(1.0_f32, chrome::elevated()),
+                        );
+                        continue;
+                    }
+                };
                 let entry = &entries[index];
                 let is_selected = selected.contains(&index);
                 // A USB drive: room on the right for its «Вилучити» button.
@@ -13286,6 +13669,14 @@ fn paint_files_panel(
                             Color32::TRANSPARENT
                         };
                         ui.painter().rect_filled(rect, chrome::row_rounding(), fill);
+                        if nav.focus == Some(index) && !is_selected {
+                            ui.painter().rect_stroke(
+                                rect.shrink(0.5),
+                                chrome::row_rounding(),
+                                Stroke::new(1.0_f32, chrome::selected()),
+                                egui::StrokeKind::Inside,
+                            );
+                        }
                         let text_color = if is_selected { chrome::panel() } else { chrome::text() };
                         // Icon
                         let key = icon_key(entry);
@@ -13339,6 +13730,11 @@ fn paint_files_panel(
                             let date = entry.modified.map(crate::files::time_label).unwrap_or_default();
                             cell(ui, x, w_date, &date, false, muted);
                             x += w_date;
+                            if w_made > 0.0 {
+                                let made = entry.created.map(crate::files::time_label).unwrap_or_default();
+                                cell(ui, x, w_made, &made, false, muted);
+                                x += w_made;
+                            }
                             cell(ui, x, w_kind, &crate::files::kind_label(entry), false, muted);
                             x += w_kind;
                             let size = entry.size.map(crate::files::size_label).unwrap_or_default();
@@ -13627,6 +14023,8 @@ struct FilesNavView {
     can_undo: bool,
     /// The tab strip: titles in order and the active one.
     tabs: (Vec<String>, usize),
+    /// The row the keyboard is on (an outline when it is not selected — Ctrl+arrows).
+    focus: Option<usize>,
     /// A search through the subfolders shows: `Some(true)` while it still runs.
     searching: Option<bool>,
 }
@@ -13703,20 +14101,18 @@ fn files_drives_cached(ctx: &egui::Context) -> Vec<(std::path::PathBuf, String, 
 
 /// Files' side panel: Quick access (pinned folders, right click to unpin / move), This PC and
 /// the drives with a free-space bar.
-/// A breadcrumb chevron's list: `folder`'s subfolders (read when it opens, kept while it is
-/// open), `on_path` marked; the one clicked.
-fn files_crumb_menu(
-    ui: &mut egui::Ui,
+/// `folder`'s subfolders by name (at most 500), read once and kept in the context — keyed by
+/// the folder's date too, so a subfolder made or removed since is seen.
+fn files_subfolders(
+    ctx: &egui::Context,
     folder: &std::path::Path,
-    on_path: Option<&std::path::Path>,
     show_hidden: bool,
-) -> Option<std::path::PathBuf> {
+) -> std::sync::Arc<Vec<(String, std::path::PathBuf)>> {
     const MAX_ROWS: usize = 500;
-    // Keyed by the folder's date too: a subfolder made or removed since is seen.
     let changed = std::fs::metadata(folder).and_then(|m| m.modified()).ok();
-    let id = Id::new(("liteshell-files-crumb-menu", folder, changed));
-    let cached: Option<std::sync::Arc<Vec<(String, std::path::PathBuf)>>> = ui.ctx().data(|d| d.get_temp(id));
-    let dirs = cached.unwrap_or_else(|| {
+    let id = Id::new(("liteshell-files-subfolders", folder, changed, show_hidden));
+    let cached: Option<std::sync::Arc<Vec<(String, std::path::PathBuf)>>> = ctx.data(|d| d.get_temp(id));
+    cached.unwrap_or_else(|| {
         let mut dirs: Vec<(String, std::path::PathBuf)> = crate::files::list_dir_with(folder, show_hidden)
             .unwrap_or_default()
             .into_iter()
@@ -13726,9 +14122,63 @@ fn files_crumb_menu(
         dirs.sort_by_key(|(name, _)| name.to_lowercase());
         dirs.truncate(MAX_ROWS);
         let dirs = std::sync::Arc::new(dirs);
-        ui.ctx().data_mut(|d| d.insert_temp(id, dirs.clone()));
+        ctx.data_mut(|d| d.insert_temp(id, dirs.clone()));
         dirs
-    });
+    })
+}
+
+/// The side panel's folder tree under `folder` (a drive), `depth` levels in: ▸ / ▾ opens and
+/// closes a folder (its subfolders read then), a click goes there; the open folder is lit.
+fn files_tree(
+    ui: &mut egui::Ui,
+    folder: &std::path::Path,
+    depth: usize,
+    cwd: Option<&std::path::Path>,
+    open: &mut std::collections::HashSet<std::path::PathBuf>,
+    cmd: &mut BarCmd,
+) {
+    const INDENT: f32 = 12.0;
+    let show_hidden = crate::files::view_options().show_hidden;
+    for (name, path) in files_subfolders(ui.ctx(), folder, show_hidden).iter() {
+        let is_open = open.contains(path);
+        let here = cwd == Some(path.as_path());
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            ui.add_space(4.0 + INDENT * depth as f32);
+            let arrow = if is_open { GLYPH_TREE_OPEN } else { GLYPH_TREE_SHUT };
+            if ui.add(Button::new(RichText::new(arrow).family(chrome::glyph_family()).color(chrome::muted()).size(9.0)).frame(false)).clicked() {
+                if is_open {
+                    open.remove(path);
+                } else {
+                    open.insert(path.clone());
+                }
+            }
+            let label = ui.add(
+                Button::new(RichText::new(name).color(if here { chrome::panel() } else { chrome::text() }).size(12.5))
+                    .fill(if here { chrome::selected() } else { Color32::TRANSPARENT })
+                    .corner_radius(chrome::row_rounding())
+                    .wrap_mode(egui::TextWrapMode::Truncate)
+                    .min_size(Vec2::new(ui.available_width(), 22.0)),
+            );
+            if label.clicked() {
+                *cmd = BarCmd::FilesGoto(path.clone());
+            }
+        });
+        if open.contains(path) && depth < 32 {
+            files_tree(ui, path, depth + 1, cwd, open, cmd);
+        }
+    }
+}
+
+/// A breadcrumb chevron's list: `folder`'s subfolders (read when it opens, kept while it is
+/// open), `on_path` marked; the one clicked.
+fn files_crumb_menu(
+    ui: &mut egui::Ui,
+    folder: &std::path::Path,
+    on_path: Option<&std::path::Path>,
+    show_hidden: bool,
+) -> Option<std::path::PathBuf> {
+    let dirs = files_subfolders(ui.ctx(), folder, show_hidden);
     if dirs.is_empty() {
         ui.label(RichText::new(loc::t("Немає підтек", "No subfolders")).color(chrome::muted()));
         return None;
@@ -13941,11 +14391,37 @@ fn paint_files_side(ui: &mut egui::Ui, cwd: Option<&std::path::Path>, cmd: &mut 
             if row(ui, loc::t("Цей ПК", "This PC"), cwd.is_none()).clicked() {
                 *cmd = BarCmd::FilesRoots;
             }
+            // The folder tree: what is open, and the way to the open folder opened with it.
+            let open_id = Id::new("liteshell-files-tree-open");
+            let mut open: std::collections::HashSet<std::path::PathBuf> =
+                ui.data(|d| d.get_temp(open_id)).unwrap_or_default();
+            let seen_id = Id::new("liteshell-files-tree-cwd");
+            let seen: Option<std::path::PathBuf> = ui.data(|d| d.get_temp(seen_id));
+            if seen.as_deref() != cwd {
+                if let Some(cwd) = cwd {
+                    for up in cwd.ancestors().skip(1) {
+                        open.insert(up.to_path_buf());
+                    }
+                }
+                ui.data_mut(|d| d.insert_temp(seen_id, cwd.map(std::path::Path::to_path_buf)));
+            }
             for (root, name, space) in files_drives_cached(ui.ctx()) {
                 let current = cwd.is_some_and(|c| c.starts_with(&root));
-                if row(ui, &name, current).clicked() {
-                    *cmd = BarCmd::FilesGoto(root.clone());
-                }
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    let is_open = open.contains(&root);
+                    let arrow = if is_open { GLYPH_TREE_OPEN } else { GLYPH_TREE_SHUT };
+                    if ui.add(Button::new(RichText::new(arrow).family(chrome::glyph_family()).color(chrome::muted()).size(9.0)).frame(false)).clicked() {
+                        if is_open {
+                            open.remove(&root);
+                        } else {
+                            open.insert(root.clone());
+                        }
+                    }
+                    if row(ui, &name, current && cwd == Some(root.as_path())).clicked() {
+                        *cmd = BarCmd::FilesGoto(root.clone());
+                    }
+                });
                 if let Some((free, total)) = space.filter(|(_, t)| *t > 0) {
                     let used = 1.0 - free as f32 / total as f32;
                     let (bar, _) = ui.allocate_exact_size(Vec2::new(ui.available_width() - 16.0, 4.0), Sense::hover());
@@ -13971,7 +14447,11 @@ fn paint_files_side(ui: &mut egui::Ui, cwd: Option<&std::path::Path>, cmd: &mut 
                         );
                     });
                 }
+                if open.contains(&root) {
+                    files_tree(ui, &root, 1, cwd, &mut open, cmd);
+                }
             }
+            ui.data_mut(|d| d.insert_temp(open_id, open));
             // Mapped network drives — no free-space bar: asking a server that is away for it
             // stalls the window.
             let network = files_network_cached(ui.ctx());
@@ -15914,6 +16394,7 @@ fn paint_cpl_panel(ui: &mut egui::Ui) -> BarCmd {
                 .hint_text(loc::t("Пошук у панелі", "Search the panel"))
                 .desired_width((ui.available_width() - 260.0).max(120.0)),
         );
+        let search = text_edit_menu(search, &mut query);
         if search.changed() {
             ui.data_mut(|d| d.insert_temp(query_id, query.clone()));
         }
@@ -15934,13 +16415,15 @@ fn paint_cpl_panel(ui: &mut egui::Ui) -> BarCmd {
         personalize_card(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(loc::t("Назва", "Name"));
-                ui.add(egui::TextEdit::singleline(&mut name).desired_width(180.0));
+                let field = ui.add(egui::TextEdit::singleline(&mut name).desired_width(180.0));
+                text_edit_menu(field, &mut name);
                 ui.label(loc::t("Що відкрити", "Opens"));
-                ui.add(
+                let field = ui.add(
                     egui::TextEdit::singleline(&mut target)
                         .hint_text("C:\\…\\app.exe · ms-settings:… · shell:…")
                         .desired_width((ui.available_width() - 90.0).max(120.0)),
                 );
+                text_edit_menu(field, &mut target);
             });
             ui.horizontal(|ui| {
                 let ready = !name.trim().is_empty() && !target.trim().is_empty();
@@ -16157,6 +16640,9 @@ const EDGE_ACCENT_SWATCHES: [[u8; 3]; 8] = [
 const PERSONALIZE_SWATCH_DIP: f32 = 28.0;
 /// Close (X) in Segoe MDL2 / Fluent.
 const GLYPH_CLOSE: &str = "\u{E711}";
+/// The folder tree's chevrons (Segoe Fluent / MDL2: ChevronRight, ChevronDown).
+const GLYPH_TREE_SHUT: &str = "\u{E76C}";
+const GLYPH_TREE_OPEN: &str = "\u{E70D}";
 
 /// Rounded choice chip: accent fill when selected, shelf-dark otherwise.
 fn chrome_pill(ui: &mut egui::Ui, label: &str, selected: bool) -> egui::Response {
@@ -16634,6 +17120,159 @@ fn paint_window_tile(
     response.clicked()
 }
 
+/// A text field's menu was just tracked: its click is not a click away from the flyout.
+static TEXT_MENU_CLOSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// When (`GetTickCount64`) a text field's menu closed: mouse buttons right after go nowhere.
+static TEXT_MENU_CLOSED_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn text_menu_just_closed() -> bool {
+    let at = TEXT_MENU_CLOSED_AT.load(std::sync::atomic::Ordering::Relaxed);
+    at != 0 && unsafe { windows::Win32::System::SystemInformation::GetTickCount64() }.saturating_sub(at) < 400
+}
+
+/// The text in the system clipboard, if any.
+fn clipboard_text() -> Option<String> {
+    arboard::Clipboard::new().ok()?.get_text().ok().filter(|t| !t.is_empty())
+}
+
+/// A text field's right-click menu as in Windows: Cut / Copy / Paste / Select all — the
+/// system's own popup menu (an egui one is clipped by small windows such as Win+R). Marks
+/// `response` changed when the text changed, so the field's own `changed()` code runs.
+pub(crate) fn text_edit_menu(mut response: egui::Response, text: &mut String) -> egui::Response {
+    use egui::text::{CCursor, CCursorRange};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        AppendMenuW, CreatePopupMenu, DestroyMenu, MF_GRAYED, MF_SEPARATOR, MF_STRING,
+    };
+    let ctx = response.ctx.clone();
+    let id = response.id;
+    // The right press itself moves the caret: the selection to act on is the one before it.
+    let kept_id = id.with("selection-before-menu");
+    let right = ctx.input(|i| i.pointer.secondary_down() || i.pointer.secondary_released());
+    if !right {
+        let range = egui::TextEdit::load_state(&ctx, id).and_then(|s| s.cursor.char_range());
+        ctx.data_mut(|d| match range {
+            Some(range) => d.insert_temp(kept_id, range),
+            None => d.remove::<CCursorRange>(kept_id),
+        });
+    } else if response.hovered() || response.has_focus() {
+        // ...and put back, so the selection stays visible while the menu is open.
+        if let (Some(kept), Some(mut state)) =
+            (ctx.data(|d| d.get_temp::<CCursorRange>(kept_id)), egui::TextEdit::load_state(&ctx, id))
+        {
+            if state.cursor.char_range() != Some(kept) {
+                state.cursor.set_char_range(Some(kept));
+                state.store(&ctx, id);
+                ctx.request_repaint();
+            }
+        }
+    }
+    // The menu blocks the frame: it opens two frames after the click, once the restored
+    // selection is on screen.
+    let pending_id = id.with("menu-pending");
+    if response.secondary_clicked() {
+        ctx.data_mut(|d| d.insert_temp(pending_id, 2u8));
+        ctx.request_repaint();
+        return response;
+    }
+    match ctx.data(|d| d.get_temp::<u8>(pending_id)) {
+        Some(n) if n > 1 => {
+            ctx.data_mut(|d| d.insert_temp(pending_id, n - 1));
+            ctx.request_repaint();
+            return response;
+        }
+        Some(_) => ctx.data_mut(|d| d.remove::<u8>(pending_id)),
+        None => return response,
+    }
+    let mut state = egui::TextEdit::load_state(&ctx, id).unwrap_or_default();
+    let chars = text.chars().count();
+    let [from, to] = ctx
+        .data(|d| d.get_temp::<CCursorRange>(kept_id))
+        .or(state.cursor.char_range())
+        .map_or([CCursor::new(chars); 2], |r| r.sorted_cursors());
+    let [from, to] = [from, to].map(|c| CCursor::new(c.index.min(chars)));
+    let byte = |c: CCursor| text.char_indices().nth(c.index).map_or(text.len(), |(i, _)| i);
+    let (a, b) = (byte(from), byte(to));
+    let paste = clipboard_text();
+    const CUT: usize = 1;
+    const COPY: usize = 2;
+    const PASTE: usize = 3;
+    const ALL: usize = 4;
+    let chosen = unsafe {
+        let Ok(menu) = CreatePopupMenu() else {
+            return response;
+        };
+        let items = [
+            (CUT, "Вирізати\tCtrl+X", "Cut\tCtrl+X", a < b),
+            (COPY, "Копіювати\tCtrl+C", "Copy\tCtrl+C", a < b),
+            (PASTE, "Вставити\tCtrl+V", "Paste\tCtrl+V", paste.is_some()),
+            (0, "", "", false),
+            (ALL, "Виділити все\tCtrl+A", "Select all\tCtrl+A", chars > 0),
+        ];
+        for (cmd, uk, en, enabled) in items {
+            if cmd == 0 {
+                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+                continue;
+            }
+            let label = loc::wide(uk, en);
+            let flags = if enabled { MF_STRING } else { MF_STRING | MF_GRAYED };
+            let _ = AppendMenuW(menu, flags, cmd, windows::core::PCWSTR(label.as_ptr()));
+        }
+        // Owned by the field's own window: a separate menu owner took the focus, and Win+R
+        // and the other flyouts close when they lose it.
+        let owner = windows::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow();
+        let mut at = windows::Win32::Foundation::POINT::default();
+        let _ = windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut at);
+        let chosen = windows::Win32::UI::WindowsAndMessaging::TrackPopupMenu(
+            menu,
+            windows::Win32::UI::WindowsAndMessaging::TPM_RETURNCMD
+                | windows::Win32::UI::WindowsAndMessaging::TPM_RIGHTBUTTON,
+            at.x,
+            at.y,
+            Some(0),
+            owner,
+            None,
+        )
+        .0 as usize;
+        TEXT_MENU_CLOSED.store(true, std::sync::atomic::Ordering::Relaxed);
+        TEXT_MENU_CLOSED_AT.store(
+            windows::Win32::System::SystemInformation::GetTickCount64(),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        let _ = DestroyMenu(menu);
+        chosen
+    };
+    let caret = match chosen {
+        CUT => {
+            ctx.copy_text(text[a..b].to_string());
+            text.replace_range(a..b, "");
+            Some(CCursorRange::one(from))
+        }
+        COPY => {
+            ctx.copy_text(text[a..b].to_string());
+            // The selection stays, as in a Windows edit box.
+            Some(CCursorRange::two(from, to))
+        }
+        PASTE => {
+            // One line, as Ctrl+V into a single-line field.
+            let paste = paste.unwrap_or_default().replace(['\r', '\n'], " ");
+            text.replace_range(a..b, &paste);
+            Some(CCursorRange::one(CCursor::new(from.index + paste.chars().count())))
+        }
+        ALL => Some(CCursorRange::two(CCursor::new(0), CCursor::new(chars))),
+        _ => None,
+    };
+    if let Some(range) = caret {
+        if matches!(chosen, CUT | PASTE) {
+            response.mark_changed();
+        }
+        state.cursor.set_char_range(Some(range));
+        state.store(&ctx, id);
+        ctx.memory_mut(|m| m.request_focus(id));
+        ctx.request_repaint();
+    }
+    response
+}
+
 /// Win+R — one-line Run box: Enter launches, Esc closes, Up / Down walk the history.
 fn paint_run_panel(
     ui: &mut egui::Ui,
@@ -16659,7 +17298,7 @@ fn paint_run_panel(
                 .text_color(chrome::text())
                 .id(id)
                 .hint_text(RichText::new(hint).color(chrome::muted()).size(14.0));
-            let response = edit.show(ui).response;
+            let response = text_edit_menu(edit.show(ui).response, text);
             if *focus {
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
                 ui.memory_mut(|m| m.request_focus(id));
@@ -18743,6 +19382,24 @@ fn start_toggle_action(
 }
 
 #[cfg(test)]
+mod cascade_tests {
+    use super::cascade_position;
+
+    const WORK: (i32, i32, i32, i32) = (0, 72, 2560, 1600);
+
+    #[test]
+    fn steps_from_the_window_before_and_stays_on_screen() {
+        assert_eq!(cascade_position((100, 200), (1400, 900), WORK, 48), (148, 248));
+        // At the bottom right: back to the work area's corner.
+        assert_eq!(cascade_position((1100, 690), (1400, 900), WORK, 48), (48, 120));
+        // A minimised window's parking spot never leaks into the new one.
+        assert_eq!(cascade_position((-32000, -32000), (1400, 900), WORK, 48), (48, 120));
+        // Bigger than the work area: centred (from its top-left).
+        assert_eq!(cascade_position((0, 0), (3000, 2000), WORK, 48), (0, 72));
+    }
+}
+
+#[cfg(test)]
 mod start_toggle_tests {
     use super::*;
 
@@ -19879,6 +20536,42 @@ fn free_popout_rect(
         ));
         Some((x, y, width, height, scale))
     }
+}
+
+/// The mouse is outside this context's window (a tab dragged out of it).
+fn cursor_outside_window(ctx: &egui::Context) -> bool {
+    let Some(hwnd) = ctx.data(|d| d.get_temp::<isize>(Id::new(APP_HWND_KEY))) else {
+        return false;
+    };
+    let mut pt = POINT::default();
+    let mut rc = RECT::default();
+    unsafe {
+        if GetCursorPos(&mut pt).is_err() || GetWindowRect(HWND(hwnd as *mut c_void), &mut rc).is_err() {
+            return false;
+        }
+    }
+    pt.x < rc.left || pt.x >= rc.right || pt.y < rc.top || pt.y >= rc.bottom
+}
+
+/// Where the next Files window goes: `step` below and right of the one before (`prev`, its
+/// restored top-left), inside the work area `work` (left, top, right, bottom); back to the
+/// work area's top-left corner + `step` when the cascade would leave it, centred when even
+/// that does not fit.
+fn cascade_position(prev: (i32, i32), size: (i32, i32), work: (i32, i32, i32, i32), step: i32) -> (i32, i32) {
+    let (left, top, right, bottom) = work;
+    let fits = |x: i32, y: i32| x >= left && y >= top && x + size.0 <= right && y + size.1 <= bottom;
+    let next = (prev.0 + step, prev.1 + step);
+    if fits(next.0, next.1) {
+        return next;
+    }
+    let corner = (left + step, top + step);
+    if fits(corner.0, corner.1) {
+        return corner;
+    }
+    (
+        left + ((right - left - size.0) / 2).max(0),
+        top + ((bottom - top - size.1) / 2).max(0),
+    )
 }
 
 /// Flyouts whose egui context goes when they hide (`GlowSurface::reset_egui`).

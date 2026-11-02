@@ -24,6 +24,8 @@ pub struct FileEntry {
     /// File size (folders: `None`).
     pub size: Option<u64>,
     pub modified: Option<std::time::SystemTime>,
+    /// When it was made (the «Створено» column; `None` where it is not read).
+    pub created: Option<std::time::SystemTime>,
 }
 
 /// «Цей ПК» — what the browser opens with (Win+E): the drives (the known folders are the
@@ -38,7 +40,7 @@ pub fn roots() -> Vec<FileEntry> {
             is_dir: true,
             ejectable: false,
             size: None,
-            modified: None,
+            modified: None, created: None,
         });
     }
     // Otherwise this list is LiteShell's «Цей ПК»: drives first — USB ones with «Вилучити» (the tray's Safely Remove is
@@ -50,11 +52,11 @@ pub fn roots() -> Vec<FileEntry> {
             is_dir: true,
             ejectable: drive.ejectable,
             size: None,
-            modified: None,
+            modified: None, created: None,
         });
     }
     for (root, name) in network_drives() {
-        out.push(FileEntry { name, path: root, is_dir: true, ejectable: false, size: None, modified: None });
+        out.push(FileEntry { name, path: root, is_dir: true, ejectable: false, size: None, modified: None , created: None});
     }
     out
 }
@@ -138,6 +140,7 @@ pub fn server_shares(server: &str) -> Result<Vec<FileEntry>, String> {
             ejectable: false,
             size: None,
             modified: None,
+            created: None,
         })
         .collect())
 }
@@ -184,7 +187,7 @@ fn push_known(out: &mut Vec<FileEntry>, name: &str, id: &windows::core::GUID) {
             is_dir: true,
             ejectable: false,
             size: None,
-            modified: None,
+            modified: None, created: None,
         });
     }
 }
@@ -221,6 +224,7 @@ pub fn list_dir_with(path: &Path, show_hidden: bool) -> Result<Vec<FileEntry>, S
             is_dir,
             ejectable: false,
             size: meta.as_ref().filter(|_| !is_dir).map(|m| m.len()),
+            created: meta.as_ref().and_then(|m| m.created().ok()),
             modified: meta.and_then(|m| m.modified().ok()),
         });
     }
@@ -253,6 +257,7 @@ pub enum SortKey {
     Modified,
     Kind,
     Size,
+    Created,
 }
 
 pub fn sort_entries(entries: &mut [FileEntry], key: SortKey, descending: bool) {
@@ -263,6 +268,7 @@ pub fn sort_entries(entries: &mut [FileEntry], key: SortKey, descending: bool) {
             SortKey::Modified => a.modified.cmp(&b.modified),
             SortKey::Kind => kind_label(a).cmp(&kind_label(b)),
             SortKey::Size => a.size.cmp(&b.size),
+            SortKey::Created => a.created.cmp(&b.created),
         };
         let by = if descending { by.reverse() } else { by };
         let name = a.name.to_lowercase().cmp(&b.name.to_lowercase());
@@ -281,6 +287,84 @@ pub fn kind_label(entry: &FileEntry) -> String {
         .extension()
         .map(|ext| ext.to_string_lossy().to_uppercase())
         .unwrap_or_else(|| loc::t("Файл", "File").to_string())
+}
+
+/// The table's groups («Вигляд» → «Групувати»), a folder's own like its view.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GroupBy {
+    #[default]
+    None,
+    Kind,
+    Date,
+}
+
+/// The local calendar day of `time` (days since 1970-01-01, local time zone).
+fn local_day(time: std::time::SystemTime) -> Option<i64> {
+    use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+    let since = time.duration_since(std::time::UNIX_EPOCH).ok()?;
+    let ticks = since.as_nanos() as u64 / 100 + 116_444_736_000_000_000;
+    let ft = FILETIME { dwLowDateTime: ticks as u32, dwHighDateTime: (ticks >> 32) as u32 };
+    let (mut utc, mut local) = (SYSTEMTIME::default(), SYSTEMTIME::default());
+    unsafe {
+        FileTimeToSystemTime(&ft, &mut utc).ok()?;
+        SystemTimeToTzSpecificLocalTime(None, &utc, &mut local).ok()?;
+    }
+    Some(days_from_civil(i64::from(local.wYear), i64::from(local.wMonth), i64::from(local.wDay)))
+}
+
+/// Days since 1970-01-01 of a proleptic Gregorian date (H. Hinnant's algorithm).
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// A day `age` days before today: its date group, in order (0 first).
+fn date_bucket(age: Option<i64>) -> (u8, &'static str) {
+    match age {
+        Some(0) => (0, loc::t("Сьогодні", "Today")),
+        Some(1) => (1, loc::t("Вчора", "Yesterday")),
+        Some(2..=6) => (2, loc::t("Цього тижня", "This week")),
+        Some(7..=30) => (3, loc::t("Цього місяця", "This month")),
+        Some(31..=365) => (4, loc::t("Цього року", "This year")),
+        Some(_) => (5, loc::t("Давно", "A long time ago")),
+        None => (6, loc::t("Без дати", "No date")),
+    }
+}
+
+/// `entry`'s group: its order and its title.
+pub fn group_of(entry: &FileEntry, by: GroupBy, today: Option<i64>) -> (u8, String) {
+    match by {
+        GroupBy::None => (0, String::new()),
+        GroupBy::Kind if entry.is_dir => (0, loc::t("Теки", "Folders").to_string()),
+        GroupBy::Kind => (1, kind_label(entry)),
+        GroupBy::Date => {
+            let age = entry.modified.and_then(local_day).zip(today).map(|(day, today)| today - day);
+            let (rank, title) = date_bucket(age);
+            (rank, title.to_string())
+        }
+    }
+}
+
+/// Today's local day (for `group_of`).
+pub fn today() -> Option<i64> {
+    local_day(std::time::SystemTime::now())
+}
+
+/// `entries` (already sorted) brought together by group, the order within each kept: the
+/// list, the arrows and the selection all go in the order the groups show.
+pub fn group_entries(entries: &mut [FileEntry], by: GroupBy) {
+    if by == GroupBy::None {
+        return;
+    }
+    let today = today();
+    entries.sort_by_cached_key(|e| group_of(e, by, today));
 }
 
 /// `512 Б`, `12,3 КБ`, `4,1 ГБ`.
@@ -398,7 +482,7 @@ pub fn breadcrumbs(cwd: &Path) -> Vec<FileEntry> {
             is_dir: true,
             ejectable: false,
             size: None,
-            modified: None,
+            modified: None, created: None,
         });
         cur = path.parent().map(|p| p.to_path_buf());
         if path.parent() == Some(path.as_path()) {
@@ -633,6 +717,14 @@ pub struct ViewOptions {
     /// The table's «Змінено» / «Тип» / «Розмір» widths the user dragged (DIP; 0 = the
     /// default); «Ім'я» takes the rest.
     pub columns: [u16; 3],
+    /// Which of «Змінено» / «Створено» / «Тип» / «Розмір» the table shows (right click on
+    /// its header).
+    pub columns_on: [bool; 4],
+    /// Each column's width the user dragged: «Ім'я», «Змінено», «Створено», «Тип»,
+    /// «Розмір» (DIP; 0 = the default). `columns` is the older form of the last three.
+    pub widths: [u16; 5],
+    /// The table's groups where a folder has none of its own.
+    pub group: GroupBy,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -675,7 +767,7 @@ impl ViewOptions {
 
 impl Default for ViewOptions {
     fn default() -> Self {
-        Self { show_hidden: false, show_ext: true, mode: ViewMode::Details, icon_px: 96, preview: false, columns: [0; 3] }
+        Self { show_hidden: false, show_ext: true, mode: ViewMode::Details, icon_px: 96, preview: false, columns: [0; 3], columns_on: [true, false, true, true], widths: [0; 5], group: GroupBy::None }
     }
 }
 
@@ -713,6 +805,8 @@ pub struct FolderView {
     pub icon_px: u16,
     pub sort: SortKey,
     pub descending: bool,
+    #[serde(default)]
+    pub group: GroupBy,
 }
 
 const FOLDER_VIEWS_MAX: usize = 500;
@@ -776,6 +870,7 @@ pub fn view_in(folder: Option<&Path>) -> ViewOptions {
     if let Some(own) = folder.and_then(folder_view) {
         view.mode = own.mode;
         view.icon_px = own.icon_px;
+        view.group = own.group;
     }
     view
 }
@@ -845,11 +940,133 @@ pub fn shown_name(entry: &FileEntry, show_ext: bool) -> String {
 
 /// Rows whose names contain `filter` (case-insensitive); all of them for an empty one.
 pub fn filter_entries(entries: &[FileEntry], filter: &str) -> Vec<FileEntry> {
-    let f = filter.trim().to_lowercase();
-    if f.is_empty() {
+    let query = parse_query(filter);
+    if query.is_empty() {
         return entries.to_vec();
     }
-    entries.iter().filter(|e| e.name.to_lowercase().contains(&f)).cloned().collect()
+    let today = today();
+    entries.iter().filter(|e| query.matches(e, today)).cloned().collect()
+}
+
+/// What the filter field (and the search through subfolders) asks: words of the name, and
+/// `тип:` / `type:` (extensions, `тека` / `folder`), `розмір:` / `size:` (`>10мб`, `<1kb`,
+/// `=0`), `дата:` / `date:` (`сьогодні` `вчора` `тиждень` `місяць` `рік` / `today`
+/// `yesterday` `week` `month` `year` — modified within).
+#[derive(Debug, Default, PartialEq)]
+pub struct Query {
+    pub words: Vec<String>,
+    pub kinds: Vec<String>,
+    pub size: Option<(std::cmp::Ordering, bool, u64)>,
+    /// Modified at most this many days ago (0 = today).
+    pub days: Option<i64>,
+}
+
+impl Query {
+    pub fn is_empty(&self) -> bool {
+        *self == Query::default()
+    }
+
+    pub fn matches(&self, entry: &FileEntry, today: Option<i64>) -> bool {
+        let name = entry.name.to_lowercase();
+        if !self.words.iter().all(|w| name.contains(w.as_str())) {
+            return false;
+        }
+        if !self.kinds.is_empty() {
+            let ext = entry.path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+            let hit = self.kinds.iter().any(|k| {
+                if entry.is_dir {
+                    k == "тека" || k == "folder" || k == "dir"
+                } else {
+                    *k == ext
+                }
+            });
+            if !hit {
+                return false;
+            }
+        }
+        if let Some((order, or_equal, bytes)) = self.size {
+            let Some(size) = entry.size.filter(|_| !entry.is_dir) else {
+                return false;
+            };
+            let got = size.cmp(&bytes);
+            if !(got == order || (or_equal && got == std::cmp::Ordering::Equal)) {
+                return false;
+            }
+        }
+        if let Some(days) = self.days {
+            let age = entry.modified.and_then(local_day).zip(today).map(|(day, today)| today - day);
+            if !age.is_some_and(|age| (0..=days).contains(&age)) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// `text` of the filter field as a `Query` (see there); what is not understood is a word.
+pub fn parse_query(text: &str) -> Query {
+    let mut query = Query::default();
+    for token in text.split_whitespace() {
+        let lower = token.to_lowercase();
+        let (key, value) = match lower.split_once(':') {
+            Some((key, value)) if !value.is_empty() => (key.to_string(), value.to_string()),
+            _ => {
+                query.words.push(lower);
+                continue;
+            }
+        };
+        match key.as_str() {
+            "тип" | "type" | "ext" => {
+                query.kinds.extend(value.split(',').map(|k| k.trim_start_matches('.').to_string()).filter(|k| !k.is_empty()));
+            }
+            "розмір" | "size" => match parse_size(&value) {
+                Some(size) => query.size = Some(size),
+                None => query.words.push(lower),
+            },
+            "дата" | "date" => {
+                let days = match value.as_str() {
+                    "сьогодні" | "today" => Some(0),
+                    "вчора" | "yesterday" => Some(1),
+                    "тиждень" | "week" => Some(6),
+                    "місяць" | "month" => Some(30),
+                    "рік" | "year" => Some(365),
+                    _ => None,
+                };
+                match days {
+                    Some(days) => query.days = Some(days),
+                    None => query.words.push(lower),
+                }
+            }
+            _ => query.words.push(lower),
+        }
+    }
+    query
+}
+
+/// `>10мб`, `<=1kb`, `=0`, `500` (bytes, 1024-based units) → (order, or equal, bytes).
+fn parse_size(value: &str) -> Option<(std::cmp::Ordering, bool, u64)> {
+    use std::cmp::Ordering::{Equal, Greater, Less};
+    let (order, or_equal, rest) = if let Some(rest) = value.strip_prefix(">=") {
+        (Greater, true, rest)
+    } else if let Some(rest) = value.strip_prefix("<=") {
+        (Less, true, rest)
+    } else if let Some(rest) = value.strip_prefix('>') {
+        (Greater, false, rest)
+    } else if let Some(rest) = value.strip_prefix('<') {
+        (Less, false, rest)
+    } else {
+        (Equal, false, value.strip_prefix('=').unwrap_or(value))
+    };
+    let digits_end = rest.find(|c: char| !(c.is_ascii_digit() || c == '.' || c == ',')).unwrap_or(rest.len());
+    let number: f64 = rest[..digits_end].replace(',', ".").parse().ok()?;
+    let unit = match &rest[digits_end..] {
+        "" | "б" | "b" => 1u64,
+        "кб" | "kb" | "k" => 1 << 10,
+        "мб" | "mb" | "m" => 1 << 20,
+        "гб" | "gb" | "g" => 1 << 30,
+        _ => return None,
+    };
+    Some((order, or_equal, (number * unit as f64) as u64))
 }
 
 static WATCH_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1073,7 +1290,7 @@ pub fn search(root: &Path, query: &str, show_hidden: bool, wake: impl Fn() + Sen
     let found = Arc::new(Mutex::new(Vec::new()));
     let done = Arc::new(AtomicBool::new(false));
     let cancel = Arc::new(AtomicBool::new(false));
-    let (root, needle) = (root.to_path_buf(), query.trim().to_lowercase());
+    let (root, needle) = (root.to_path_buf(), parse_query(query));
     let (found_t, done_t, cancel_t) = (found.clone(), done.clone(), cancel.clone());
     let _ = std::thread::Builder::new().name("liteshell-search".into()).spawn(move || {
         let mut queue = std::collections::VecDeque::from([root.clone()]);
@@ -1087,13 +1304,14 @@ pub fn search(root: &Path, query: &str, show_hidden: bool, wake: impl Fn() + Sen
             let Ok(rows) = list_dir_with(&dir, show_hidden) else {
                 continue;
             };
+            let today = today();
             for mut row in rows {
                 // Junctions and symlinks are not walked into (loops, the same files twice).
                 let link = fs::symlink_metadata(&row.path).is_ok_and(|m| m.file_type().is_symlink());
                 if row.is_dir && !link {
                     queue.push_back(row.path.clone());
                 }
-                if row.name.to_lowercase().contains(&needle) && total < SEARCH_MAX {
+                if needle.matches(&row, today) && total < SEARCH_MAX {
                     if let Ok(rel) = row.path.strip_prefix(&root) {
                         row.name = rel.display().to_string();
                     }
@@ -1264,7 +1482,7 @@ mod ops_tests {
             is_dir,
             ejectable: false,
             size: None,
-            modified: None,
+            modified: None, created: None,
         }
     }
 
@@ -1346,13 +1564,69 @@ mod tests {
         assert_eq!(server_of_share(Path::new(r"\\nas\media\")), Some(PathBuf::from(r"\\nas")));
         assert_eq!(server_of_share(Path::new(r"\\nas\media\films")), None);
         assert_eq!(server_of_share(Path::new(r"C:\media")), None);
-        let lnk = FileEntry { name: "Звіт.docx.lnk".into(), path: PathBuf::new(), is_dir: false, ejectable: false, size: None, modified: None };
+        let lnk = FileEntry { name: "Звіт.docx.lnk".into(), path: PathBuf::new(), is_dir: false, ejectable: false, size: None, modified: None , created: None};
         assert_eq!(shown_name(&lnk, true), "Звіт.docx");
     }
 
     #[test]
+    fn queries_parse_and_match() {
+        use std::cmp::Ordering::{Greater, Less};
+        let q = parse_query("звіт тип:pdf,DOCX розмір:>10мб дата:тиждень");
+        assert_eq!(q.words, ["звіт"]);
+        assert_eq!(q.kinds, ["pdf", "docx"]);
+        assert_eq!(q.size, Some((Greater, false, 10 << 20)));
+        assert_eq!(q.days, Some(6));
+        assert_eq!(parse_query("size:<=1.5kb").size, Some((Less, true, 1536)));
+        // Not understood: a word of the name.
+        assert_eq!(parse_query("дата:вчорашня").words, ["дата:вчорашня"]);
+        assert!(parse_query("   ").is_empty());
+        let file = |name: &str, size: u64| FileEntry {
+            name: name.into(),
+            path: PathBuf::from(name),
+            is_dir: false,
+            ejectable: false,
+            size: Some(size),
+            modified: None,
+            created: None,
+        };
+        let big = parse_query("тип:pdf розмір:>1мб");
+        assert!(big.matches(&file("Звіт.PDF", 2 << 20), None));
+        assert!(!big.matches(&file("Звіт.pdf", 1000), None));
+        assert!(!big.matches(&file("Звіт.docx", 2 << 20), None));
+        // A date asked, none known: no match.
+        assert!(!parse_query("дата:рік").matches(&file("a.txt", 1), Some(20_000)));
+    }
+
+    #[test]
+    fn calendar_days_and_date_groups() {
+        assert_eq!(days_from_civil(1970, 1, 1), 0);
+        assert_eq!(days_from_civil(2000, 3, 1), 11_017);
+        assert_eq!(days_from_civil(2026, 10, 28) - days_from_civil(2026, 10, 27), 1);
+        assert_eq!(days_from_civil(2025, 1, 1) - days_from_civil(2024, 12, 31), 1);
+        assert_eq!(date_bucket(Some(0)).0, 0);
+        assert_eq!(date_bucket(Some(1)).0, 1);
+        assert_eq!(date_bucket(Some(6)).0, 2);
+        assert_eq!(date_bucket(Some(400)).0, 5);
+        assert_eq!(date_bucket(None).0, 6);
+        let file = |name: &str, dir: bool| FileEntry {
+            name: name.into(),
+            path: PathBuf::from(name),
+            is_dir: dir,
+            ejectable: false,
+            size: None,
+            modified: None,
+            created: None,
+        };
+        let mut rows = vec![file("b.txt", false), file("a.pdf", false), file("dir", true), file("c.txt", false)];
+        group_entries(&mut rows, GroupBy::Kind);
+        let names: Vec<&str> = rows.iter().map(|e| e.name.as_str()).collect();
+        // Folders first, then by type; the order inside a group stays.
+        assert_eq!(names, ["dir", "a.pdf", "b.txt", "c.txt"]);
+    }
+
+    #[test]
     fn folder_views_are_per_folder_and_bounded() {
-        let view = |px| FolderView { mode: ViewMode::Icons, icon_px: px, sort: SortKey::Size, descending: true };
+        let view = |px| FolderView { mode: ViewMode::Icons, icon_px: px, sort: SortKey::Size, descending: true, group: GroupBy::None };
         remember_folder_view(Path::new(r"C:\Test\Photos"), view(192));
         // The same folder however it is spelt.
         assert_eq!(folder_view(Path::new(r"c:\test\photos\")), Some(view(192)));

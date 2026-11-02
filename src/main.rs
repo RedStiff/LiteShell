@@ -23,6 +23,7 @@ mod explorer_factory;
 mod files;
 mod files_dragdrop;
 mod files_host;
+mod files_shellwindow;
 mod explorer_takeover;
 mod hidden_apps;
 mod hotkey;
