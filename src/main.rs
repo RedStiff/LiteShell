@@ -3,12 +3,21 @@
 mod app_icon;
 mod appbar_host;
 mod attention;
+mod bar_events;
 mod audio;
 mod clip_history;
 mod bar_logic;
 mod browser;
 mod catalog;
 mod category_moves;
+mod builtin_apps;
+mod clock_page;
+mod defaults_page;
+mod input_page;
+mod security_page;
+mod services_page;
+mod sound_page;
+mod sysutil;
 mod chrome;
 mod classic_chrome;
 mod cpl;
@@ -20,10 +29,12 @@ mod drag_snap;
 mod display_settings;
 mod explorer_bar;
 mod explorer_factory;
+mod file_conflict;
 mod files;
 mod files_dragdrop;
 mod files_host;
 mod files_shellwindow;
+mod fullscreen;
 mod explorer_takeover;
 mod hidden_apps;
 mod hotkey;
@@ -40,15 +51,26 @@ mod wallpaper_accent;
 mod msa_cut;
 mod notifications;
 mod open_with;
+mod open_with_com;
 mod personalization;
 mod pins;
 mod removable;
 mod popout_geom;
+mod devices_page;
+mod firewall_page;
+mod fonts_page;
+mod network_page;
+mod page_icons;
+mod power_page;
+mod programs_page;
+mod prompt_chrome;
+mod recycle;
 mod screenshot;
 mod desks;
 mod settings;
 mod shell_clipboard;
 mod shell_ops;
+mod system_page;
 mod shell_swap;
 mod slim_hosts;
 mod snap_assist;
@@ -65,8 +87,10 @@ mod taskbar;
 mod thumb_preview;
 mod tiling;
 mod tray;
+mod users_page;
 mod tray_agent;
 mod ui;
+mod user_choice;
 mod win_key_state;
 mod window_accent;
 mod window_snap;
@@ -95,8 +119,42 @@ fn main() {
     }
     // Elevated helper of the Update page (UAC): write the AU policy and exit.
     let args: Vec<String> = std::env::args().collect();
+    // Elevated helper of «Оновлення Windows» (UAC): install the given updates.
+    if let Some(at) = args.iter().position(|a| a == "--clock-admin") {
+        let code = clock_page::run_admin_helper(&args[at + 1..]);
+        std::process::exit(code);
+    }
+    if let Some(at) = args.iter().position(|a| a == "--users-admin") {
+        let code = users_page::run_admin_helper(&args[at + 1..]);
+        std::process::exit(code);
+    }
+    if let Some(at) = args.iter().position(|a| a == "--svc-admin") {
+        let code = services_page::run_admin_helper(&args[at + 1..]);
+        std::process::exit(code);
+    }
+    if let Some(at) = args.iter().position(|a| a == "--builtin-admin") {
+        let code = builtin_apps::run_admin_helper(&args[at + 1..]);
+        std::process::exit(code);
+    }
+    if let Some(at) = args.iter().position(|a| a == "--wu-install") {
+        let code = windows_update::run_install_helper(&args[at + 1..]);
+        std::process::exit(code);
+    }
     if let Some(at) = args.iter().position(|a| a == "--wu-policy") {
         let code = windows_update::run_policy_helper(args.get(at + 1).map(String::as_str));
+        std::process::exit(code);
+    }
+    // Elevated helper of «Електроживлення» (UAC): shutdown settings in HKLM, hibernation.
+    if let Some(at) = args.iter().position(|a| a == "--fw-admin") {
+        let code = firewall_page::run_admin_helper(&args[at + 1..]);
+        std::process::exit(code);
+    }
+    if let Some(at) = args.iter().position(|a| a == "--net-admin") {
+        let code = network_page::run_admin_helper(&args[at + 1..]);
+        std::process::exit(code);
+    }
+    if let Some(at) = args.iter().position(|a| a == "--power-admin") {
+        let code = power_page::run_admin_helper(&args[at + 1..]);
         std::process::exit(code);
     }
     // Elevated helper of R13 «Без Microsoft-акаунта» (UAC): SCM apply / restore and exit.

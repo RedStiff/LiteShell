@@ -122,15 +122,35 @@ pub(crate) fn parse_pidl(path: &Path) -> Option<*mut ITEMIDLIST> {
     (!pidl.is_null()).then_some(pidl)
 }
 
-/// Shell data object for `paths`: the IDList array relative to the desktop root (so items
-/// of different folders — user and Public Desktop — mix), plus an explicit `CF_HDROP`.
+/// The folder all `paths` are in, when they share one.
+fn common_parent(paths: &[PathBuf]) -> Option<&Path> {
+    let parent = paths.first()?.parent()?;
+    paths
+        .iter()
+        .all(|p| p.parent().is_some_and(|q| q.as_os_str().eq_ignore_ascii_case(parent.as_os_str())))
+        .then_some(parent)
+}
+
+/// Shell data object for `paths`, plus an explicit `CF_HDROP`. The IDList array is the
+/// parent folder and one-level children, as Explorer's own: a reader that asks the parent
+/// for the children's attributes (the RDP client copying folders) needs that form. Items
+/// of different folders (user and Public Desktop) are relative to the desktop root.
 fn build_data_object(paths: &[PathBuf]) -> windows::core::Result<IDataObject> {
+    use windows::Win32::UI::Shell::ILFindLastID;
     let pidls: Vec<*mut ITEMIDLIST> = paths.iter().filter_map(|p| parse_pidl(p)).collect();
-    let children: Vec<*const ITEMIDLIST> = pidls.iter().map(|p| *p as *const _).collect();
-    let data: windows::core::Result<IDataObject> = unsafe {
-        SHCreateDataObject(None, (!children.is_empty()).then_some(&children[..]), None)
+    let parent = common_parent(paths).and_then(parse_pidl);
+    let children: Vec<*const ITEMIDLIST> = match parent {
+        Some(_) => pidls.iter().map(|p| unsafe { ILFindLastID(*p) } as *const _).collect(),
+        None => pidls.iter().map(|p| *p as *const _).collect(),
     };
-    for pidl in pidls {
+    let data: windows::core::Result<IDataObject> = unsafe {
+        SHCreateDataObject(
+            parent.map(|p| p as *const ITEMIDLIST),
+            (!children.is_empty()).then_some(&children[..]),
+            None,
+        )
+    };
+    for pidl in pidls.into_iter().chain(parent) {
         unsafe { CoTaskMemFree(Some(pidl as *const _)) };
     }
     let data = data?;
@@ -272,6 +292,15 @@ mod tests {
         assert!(!effect_is_cut(Some(DROPEFFECT_COPY.0)));
         assert!(effect_is_cut(Some(DROPEFFECT_MOVE.0)));
         assert!(!effect_is_cut(Some(DROPEFFECT_COPY.0 | DROPEFFECT_MOVE.0)));
+    }
+
+    #[test]
+    fn common_parent_only_for_one_folder() {
+        let p = |s: &str| PathBuf::from(s);
+        assert_eq!(common_parent(&[p("C:\\x\\a"), p("C:\\X\\b")]), Some(Path::new("C:\\x")));
+        assert_eq!(common_parent(&[p("C:\\x\\a"), p("C:\\y\\b")]), None);
+        assert_eq!(common_parent(&[p("C:\\")]), None);
+        assert_eq!(common_parent(&[]), None);
     }
 
     #[test]

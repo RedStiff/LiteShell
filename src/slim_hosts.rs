@@ -50,6 +50,7 @@ pub fn apply_taskbar_declutter() {
     logutil::info(
         "slim_hosts: declutter applied (Widgets/Feeds/Copilot + Ask Copilot menu + Search UI + Edge quiet + ShellHost soft)",
     );
+    log_skipped_policies();
 }
 
 /// Revert every registry value B5.1/B5.3/B5.4/B5.6 create (Explorer restore,
@@ -396,7 +397,6 @@ unsafe extern "system" {
 /// alive and never opens anything. It has no keyboard hook, so typing is not slowed (checked:
 /// 20 keys in 3 ms). Its visible windows are hidden first so no frozen ghost is left on screen.
 pub fn freeze_shellhost() -> usize {
-    use windows::Win32::System::Threading::PROCESS_SUSPEND_RESUME;
     let pids = process_ids_named("ShellHost.exe");
     let mut frozen = FROZEN_SHELLHOST.lock().unwrap_or_else(|e| e.into_inner());
     frozen.retain(|pid| pids.contains(pid));
@@ -406,17 +406,105 @@ pub fn freeze_shellhost() -> usize {
             continue;
         }
         soft_hide_shellhost_windows();
+        // Suspended and its working set trimmed: ~50 MB of RAM back (it runs nothing).
+        if suspend_and_trim(pid) {
+            frozen.push(pid);
+            count += 1;
+        }
+    }
+    count
+}
+
+/// Hosts of Explorer's shell UI that nothing should start without Explorer (stage 5): if
+/// one runs anyway it is frozen — no CPU, its RAM handed back — and who started it logged.
+const STRAY_HOSTS: [&str; 5] = [
+    "SearchHost.exe",
+    "StartMenuExperienceHost.exe",
+    "Widgets.exe",
+    "WidgetService.exe",
+    "SearchApp.exe",
+];
+static FROZEN_STRAY: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+
+/// `(pid, parent pid, exe)` of every process.
+fn process_table() -> Vec<(u32, u32, String)> {
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+    };
+    let mut out = Vec::new();
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return out;
+        };
+        let mut e = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        let mut more = Process32FirstW(snap, &mut e).is_ok();
+        while more {
+            let end = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(0);
+            out.push((e.th32ProcessID, e.th32ParentProcessID, String::from_utf16_lossy(&e.szExeFile[..end])));
+            more = Process32NextW(snap, &mut e).is_ok();
+        }
+        let _ = CloseHandle(snap);
+    }
+    out
+}
+
+/// Suspend a process and give its physical memory back (the working set goes to the page
+/// file; nothing runs, so nothing pages it back in). `true` when suspended.
+fn suspend_and_trim(pid: u32) -> bool {
+    use windows::Win32::System::Threading::{SetProcessWorkingSetSize, PROCESS_SET_QUOTA, PROCESS_SUSPEND_RESUME};
+    unsafe {
+        let Ok(handle) = OpenProcess(PROCESS_SUSPEND_RESUME | PROCESS_SET_QUOTA, false, pid)
+            .or_else(|_| OpenProcess(PROCESS_SUSPEND_RESUME, false, pid))
+        else {
+            return false;
+        };
+        let ok = NtSuspendProcess(handle) >= 0;
+        if ok {
+            let _ = SetProcessWorkingSetSize(handle, usize::MAX, usize::MAX);
+        }
+        let _ = CloseHandle(handle);
+        ok
+    }
+}
+
+/// The safety net: freeze any of `STRAY_HOSTS` that runs; how many were frozen now.
+pub fn freeze_stray_hosts() -> usize {
+    let table = process_table();
+    let mut frozen = FROZEN_STRAY.lock().unwrap_or_else(|e| e.into_inner());
+    frozen.retain(|pid| table.iter().any(|(p, _, _)| p == pid));
+    let mut count = 0;
+    for (pid, parent, exe) in &table {
+        if !STRAY_HOSTS.iter().any(|h| h.eq_ignore_ascii_case(exe)) || frozen.contains(pid) {
+            continue;
+        }
+        let parent_exe = table.iter().find(|(p, _, _)| p == parent).map_or("?", |(_, _, e)| e.as_str());
+        if suspend_and_trim(*pid) {
+            frozen.push(*pid);
+            count += 1;
+            logutil::info(&format!("slim_hosts: froze stray {exe} pid={pid} — started by {parent_exe} pid={parent}"));
+        } else {
+            logutil::error(&format!("slim_hosts: could not freeze {exe} pid={pid} (started by {parent_exe} pid={parent})"));
+        }
+    }
+    count
+}
+
+/// Explorer restore / LiteShell exit: the frozen hosts are ended (Windows starts fresh ones
+/// on demand; resuming would replay what they queued).
+pub fn release_stray_hosts() {
+    use windows::Win32::System::Threading::{TerminateProcess, PROCESS_TERMINATE};
+    let pids = std::mem::take(&mut *FROZEN_STRAY.lock().unwrap_or_else(|e| e.into_inner()));
+    for pid in &pids {
         unsafe {
-            if let Ok(handle) = OpenProcess(PROCESS_SUSPEND_RESUME, false, pid) {
-                if NtSuspendProcess(handle) >= 0 {
-                    frozen.push(pid);
-                    count += 1;
-                }
+            if let Ok(handle) = OpenProcess(PROCESS_TERMINATE, false, *pid) {
+                let _ = TerminateProcess(handle, 1);
                 let _ = CloseHandle(handle);
             }
         }
     }
-    count
+    if !pids.is_empty() {
+        logutil::info(&format!("slim_hosts: released {} frozen stray host(s)", pids.len()));
+    }
 }
 
 /// Give the stock surfaces back: terminate the suspended ShellHost (resuming it would replay
@@ -520,9 +608,10 @@ pub fn apply_indexer_slim() {
     match configure_wsearch(WsearchMode::Slim) {
         Ok(msg) => logutil::info(&format!("slim_hosts: indexer slim — {msg}")),
         Err(err) => logutil::info(&format!(
-            "slim_hosts: indexer slim — service change skipped ({err}); HKCU policies applied"
+            "slim_hosts: indexer slim — service change skipped ({err})"
         )),
     }
+    log_skipped_policies();
 }
 
 /// Restore automatic WSearch start (best-effort) when the Setting is turned off.
@@ -559,6 +648,9 @@ pub fn restore_indexer() {
 /// (only when the opt-in marker was set). Never deletes binaries.
 pub fn restore_all_for_explorer() {
     release_shellhost();
+    release_stray_hosts();
+    // Folders open in Explorer again (stage 5 keeps the Files verb on while LiteShell runs).
+    crate::files_host::register_folder_handler(false);
     restore_declutter();
     if read_dword(w!("Software\\LiteShell\\SlimHosts"), w!("IndexerSlim")).is_some() {
         restore_indexer();
@@ -663,7 +755,50 @@ fn configure_wsearch(mode: WsearchMode) -> Result<&'static str, String> {
     }
 }
 
+/// The user-scope «quiet» policies (Edge in the background, web search). `HKCU\Software\Policies`
+/// is read-only to a standard process: the elevated helper writes them
+/// (`builtin_apps::MachineOp::QuietPolicies`, the «Віджети й Copilot» page).
+pub const QUIET_POLICIES: &[(&str, &str, u32)] = &[
+    (r"Software\Policies\Microsoft\Edge", "StartupBoostEnabled", 0),
+    (r"Software\Policies\Microsoft\Edge", "BackgroundModeEnabled", 0),
+    (r"Software\Policies\Microsoft\Windows\Explorer", "DisableSearchBoxSuggestions", 1),
+    (r"Software\Policies\Microsoft\Windows\Windows Search", "AllowCloudSearch", 0),
+    (r"Software\Policies\Microsoft\Windows\Windows Search", "DisableWebSearch", 1),
+    (r"Software\Policies\Microsoft\Windows\Windows Search", "ConnectedSearchUseWeb", 0),
+    (r"Software\Policies\Microsoft\Windows\Windows Search", "AllowCortana", 0),
+];
+
+/// How many of [QUIET_POLICIES] are not in place.
+pub fn quiet_policies_pending() -> usize {
+    QUIET_POLICIES
+        .iter()
+        .filter(|(key, name, want)| {
+            let (k, n) = (wz(key), wz(name));
+            read_dword(PCWSTR(k.as_ptr()), PCWSTR(n.as_ptr())) != Some(*want)
+        })
+        .count()
+}
+
+/// One line for the policy writes just skipped for want of rights.
+fn log_skipped_policies() {
+    let skipped = POLICY_SKIPPED.swap(0, std::sync::atomic::Ordering::Relaxed);
+    if skipped > 0 {
+        logutil::info(&format!("slim_hosts: {skipped} user policies not written — they need administrator rights («Віджети й Copilot» page)"));
+    }
+}
+
+/// Policy writes this process skipped for want of rights (see `log_skipped_policies`).
+static POLICY_SKIPPED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 fn set_dword(subkey: windows::core::PCWSTR, value_name: windows::core::PCWSTR, data: u32) {
+    // `Software\Policies` refuses a standard process (access denied each start): skip it then.
+    let is_policy = unsafe { subkey.to_string() }.is_ok_and(|s| s.to_ascii_lowercase().starts_with(r"software\policies\"));
+    if is_policy && !crate::network_page::process_elevated() {
+        if read_dword(subkey, value_name) != Some(data) {
+            POLICY_SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        return;
+    }
     // KEY_WRITE (not KEY_SET_VALUE alone) is required so RegCreateKeyEx can create
     // missing intermediate keys under HKCU\Software\Policies\….
     unsafe {
@@ -682,7 +817,9 @@ fn set_dword(subkey: windows::core::PCWSTR, value_name: windows::core::PCWSTR, d
         );
         if create != ERROR_SUCCESS {
             logutil::info(&format!(
-                "slim_hosts: RegCreateKeyEx failed status={} (need KEY_WRITE / policy path)",
+                "slim_hosts: RegCreateKeyEx {}\\{} failed status={}",
+                subkey.to_string().unwrap_or_default(),
+                value_name.to_string().unwrap_or_default(),
                 create.0
             ));
             return;
@@ -700,7 +837,9 @@ fn set_dword(subkey: windows::core::PCWSTR, value_name: windows::core::PCWSTR, d
         let _ = RegCloseKey(key);
         if set != ERROR_SUCCESS {
             logutil::info(&format!(
-                "slim_hosts: RegSetValueEx failed status={}",
+                "slim_hosts: RegSetValueEx {}\\{} failed status={} (5 here: UCPD-protected value)",
+                subkey.to_string().unwrap_or_default(),
+                value_name.to_string().unwrap_or_default(),
                 set.0
             ));
         }
@@ -853,6 +992,49 @@ pub fn restore_background_leftovers() {
     let n = journal_restore(GROUP_R6);
     let _ = delete_value(w!("Software\\LiteShell\\SlimHosts"), w!("BackgroundLeftovers"));
     logutil::info(&format!("slim_hosts: R6 background leftovers restored — {n} value(s)"));
+}
+
+/// Phone Link (Зв'язок із телефоном) and Windows' «resume from the phone», off on their own
+/// switch («Віджети й Copilot»): no background run, cross-device off — journaled, undone
+/// exactly. HKCU, no administrator.
+pub const GROUP_PHONE: &str = "PHONE";
+const PHONE_PACKAGES: &[&str] = &["Microsoft.YourPhone_8wekyb3d8bbwe", "MicrosoftWindows.CrossDevice_cw5n1h2txyewy"];
+/// Its processes, ended when switched off.
+pub const PHONE_EXES: [&str; 4] = ["PhoneExperienceHost.exe", "CrossDeviceService.exe", "CrossDeviceResume.exe", "YourPhone.exe"];
+
+pub fn phone_link_off() -> bool {
+    let key = wz(&format!("{JOURNAL_BASE}\\{GROUP_PHONE}"));
+    read_sz_exists(PCWSTR(key.as_ptr()), w!("Applied"))
+}
+
+pub fn apply_phone_link_off() -> usize {
+    let mut n = block_background_packages(GROUP_PHONE, PHONE_PACKAGES);
+    n += journal_set_dword(GROUP_PHONE, "Software\\Microsoft\\Mobility", "CrossDeviceEnabled", 0) as usize;
+    n += journal_set_dword(
+        GROUP_PHONE,
+        "Software\\Microsoft\\Windows\\CurrentVersion\\CrossDeviceResume\\Configuration",
+        "IsResumeAllowed",
+        0,
+    ) as usize;
+    let key = wz(&format!("{JOURNAL_BASE}\\{GROUP_PHONE}"));
+    set_sz(PCWSTR(key.as_ptr()), w!("Applied"), "1");
+    let mut ended = 0;
+    for exe in PHONE_EXES {
+        ended += terminate_processes_named(exe);
+    }
+    logutil::info(&format!("slim_hosts: Phone Link off — {n} value(s), {ended} process(es) ended"));
+    n
+}
+
+pub fn restore_phone_link() -> usize {
+    let n = journal_restore(GROUP_PHONE);
+    logutil::info(&format!("slim_hosts: Phone Link restored — {n} value(s)"));
+    n
+}
+
+/// Phone Link's processes running now.
+pub fn phone_link_running() -> usize {
+    PHONE_EXES.iter().map(|exe| process_ids_named(exe).len()).sum()
 }
 
 /// HKCU half of R13: background access off for MSA / Xbox identity packages.

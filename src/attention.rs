@@ -14,6 +14,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 const EVENT_SYSTEM_FOREGROUND: u32 = 0x0003;
 const EVENT_OBJECT_SHOW: u32 = 0x8002;
+const EVENT_OBJECT_HIDE: u32 = 0x8003;
+const EVENT_OBJECT_CLOAKED: u32 = 0x8017;
+const EVENT_OBJECT_UNCLOAKED: u32 = 0x8018;
 const OBJID_WINDOW: i32 = 0;
 const WINEVENT_OUTOFCONTEXT: u32 = 0;
 const WINEVENT_SKIPOWNPROCESS: u32 = 2;
@@ -43,6 +46,8 @@ static FLASHED: OnceLock<Mutex<HashSet<isize>>> = OnceLock::new();
 static SHELLHOOK_MSG: AtomicU32 = AtomicU32::new(0);
 static FOREGROUND_HOOK: AtomicIsize = AtomicIsize::new(0);
 static SHOW_HOOK: AtomicIsize = AtomicIsize::new(0);
+/// Hide / cloak / uncloak of top-level windows: the bar's task list (`bar_events`).
+static TASK_STATE_HOOKS: [AtomicIsize; 2] = [AtomicIsize::new(0), AtomicIsize::new(0)];
 /// First delivery of each source is logged — proof the hook is live.
 static SHELLHOOK_SEEN: AtomicBool = AtomicBool::new(false);
 static FOREGROUND_SEEN: AtomicBool = AtomicBool::new(false);
@@ -113,11 +118,53 @@ fn install_foreground_hook() {
         )
     };
     SHOW_HOOK.store(show, Ordering::SeqCst);
+    // A window hidden, or a packaged app's window cloaked / uncloaked (it never shows or
+    // hides): the task list changes without a shell hook message.
+    for (slot, (min, max)) in TASK_STATE_HOOKS
+        .iter()
+        .zip([(EVENT_OBJECT_HIDE, EVENT_OBJECT_HIDE), (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED)])
+    {
+        let hook = unsafe {
+            SetWinEventHook(min, max, std::ptr::null_mut(), Some(task_state_event), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS)
+        };
+        slot.store(hook, Ordering::SeqCst);
+    }
     crate::logutil::info(&format!(
         "attention foreground hook installed={} show hook installed={}",
         hook != 0,
         show != 0
     ));
+}
+
+/// A top-level window the bar could list as a task: not a tool window, unowned or forced
+/// onto the taskbar. Tooltips and menus (top-level too) show and hide all the time.
+fn task_like(hwnd: HWND) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindow, GetWindowLongW, GWL_EXSTYLE, GW_OWNER, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW};
+    unsafe {
+        if GetAncestor(hwnd, GA_ROOT) != hwnd {
+            return false;
+        }
+        let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        if ex & WS_EX_TOOLWINDOW.0 != 0 {
+            return false;
+        }
+        ex & WS_EX_APPWINDOW.0 != 0 || GetWindow(hwnd, GW_OWNER).map_or(true, |o| o.0.is_null())
+    }
+}
+
+unsafe extern "system" fn task_state_event(
+    _hook: isize,
+    _event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    id_child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    crate::bar_events::bump(crate::bar_events::Stat::WinEvent);
+    if id_object == OBJID_WINDOW && id_child == 0 && !hwnd.0.is_null() && task_like(hwnd) {
+        crate::bar_events::mark(crate::bar_events::TASKS);
+    }
 }
 
 unsafe extern "system" fn show_event(
@@ -129,6 +176,7 @@ unsafe extern "system" fn show_event(
     _thread: u32,
     _time: u32,
 ) {
+    crate::bar_events::bump(crate::bar_events::Stat::WinEvent);
     // Fires for every control, caret and cursor — only whole top-level windows matter.
     if id_object != OBJID_WINDOW || id_child != 0 || hwnd.0.is_null() {
         return;
@@ -138,11 +186,18 @@ unsafe extern "system" fn show_event(
     }
     crate::window_accent::on_window(hwnd.0 as isize);
     crate::classic_chrome::on_window(hwnd.0 as isize);
+    if task_like(hwnd) {
+        crate::bar_events::mark(crate::bar_events::TASKS);
+    }
     let mut class = [0u16; 64];
     let n = unsafe { windows::Win32::UI::WindowsAndMessaging::GetClassNameW(hwnd, &mut class) };
     if n > 0 {
         let class = String::from_utf16_lossy(&class[..n as usize]);
         crate::explorer_takeover::on_window_shown(hwnd, &class);
+        // A UWP core window (Search, Start, Widgets hosts show one): check the hosts.
+        if class == "Windows.UI.Core.CoreWindow" {
+            crate::bar_events::mark(crate::bar_events::HOSTS);
+        }
     }
 }
 
@@ -191,6 +246,8 @@ pub fn on_shell_hook(wparam: WPARAM, lparam: LPARAM) {
             "attention: first shell hook message kind={kind} hwnd={hwnd:#x}"
         ));
     }
+    crate::bar_events::bump(crate::bar_events::Stat::ShellHook);
+    crate::bar_events::mark(crate::bar_events::shell_hook_bits(kind));
     let mut dirty = false;
     if kind == HSHELL_FLASH {
         if let Ok(mut set) = flashed().lock() {

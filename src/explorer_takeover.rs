@@ -2,61 +2,27 @@
 //! torrent client, `explorer /select,…`) — taken over by Files while `own_folder_windows`
 //! is on: the new Explorer window's folder and selection are read through the shell's
 //! `IShellWindows`, the window is closed and Files opens there instead. Only real folders:
-//! the Recycle Bin, Control Panel and other namespaces, an archive opened as a folder, and
-//! an Explorer window LiteShell itself asked for («У Explorer») stay in Explorer.
+//! Control Panel and other namespaces and an Explorer window LiteShell itself asked for
+//! («У Explorer») stay in Explorer; the Recycle Bin goes to Files, an archive opened as a
+//! folder to 7-Zip.
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx};
-use windows::Win32::System::Threading::{CreateEventW, OpenEventW, ResetEvent, SetEvent, WaitForSingleObject, EVENT_MODIFY_STATE, SYNCHRONIZATION_SYNCHRONIZE};
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Shell::{IShellFolderViewDual, IShellWindows, IWebBrowser2, ShellWindows};
-use windows::core::{Interface, w};
+use windows::core::Interface;
 
 use crate::logutil;
 
 /// How long a new Explorer window gets to reach its folder before it is left alone.
 const SETTLE: Duration = Duration::from_millis(4000);
 
-/// Set by LiteShell right before it opens an Explorer window on purpose («У Explorer»):
-/// that window is not taken over (any process of the session may set it).
-const ALLOW_EVENT: windows::core::PCWSTR = w!("Local\\LiteShellExplorerAllowed");
-
-/// The next Explorer window is wanted (called before launching it).
-pub fn allow_next() {
-    unsafe {
-        if let Ok(event) = CreateEventW(None, true, false, ALLOW_EVENT) {
-            let _ = SetEvent(event);
-            // Left open a moment so the shell still finds it set; it closes with the process
-            // or when the shell resets it.
-            std::mem::forget(event);
-        }
-    }
-}
-
-fn take_allowance() -> bool {
-    unsafe {
-        let Ok(event) = OpenEventW(EVENT_MODIFY_STATE | SYNCHRONIZATION_SYNCHRONIZE, false, ALLOW_EVENT) else {
-            return false;
-        };
-        let set = WaitForSingleObject(event, 0).0 == 0;
-        if set {
-            let _ = ResetEvent(event);
-        }
-        let _ = windows::Win32::Foundation::CloseHandle(event);
-        set
-    }
-}
-
 /// A top-level window was shown (shell process): an Explorer folder window is taken over.
 pub fn on_window_shown(hwnd: HWND, class: &str) {
     if !class.eq_ignore_ascii_case("CabinetWClass") || !crate::files::own_folder_windows() {
-        return;
-    }
-    if take_allowance() {
-        logutil::info("explorer takeover: an Explorer window LiteShell asked for — left");
         return;
     }
     let raw = hwnd.0 as isize;
@@ -86,6 +52,18 @@ pub fn on_window_shown(hwnd: HWND, class: &str) {
         });
 }
 
+/// The archive file a folder path is in (itself or an ancestor).
+fn archive_of(folder: &std::path::Path) -> Option<PathBuf> {
+    folder
+        .ancestors()
+        .find(|p| {
+            p.extension()
+                .is_some_and(|ext| crate::open_with::is_archive(&format!(".{}", ext.to_string_lossy())))
+                && p.is_file()
+        })
+        .map(std::path::Path::to_path_buf)
+}
+
 /// `None` = not ready yet; `Some(None)` = not a real folder (left open); `Some(Some(path))`
 /// = closed, open `path` (the one selected file, else the folder) in Files.
 fn read_and_close(hwnd: isize, folder_seen: &mut Option<Instant>) -> Option<Option<PathBuf>> {
@@ -109,7 +87,22 @@ fn read_and_close(hwnd: isize, folder_seen: &mut Option<Instant>) -> Option<Opti
             if folder.is_empty() {
                 return None;
             }
+            // The Recycle Bin another program opened: Files' own (`recycle`).
+            if folder.eq_ignore_ascii_case("::{645FF040-5081-101B-9F08-00AA002F954E}") {
+                let _ = browser.Quit();
+                return Some(Some(PathBuf::from(crate::recycle::BIN)));
+            }
             let folder = PathBuf::from(folder);
+            // An archive as a folder («Стиснута тека», `C:\a.zip` or `C:\a.zip\inner`):
+            // 7-Zip opens it instead, when it is there.
+            if let Some(archive) = archive_of(&folder) {
+                if crate::open_with::seven_zip_fm().is_some() {
+                    let _ = browser.Quit();
+                    logutil::info(&format!("explorer takeover: archive {} → 7-Zip", archive.display()));
+                    crate::open_with::open_archive(&archive);
+                }
+                return Some(None);
+            }
             if !folder.is_dir() {
                 return Some(None);
             }

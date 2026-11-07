@@ -82,6 +82,13 @@ use crate::windows_update;
 use crate::winx;
 use crate::work_area;
 
+mod sys_pages;
+use sys_pages::{
+    BinCmd, BinState, BuiltinCmd, BuiltinState, ClockCmd, ClockState, DefaultsCmd, DefaultsState, InputCmd, InputState, SecurityCmd,
+    SecurityState, ServicesCmd, ServicesState, SoundCmd, SoundState, UsersCmd, UsersState, DevicesCmd, DevicesState, SystemCmd, SystemState, FirewallCmd, FirewallState, FontsCmd, FontsState, NetCmd, NetState, PowerCmd, PowerState, ProgramsCmd, ProgramsState, SysPage, SysPageView,
+    SYS_PAGE_HEIGHT_DIP, SYS_PAGE_WIDTH_DIP,
+};
+
 const MENU_HEIGHT_DIP: f32 = 640.0;
 const WIFI_WIDTH_DIP: f32 = 340.0;
 const WIFI_HEIGHT_DIP: f32 = 620.0;
@@ -123,8 +130,6 @@ const TASK_MENU_LIST_MAX_DIP: f32 = 400.0;
 /// Bar ПКМ tools menu (K3); the bar options live in Personalize → «Панель».
 const SETTINGS_WIDTH_DIP: f32 = 320.0;
 const SETTINGS_HEIGHT_DIP: f32 = 420.0;
-const PERSONALIZE_WIDTH_DIP: f32 = 540.0;
-const PERSONALIZE_HEIGHT_DIP: f32 = 820.0;
 const DISPLAY_WIDTH_DIP: f32 = 440.0;
 const DISPLAY_HEIGHT_DIP: f32 = 660.0;
 const UPDATE_WIDTH_DIP: f32 = 480.0;
@@ -143,7 +148,6 @@ const DESK_INDICATOR_DIP: f32 = 32.0;
 const BAR_HOVER_OUTLINE_PAD: f32 = 3.0;
 const RUN_HEIGHT_DIP: f32 = 80.0;
 const RUN_HISTORY_MAX: usize = 12;
-const CPL_WIDTH_DIP: f32 = 480.0;
 const OPEN_WITH_WIDTH_DIP: f32 = 440.0;
 const OPEN_WITH_HEIGHT_DIP: f32 = 640.0;
 const CLIP_WIDTH_DIP: f32 = 400.0;
@@ -152,7 +156,6 @@ const BALLOON_WIDTH_DIP: f32 = 360.0;
 const BALLOON_HEIGHT_DIP: f32 = 240.0;
 /// How long a tray balloon stays (Explorer: about 10 s unless hovered).
 const BALLOON_HOLD: Duration = Duration::from_secs(9);
-const CPL_HEIGHT_DIP: f32 = 640.0;
 const WINX_WIDTH_DIP: f32 = 300.0;
 const WINX_HEIGHT_DIP: f32 = 560.0;
 const DEFAULT_DPI: u32 = 96;
@@ -169,15 +172,13 @@ const FLYOUT_POLL_MS: u64 = 150;
 const ACCENT_SWEEP: Duration = Duration::from_secs(120);
 /// B5.4: re-hide ShellHost / Copilot top-level windows that came back (process
 /// restarted, Win+A / Copilot hotkey). Independent of bar geometry; SW_HIDE only.
-const SHELLHOST_REHIDE: Duration = Duration::from_secs(15);
 /// R3: how often the idle explorer `/factory` check runs (the idle limit itself is 10 min).
-const EXPLORER_FACTORY_TICK: Duration = Duration::from_secs(60);
-/// After `SHELLHOST_IDLE_CYCLES` sweeps in a row hid nothing, sweep this rarely instead.
-const SHELLHOST_REHIDE_IDLE: Duration = Duration::from_secs(60);
-const SHELLHOST_IDLE_CYCLES: u8 = 4;
 /// `desktop::tick`: panic.flag poll, F3 ARW_HIDE reassert, F4 hook + pending parks.
 /// `desktop::sync` itself only runs on bar-geometry changes (quiet reconcile).
-const DESKTOP_TICK: Duration = Duration::from_secs(2);
+/// The slow checks and safety nets (`housekeeping`): desktop fallback scan, bar visibility,
+/// idle Explorer factory, ShellHost re-hide, status / tray re-read. Everything with an event
+/// of its own reacts to that (`bar_events`); this only catches what an event missed.
+const HOUSEKEEPING: Duration = Duration::from_secs(60);
 /// Flyouts a click elsewhere closes; the floating windows (Files, Personalize, Display,
 /// Control Panel) stay until an explicit close.
 const DISMISSIBLE_POPOUTS: [PopoutId; 13] = [
@@ -199,7 +200,6 @@ const DISMISSIBLE_POPOUTS: [PopoutId; 13] = [
 const PARKED_FIT_PASSES: u8 = 3;
 /// Personalize opacity sliders: at most one `ReplaceSettings` per this many seconds of drag.
 const SLIDER_DEBOUNCE_SECS: f64 = 0.1;
-const CLOCK_TICK_MS: u64 = 1000;
 const WIFI_REFRESH_MS: u64 = 3000;
 const AUTO_HIDE_POLL_MS: u64 = 100;
 const AUTO_HIDE_HIDE_DELAY: Duration = Duration::from_millis(500);
@@ -209,6 +209,55 @@ const VOLUME_OSD_HOLD: Duration = Duration::from_millis(1400);
 #[derive(Clone, Debug)]
 pub enum UserEvent {
     ToggleMenu,
+    /// A LiteShell Control Panel page asked for (`power_page::open`, the hub, Win+X).
+    OpenSysPage(SysPage),
+    /// «Електроживлення» read (`power_page::snapshot`).
+    PowerLoaded(crate::power_page::Snapshot),
+    /// An elevated shutdown-settings change finished.
+    PowerAdminDone(Result<(), String>),
+    /// «Мережеві підключення» read (`network_page::snapshot`).
+    NetLoaded(crate::network_page::Snapshot),
+    NetAdminDone(Result<(), String>),
+    /// An IP interface changed (`network_page::watch`).
+    NetChanged,
+    /// «Програми й засоби» read (`programs_page::snapshot`).
+    ProgramsLoaded(crate::programs_page::Snapshot),
+    /// An uninstaller / setup a program page started has ended.
+    ProgramsActionDone(Result<(), String>),
+    /// «Брандмауер Windows» read (`firewall_page::snapshot`).
+    FirewallLoaded(crate::firewall_page::Snapshot),
+    /// «Пристрої та принтери» read (`devices_page::snapshot`).
+    DevicesLoaded(crate::devices_page::Snapshot),
+    /// «Шрифти» read (`fonts_page::snapshot`).
+    FontsLoaded(crate::fonts_page::Snapshot),
+    /// «Система» read (`system_page::snapshot`).
+    SystemLoaded(crate::system_page::Snapshot),
+    /// «Віджети й Copilot» read / a change done.
+    BuiltinLoaded(crate::builtin_apps::Snapshot),
+    BuiltinDone(Result<String, String>),
+    /// «Облікові записи користувачів» read / a change done.
+    UsersLoaded(crate::users_page::Snapshot),
+    UsersDone(Result<String, String>),
+    /// «Годинник і регіон» read / a change done.
+    ClockLoaded(crate::clock_page::Snapshot),
+    ClockDone(Result<String, String>),
+    /// «Програми за замовчуванням» read.
+    DefaultsLoaded(crate::defaults_page::Snapshot),
+    /// «Безпека й обслуговування» read / a change done.
+    SecurityLoaded(crate::security_page::Snapshot),
+    SecurityDone(Result<String, String>),
+    /// «Звук» read / a change done.
+    SoundLoaded(crate::sound_page::Snapshot),
+    SoundDone(Result<String, String>),
+    /// «Миша й клавіатура» read / a change done.
+    InputLoaded(crate::input_page::Snapshot),
+    InputDone(Result<(), String>),
+    /// «Кошик» read.
+    BinLoaded(crate::recycle::BinSettings),
+    /// «Служби й фонова робота» read / a change done.
+    ServicesLoaded(crate::services_page::Snapshot),
+    ServicesDone(Result<String, String>),
+    FirewallAdminDone(Result<(), String>),
     /// PrtSc (fragment) / Alt+PrtSc / Win+PrtSc / Win+Shift+S (whole screen) (`screenshot.rs`).
     Screenshot(ShotKind),
     /// A screenshot landed in the clipboard (and maybe a PNG): the «Знімок екрана» banner.
@@ -234,7 +283,11 @@ pub enum UserEvent {
     /// Win+Ctrl+Left/Right — switch LiteShell desk.
     DeskDelta { delta: i32 },
     /// Alt+Tab (hold Alt): step the selection, opening the switcher on the first step.
-    AltTabStep { backward: bool },
+    AltTabStep { backward: bool, focus: bool },
+    /// A foreground / location event: bars under a full-screen window, or back on top.
+    FullscreenCheck,
+    /// Something the bar shows changed (`bar_events`): tasks, tray, status, audio, wallpaper.
+    BarChanged,
     AltTabCommit,
     AltTabCancel,
     /// Win+Tab / bar task view — desks overview.
@@ -265,7 +318,8 @@ pub enum UserEvent {
     /// CPL «Оновлення Windows» / `ms-settings:windowsupdate*`.
     OpenUpdate,
     /// A file to open with LiteShell's «Відкрити за допомогою» window.
-    OpenWith(PathBuf),
+    /// The «Відкрити за допомогою» window for a file; `true` = to assign its type's program.
+    OpenWith(PathBuf, bool),
     /// The Files window at a folder (AutoPlay of a USB drive).
     OpenFilesAt(PathBuf),
     /// The shell asked Files window `hwnd` to select a file («show in folder»).
@@ -386,6 +440,8 @@ enum PopoutId {
     Personalize,
     Display,
     Update,
+    /// LiteShell's own Control Panel pages (`sys_pages.rs`: «Електроживлення», …).
+    SysPage,
     Run,
     Switcher,
     DesksOverview,
@@ -469,6 +525,9 @@ struct OpenWithState {
     handlers: Vec<open_with::HandlerInfo>,
     /// «Завжди відкривати … цією програмою».
     always: bool,
+    /// Choosing the program for the type (Windows' «Змінити…»): a pick is kept, the file is
+    /// not opened.
+    assign: bool,
     /// The last pick failed to start.
     failed: bool,
 }
@@ -591,7 +650,7 @@ struct WallpaperPicker {
 fn user_resizable(id: PopoutId) -> bool {
     matches!(
         id,
-        PopoutId::Files | PopoutId::Personalize | PopoutId::ControlPanel
+        PopoutId::Files | PopoutId::Personalize | PopoutId::ControlPanel | PopoutId::SysPage
     )
 }
 
@@ -690,6 +749,8 @@ enum BarCmd {
     DesksDrag,
     /// Desks overview: a window tile clicked.
     DesksActivate { desk: usize, hwnd: isize },
+    /// A window tile dropped on another desk's column (Win+Tab).
+    DesksMove { hwnd: isize, desk: usize },
     OpenNotificationCenter,
     OpenCalendarDay { year: i32, month: u32, day: u32 },
     OpenSearch,
@@ -712,6 +773,10 @@ enum BarCmd {
     FilesDragOut(usize),
     /// A folder in a Files window of its own.
     FilesNewWindow(std::path::PathBuf),
+    /// The Recycle Bin in Files: the selected rows back where they were.
+    FilesBinRestore,
+    /// The Recycle Bin in Files: empty it (after LiteShell's question).
+    FilesBinEmpty,
     /// Tabs: activate, close, a new one (at a folder, `None` = «Цей ПК»).
     FilesTab(usize),
     FilesTabClose(usize),
@@ -722,7 +787,6 @@ enum BarCmd {
     FilesTabDetach(usize),
     FilesUndo,
     FilesView(crate::files::ViewOptions),
-    FilesOpenExplorer,
     /// Title strip of the floating Files window (L2).
     FilesClose,
     FilesDrag,
@@ -760,6 +824,24 @@ enum BarCmd {
     Personalize(PersonalizeCmd),
     Display(DisplayCmd),
     Update(UpdateCmd),
+    Power(PowerCmd),
+    Net(NetCmd),
+    Programs(ProgramsCmd),
+    Firewall(FirewallCmd),
+    Devices(DevicesCmd),
+    Fonts(FontsCmd),
+    System(SystemCmd),
+    Builtin(BuiltinCmd),
+    Users(UsersCmd),
+    Clock(ClockCmd),
+    Defaults(DefaultsCmd),
+    Security(SecurityCmd),
+    Sound(SoundCmd),
+    Input(InputCmd),
+    Bin(BinCmd),
+    Services(ServicesCmd),
+    /// The Control Panel window's quick-access column: a page to show.
+    SysNav(SysPage),
     SetLiteShellShell,
     RestoreExplorerShell,
     SetEdge(BarEdge),
@@ -813,8 +895,8 @@ pub fn run_files_host(path: Option<PathBuf>) {
         let _ = drop_proxy.send_event(UserEvent::FilesRedraw);
     });
     let open_with_proxy = proxy.clone();
-    open_with::set_opener(move |path| {
-        let _ = open_with_proxy.send_event(UserEvent::OpenWith(path));
+    open_with::set_opener(move |path, assign| {
+        let _ = open_with_proxy.send_event(UserEvent::OpenWith(path, assign));
     });
     let select_proxy = proxy.clone();
     crate::files_shellwindow::set_select_sink(move |hwnd, path| {
@@ -893,7 +975,7 @@ pub fn run(groups: Vec<StartGroup>) {
             }
             hotkey::HotkeyWake::TaskNavigate(nav) => UserEvent::TaskNavigate(nav),
             hotkey::HotkeyWake::DeskDelta { delta } => UserEvent::DeskDelta { delta },
-            hotkey::HotkeyWake::AltTabStep { backward } => UserEvent::AltTabStep { backward },
+            hotkey::HotkeyWake::AltTabStep { backward, focus } => UserEvent::AltTabStep { backward, focus },
             hotkey::HotkeyWake::AltTabCommit => UserEvent::AltTabCommit,
             hotkey::HotkeyWake::AltTabCancel => UserEvent::AltTabCancel,
             hotkey::HotkeyWake::OpenDesksOverview => UserEvent::OpenDesksOverview,
@@ -902,6 +984,10 @@ pub fn run(groups: Vec<StartGroup>) {
         };
         let _ = wake_proxy.send_event(user);
     }));
+    let bar_proxy = proxy.clone();
+    crate::bar_events::set_wake(move || {
+        let _ = bar_proxy.send_event(UserEvent::BarChanged);
+    });
     let attention_proxy = proxy.clone();
     crate::attention::set_redraw(Arc::new(move || {
         let _ = attention_proxy.send_event(UserEvent::RequestRedraw(None));
@@ -910,6 +996,10 @@ pub fn run(groups: Vec<StartGroup>) {
     tray::set_balloon_sink(move |balloon| {
         let _ = balloon_proxy.send_event(UserEvent::Balloon(balloon));
     });
+    crate::audio::watch();
+    crate::open_with_com::register();
+    status::watch_wifi();
+    crate::desktop::watch_panic_flag();
     let media_proxy = proxy.clone();
     crate::media::start(move || {
         let _ = media_proxy.send_event(UserEvent::RequestRedraw(None));
@@ -943,11 +1033,10 @@ pub fn run(groups: Vec<StartGroup>) {
         let _ = drop_proxy.send_event(UserEvent::FilesRedraw);
     });
     let open_with_proxy = proxy.clone();
-    open_with::set_opener(move |path| {
-        let _ = open_with_proxy.send_event(UserEvent::OpenWith(path));
+    open_with::set_opener(move |path, assign| {
+        let _ = open_with_proxy.send_event(UserEvent::OpenWith(path, assign));
     });
     // The system Open With is dead in sole-shell — LiteShell's own window replaces it.
-    open_with::install_suppressor();
     // Aero Snap is Explorer's: LiteShell's own drag snapping and layout picker.
     crate::drag_snap::install();
     crate::tiling::install();
@@ -971,6 +1060,80 @@ pub fn run(groups: Vec<StartGroup>) {
     windows_update::set_opener(move || {
         let _ = update_proxy.send_event(UserEvent::OpenUpdate);
     });
+    let power_proxy = proxy.clone();
+    crate::power_page::set_opener(move || {
+        let _ = power_proxy.send_event(UserEvent::OpenSysPage(SysPage::Power));
+    });
+    let hub_proxy = proxy.clone();
+    cpl::set_hub_opener(move || {
+        let _ = hub_proxy.send_event(UserEvent::OpenSysPage(SysPage::Hub));
+    });
+    let search_proxy = proxy.clone();
+    crate::shell_ops::set_search_opener(move || {
+        let _ = search_proxy.send_event(UserEvent::OpenSearch);
+    });
+    let page_proxy = proxy.clone();
+    crate::sysutil::set_page_opener(move |name| {
+        let page = match name {
+            "defaults" => SysPage::Defaults,
+            "security" => SysPage::Security,
+            "sound" => SysPage::Sound,
+            "input" => SysPage::Input,
+            "bin" => SysPage::Bin,
+            "services" => SysPage::Services,
+            _ => return,
+        };
+        let _ = page_proxy.send_event(UserEvent::OpenSysPage(page));
+    });
+    let clock_proxy = proxy.clone();
+    crate::clock_page::set_opener(move || {
+        let _ = clock_proxy.send_event(UserEvent::OpenSysPage(SysPage::Clock));
+    });
+    let users_proxy = proxy.clone();
+    crate::users_page::set_opener(move || {
+        let _ = users_proxy.send_event(UserEvent::OpenSysPage(SysPage::Users));
+    });
+    let builtin_proxy = proxy.clone();
+    crate::builtin_apps::set_opener(move || {
+        let _ = builtin_proxy.send_event(UserEvent::OpenSysPage(SysPage::Builtin));
+    });
+    let system_proxy = proxy.clone();
+    crate::system_page::set_opener(move || {
+        let _ = system_proxy.send_event(UserEvent::OpenSysPage(SysPage::System));
+    });
+    let fonts_proxy = proxy.clone();
+    crate::fonts_page::set_opener(move || {
+        let _ = fonts_proxy.send_event(UserEvent::OpenSysPage(SysPage::Fonts));
+    });
+    let devices_proxy = proxy.clone();
+    crate::devices_page::set_opener(move || {
+        let _ = devices_proxy.send_event(UserEvent::OpenSysPage(SysPage::Devices));
+    });
+    let firewall_proxy = proxy.clone();
+    crate::firewall_page::set_opener(move || {
+        let _ = firewall_proxy.send_event(UserEvent::OpenSysPage(SysPage::Firewall));
+    });
+    let programs_proxy = proxy.clone();
+    crate::programs_page::set_opener(move || {
+        let _ = programs_proxy.send_event(UserEvent::OpenSysPage(SysPage::Programs));
+    });
+    let net_proxy = proxy.clone();
+    crate::network_page::set_opener(move || {
+        let _ = net_proxy.send_event(UserEvent::OpenSysPage(SysPage::Network));
+    });
+    // One wake per burst of interface changes (a switch fires several).
+    static NET_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let net_watch_proxy = proxy.clone();
+    crate::network_page::watch(move || {
+        if !NET_PENDING.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            let proxy = net_watch_proxy.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(400));
+                NET_PENDING.store(false, std::sync::atomic::Ordering::Release);
+                let _ = proxy.send_event(UserEvent::NetChanged);
+            });
+        }
+    });
     if let Ok(mut settled) = FREE_SETTLED_PROXY.lock() {
         *settled = Some(proxy.clone());
     }
@@ -984,8 +1147,8 @@ pub fn run(groups: Vec<StartGroup>) {
         logutil::info("shell_swap: HKCU Shell points at LiteShell (B1 registered; active after logon)");
     }
     let mut app = ShellApp::new(groups, proxy);
-    // Folders opened by any program go to Files while it owns folder windows.
-    crate::files_host::register_folder_handler(app.settings.own_folder_windows);
+    // Folders opened by any program go to Files (stage 5: always — Explorer does not open them).
+    crate::files_host::register_folder_handler(true);
     if let Err(err) = event_loop.run_app(&mut app) {
         logutil::error(&format!("winit event loop exited: {err}"));
     }
@@ -1021,6 +1184,38 @@ pub(crate) struct GlowSurface {
 
 /// An egui context on `gl` for the window `source`: LiteShell's fonts and style, repaints
 /// asked through `proxy`.
+/// Surfaces egui asked to repaint later (`request_repaint_after`), with when.
+static REPAINT_LATER: std::sync::Mutex<Vec<(WindowId, Instant)>> = std::sync::Mutex::new(Vec::new());
+
+fn repaint_later(source: WindowId, delay: Duration) {
+    // Longer than the housekeeping minute: that repaint comes anyway.
+    if delay > HOUSEKEEPING {
+        return;
+    }
+    let at = Instant::now() + delay;
+    if let Ok(mut list) = REPAINT_LATER.lock() {
+        match list.iter_mut().find(|(id, _)| *id == source) {
+            Some(entry) => entry.1 = entry.1.min(at),
+            None => list.push((source, at)),
+        }
+    }
+}
+
+/// The earliest pending later-repaint.
+fn repaint_later_due() -> Option<Instant> {
+    REPAINT_LATER.lock().ok().and_then(|list| list.iter().map(|(_, at)| *at).min())
+}
+
+/// The surfaces whose later-repaint is due (taken out of the list).
+fn take_due_repaints(now: Instant) -> Vec<WindowId> {
+    let Ok(mut list) = REPAINT_LATER.lock() else {
+        return Vec::new();
+    };
+    let due = list.iter().filter(|(_, at)| *at <= now).map(|(id, _)| *id).collect();
+    list.retain(|(_, at)| *at > now);
+    due
+}
+
 fn new_egui(
     event_loop: &ActiveEventLoop,
     gl: &Arc<glow::Context>,
@@ -1032,6 +1227,8 @@ fn new_egui(
     egui_glow.egui_ctx.set_request_repaint_callback(move |info| {
         if info.delay.is_zero() {
             let _ = proxy.send_event(UserEvent::RequestRedraw(Some(source)));
+        } else {
+            repaint_later(source, info.delay);
         }
     });
     egui_glow
@@ -1087,9 +1284,15 @@ impl GlowSurface {
     /// memory of its widgets. The next showing builds them again in a frame.
     fn reset_egui(&mut self, event_loop: &ActiveEventLoop) -> [usize; 2] {
         let atlas = self.egui_glow.egui_ctx.fonts(|f| f.font_image_size());
+        // A user-sized window's HWND: `floating_header` draws minimise / maximise from it (it
+        // went with the old context — after an Escape the window came back with close only).
+        let app_hwnd: Option<isize> = self.egui_glow.egui_ctx.data(|d| d.get_temp(Id::new(APP_HWND_KEY)));
         let _ = self.make_current();
         self.egui_glow.destroy();
         self.egui_glow = new_egui(event_loop, &self.gl, self.proxy.clone(), self.window_id());
+        if let Some(hwnd) = app_hwnd {
+            self.egui_glow.egui_ctx.data_mut(|d| d.insert_temp(Id::new(APP_HWND_KEY), hwnd));
+        }
         self.painted = false;
         atlas
     }
@@ -1180,6 +1383,7 @@ impl GlowSurface {
         F: FnMut(&egui::Context),
     {
         self.painted = false;
+        let t0 = Instant::now();
         self.make_current()?;
         // egui TextEdit caret requires RawInput.focused. On Win32, SetForegroundWindow
         // can succeed while GetFocus is elsewhere and winit never emits Focused(true).
@@ -1194,7 +1398,11 @@ impl GlowSurface {
                     .data_mut(|d| d.insert_temp(Id::new(CLIENT_ORIGIN_PX), (origin.x, origin.y)));
             }
         }
+        crate::bar_events::add_time(crate::bar_events::Span::MakeCurrent, t0);
+        let t1 = Instant::now();
         self.egui_glow.run(self.gl_window.window(), paint);
+        crate::bar_events::add_time(crate::bar_events::Span::EguiRun, t1);
+        let t2 = Instant::now();
         // egui_glow applies viewport resize/move; snap back before present.
         self.enforce_locked_geom();
         unsafe {
@@ -1214,10 +1422,13 @@ impl GlowSurface {
             self.gl.clear(glow::COLOR_BUFFER_BIT);
         }
         self.egui_glow.paint(self.gl_window.window());
+        crate::bar_events::add_time(crate::bar_events::Span::GlPaint, t2);
+        let t3 = Instant::now();
         let swapped = self
             .gl_window
             .swap_buffers()
             .map_err(|err| format!("swap_buffers failed: {err}"));
+        crate::bar_events::add_time(crate::bar_events::Span::Swap, t3);
         self.painted = swapped.is_ok();
         swapped
     }
@@ -1373,6 +1584,25 @@ struct ShellApp {
     display: Option<PopoutWin>,
     display_state: DisplayState,
     update_win: Option<PopoutWin>,
+    /// LiteShell's Control Panel pages: the window, the page it shows, their state.
+    sys_page_win: Option<PopoutWin>,
+    sys_page: SysPage,
+    power_state: PowerState,
+    net_state: NetState,
+    programs_state: ProgramsState,
+    firewall_state: FirewallState,
+    devices_state: DevicesState,
+    fonts_state: FontsState,
+    system_state: SystemState,
+    builtin_state: BuiltinState,
+    users_state: UsersState,
+    clock_state: ClockState,
+    defaults_state: DefaultsState,
+    security_state: SecurityState,
+    sound_state: SoundState,
+    input_state: InputState,
+    bin_state: BinState,
+    services_state: ServicesState,
     update_state: UpdateState,
     bar: Option<GlowSurface>,
     /// Start's app icons (`icon_atlas.rs`: a few textures, not one per icon).
@@ -1402,19 +1632,12 @@ struct ShellApp {
     /// Last run of `tick_foreground`.
     fg_poll_at: Instant,
     accent_sweep_at: Instant,
-    /// Last B5.4 ShellHost soft-hide sweep (`SHELLHOST_REHIDE`).
-    shellhost_rehide_at: Instant,
-    /// Last wallpaper check of the accent from the wallpaper.
-    wallpaper_accent_at: Instant,
-    /// Last R3 idle explorer-factory check (`EXPLORER_FACTORY_TICK`).
-    explorer_factory_at: Instant,
-    /// Consecutive ShellHost sweeps that hid nothing (backs the sweep off to
-    /// `SHELLHOST_REHIDE_IDLE`).
-    shellhost_idle_sweeps: u8,
-    /// Bar HWNDs seen not visible at the last `DESKTOP_TICK` (hide / show logging).
+    /// Last `housekeeping` (`HOUSEKEEPING`): the slow checks and safety nets.
+    housekeeping_at: Instant,
+    /// (hour, minute, second) of the clock face last drawn: the bar repaints when it moves.
+    clock_drawn: (u16, u16, u16),
+    /// Bar HWNDs seen not visible at the last `housekeeping` (hide / show logging).
     bar_hidden_seen: Vec<isize>,
-    /// Last `desktop::tick` (`DESKTOP_TICK`).
-    desktop_tick_at: Instant,
     /// Foreground window at the previous flyout poll; `None` = no flyout was open.
     flyout_poll_fg: Option<isize>,
     /// A mouse button was down at the previous flyout poll (a drag, not a new click).
@@ -1426,7 +1649,6 @@ struct ShellApp {
     user_pins: Vec<Pin>,
     status: StatusChips,
     volume_state: VolumeState,
-    status_ticks: u8,
     last_bar_geom: Option<(i32, i32, i32, i32)>,
     /// The dock length changed in the last paint: place the bar again.
     need_place_bar: bool,
@@ -1477,6 +1699,12 @@ struct ShellApp {
     /// Extra bars on secondary monitors when `show_on_all_displays`.
     extra_bars: Vec<GlowSurface>,
     need_sync_extra_bars: bool,
+    /// The bar's window list between window events (`tasks_on_current_desk`).
+    tasks_cache: std::cell::RefCell<Option<Vec<taskbar::TaskEntry>>>,
+    /// The Windows taskbar's pinned shortcuts, read once (`displayed_pins`).
+    windows_pins: std::cell::RefCell<Option<Vec<Pin>>>,
+    /// Bars stepped under a full-screen window on their monitor (`fullscreen`).
+    bars_under_fullscreen: Vec<isize>,
     thumb_preview: Option<crate::thumb_preview::ThumbPreview>,
     /// Live previews inside the Alt+Tab tiles.
     switcher_thumbs: crate::thumb_preview::ThumbGrid,
@@ -1574,6 +1802,24 @@ impl ShellApp {
             display_state: DisplayState::default(),
             update_win: None,
             update_state: UpdateState::default(),
+            sys_page_win: None,
+            sys_page: SysPage::default(),
+            power_state: PowerState::default(),
+            net_state: NetState::default(),
+            programs_state: ProgramsState::default(),
+            firewall_state: FirewallState::default(),
+            devices_state: DevicesState::default(),
+            fonts_state: FontsState::default(),
+            system_state: SystemState::default(),
+            builtin_state: BuiltinState::default(),
+            users_state: UsersState::default(),
+            clock_state: ClockState::default(),
+            defaults_state: DefaultsState::default(),
+            security_state: SecurityState::default(),
+            sound_state: SoundState::default(),
+            input_state: InputState::default(),
+            bin_state: BinState::default(),
+            services_state: ServicesState::default(),
             personalize: None,
             personalize_state: PersonalizeState {
                 solid: false,
@@ -1605,12 +1851,9 @@ impl ShellApp {
             launch_dismiss_at: None,
             fg_poll_at: Instant::now(),
             accent_sweep_at: Instant::now(),
-            shellhost_rehide_at: Instant::now(),
-            wallpaper_accent_at: Instant::now() - Duration::from_secs(60),
-            explorer_factory_at: Instant::now(),
-            shellhost_idle_sweeps: 0,
+            housekeeping_at: Instant::now(),
+            clock_drawn: (u16::MAX, 0, 0),
             bar_hidden_seen: Vec::new(),
-            desktop_tick_at: Instant::now(),
             flyout_poll_fg: None,
             flyout_mouse_down: false,
             bar_textures: HashMap::new(),
@@ -1628,7 +1871,6 @@ impl ShellApp {
             },
             status: status::probe(),
             volume_state: audio::probe(),
-            status_ticks: 0,
             last_bar_geom: None,
             need_place_bar: false,
             last_work_area_reconcile: Instant::now()
@@ -1654,7 +1896,8 @@ impl ShellApp {
             settings: {
                 let s = settings::load();
                 crate::browser::set_redirect_enabled(s.redirect_edge_to_default_browser);
-                crate::files::set_own_folder_windows(s.own_folder_windows);
+                // Stage 5: Files owns folder windows for good (the setting is kept for old files).
+                crate::files::set_own_folder_windows(true);
                 chrome::set_bar_scale(s.bar_scale);
                 chrome::set_bar_island(s.bar_island || s.bar_dock);
                 chrome::set_task_indicator(s.task_indicator);
@@ -1682,6 +1925,9 @@ impl ShellApp {
             seat_slot_capacity: 64,
             extra_bars: Vec::new(),
             need_sync_extra_bars: false,
+            tasks_cache: std::cell::RefCell::new(None),
+            windows_pins: std::cell::RefCell::new(None),
+            bars_under_fullscreen: Vec::new(),
             thumb_preview: crate::thumb_preview::ThumbPreview::new(),
             switcher_thumbs: crate::thumb_preview::ThumbGrid::default(),
             thumb_hover: None,
@@ -1716,6 +1962,10 @@ impl ShellApp {
                         suppress_window_flash(hwnd);
                         install_frameless_wnd_proc(hwnd);
                         crate::attention::register_shell_hook(hwnd);
+                        let fullscreen_proxy = self.proxy.clone();
+                        crate::fullscreen::install(move || {
+                            let _ = fullscreen_proxy.send_event(UserEvent::FullscreenCheck);
+                        });
                         logutil::info(&format!("ui bar hwnd={:?}", hwnd.0));
                     }
                     None => logutil::error("ui bar window has no Win32 HWND"),
@@ -1779,13 +2029,9 @@ impl ShellApp {
             SETTINGS_HEIGHT_DIP,
             PopoutAnchor::StatusRight,
         );
-        self.cpl_win = self.make_resizable_popout(
-            event_loop,
-            "LiteShellControlPanel",
-            PopoutId::ControlPanel,
-            self.popout_sizes.cpl_size,
-            (CPL_WIDTH_DIP, CPL_HEIGHT_DIP),
-        );
+        // The Control Panel hub, Personalize, Display and Windows Update are pages of the one
+        // Control Panel window (`sys_page_win`, `SysPage`): no windows of their own.
+        self.cpl_win = None;
         self.winx = self.make_popout(
             event_loop,
             "LiteShellWinX",
@@ -1821,26 +2067,15 @@ impl ShellApp {
             self.popout_sizes.files_size,
             (FILES_WIDTH_DIP, FILES_HEIGHT_DIP),
         );
-        self.personalize = self.make_resizable_popout(
+        self.personalize = None;
+        self.display = None;
+        self.update_win = None;
+        self.sys_page_win = self.make_resizable_popout(
             event_loop,
-            "LiteShellPersonalize",
-            PopoutId::Personalize,
-            self.popout_sizes.personalize_size,
-            (PERSONALIZE_WIDTH_DIP, PERSONALIZE_HEIGHT_DIP),
-        );
-        self.display = self.make_popout(
-            event_loop,
-            "LiteShellDisplay",
-            DISPLAY_WIDTH_DIP,
-            DISPLAY_HEIGHT_DIP,
-            PopoutAnchor::Free,
-        );
-        self.update_win = self.make_popout(
-            event_loop,
-            "LiteShellUpdate",
-            UPDATE_WIDTH_DIP,
-            UPDATE_HEIGHT_DIP,
-            PopoutAnchor::Free,
+            "LiteShellSysPage",
+            PopoutId::SysPage,
+            self.popout_sizes.sys_page_size,
+            (SYS_PAGE_WIDTH_DIP, SYS_PAGE_HEIGHT_DIP),
         );
         self.balloon_win = self.make_popout(
             event_loop,
@@ -1953,7 +2188,7 @@ impl ShellApp {
         resize_limits: Option<(f32, f32, f32, f32)>,
     ) -> Option<PopoutWin> {
         let free = anchor == PopoutAnchor::Free;
-        let app_window = self.files_host || resize_limits.is_some();
+        let app_window = self.files_host || resize_limits.is_some() || app_window_title(title).is_some();
         let mut attrs = WindowAttributes::default()
             .with_title(title)
             .with_inner_size(LogicalSize::new(width_dip, height_dip))
@@ -1982,10 +2217,21 @@ impl ShellApp {
         match GlowSurface::new(event_loop, attrs, self.proxy.clone()) {
             Ok(mut surface) => {
                 surface.free_pos = free;
+                // The taskbar button shows the window's title: the page's name, not the class —
+                // and an icon of its own (the exe's would make them all alike).
+                if let Some(name) = app_window_title(title) {
+                    surface.window().set_title(name);
+                }
+                if let Some(icon) = app_window_icon(title) {
+                    crate::page_icons::set_window_icon(surface.window(), icon);
+                }
                 surface.user_sized = resize_limits.is_some();
                 surface.window().set_visible(false);
                 match surface.hwnd() {
                     Some(hwnd) => {
+                        if let Some(icon) = app_window_icon(title) {
+                            crate::page_icons::remember_window(hwnd.0 as isize, icon);
+                        }
                         suppress_window_flash(hwnd);
                         install_frameless_wnd_proc(hwnd);
                         if free {
@@ -2123,6 +2369,7 @@ impl ShellApp {
             PopoutId::Personalize => self.personalize.as_ref(),
             PopoutId::Display => self.display.as_ref(),
             PopoutId::Update => self.update_win.as_ref(),
+            PopoutId::SysPage => self.sys_page_win.as_ref(),
             PopoutId::Run => self.run_win.as_ref(),
             PopoutId::OpenWith => self.open_with_win.as_ref(),
             PopoutId::ClipHistory => self.clip_win.as_ref(),
@@ -2150,6 +2397,7 @@ impl ShellApp {
             PopoutId::Personalize => self.personalize.as_mut(),
             PopoutId::Display => self.display.as_mut(),
             PopoutId::Update => self.update_win.as_mut(),
+            PopoutId::SysPage => self.sys_page_win.as_mut(),
             PopoutId::Run => self.run_win.as_mut(),
             PopoutId::OpenWith => self.open_with_win.as_mut(),
             PopoutId::ClipHistory => self.clip_win.as_mut(),
@@ -2193,6 +2441,7 @@ impl ShellApp {
             PopoutId::Personalize,
             PopoutId::Display,
             PopoutId::Update,
+            PopoutId::SysPage,
             PopoutId::Run,
             PopoutId::OpenWith,
             PopoutId::ClipHistory,
@@ -2207,6 +2456,29 @@ impl ShellApp {
         hwnds
     }
 
+    /// LiteShell windows the bar does not list: everything but its app windows (Control
+    /// Panel, Personalize, Display, Update, the Control Panel pages) — those are windows the
+    /// user works in and switches to like any program's (`app_window`).
+    fn bar_skip_hwnds(&self) -> Vec<isize> {
+        let own_apps: Vec<isize> = [
+            PopoutId::ControlPanel,
+            PopoutId::Files,
+            PopoutId::Personalize,
+            PopoutId::Display,
+            PopoutId::Update,
+            PopoutId::SysPage,
+        ]
+        .into_iter()
+        .filter_map(|id| self.popout(id))
+        .filter(|pop| pop.app_window)
+        .filter_map(PopoutWin::hwnd)
+        .map(|h| h.0 as isize)
+        .collect();
+        let mut skip = self.our_hwnds();
+        skip.retain(|h| !own_apps.contains(h));
+        skip
+    }
+
     /// Remember the last foreground app that is not a LiteShell HWND.
     fn note_last_app_hwnd(&mut self) {
         let fg = unsafe { GetForegroundWindow() }.0 as isize;
@@ -2217,11 +2489,24 @@ impl ShellApp {
     }
 
     fn displayed_pins(&self) -> Vec<Pin> {
-        if self.user_pins.is_empty() {
-            pins::load_windows_taskbar_pins()
-        } else {
-            self.user_pins.clone()
+        if !self.user_pins.is_empty() {
+            return self.user_pins.clone();
         }
+        // Read once (two folders of shortcuts), then from the cache until housekeeping.
+        self.windows_pins
+            .borrow_mut()
+            .get_or_insert_with(pins::load_windows_taskbar_pins)
+            .clone()
+    }
+
+    /// The desk's pin list to change. A desk with no pins of its own shows the Windows
+    /// taskbar's (`displayed_pins`) without holding them: they become its list first —
+    /// otherwise «Unpin» on one of them pinned it alone and the rest vanished.
+    fn pins_mut(&mut self) -> &mut Vec<Pin> {
+        if self.user_pins.is_empty() {
+            self.user_pins = self.displayed_pins();
+        }
+        &mut self.user_pins
     }
 
     fn sync_desk_pins(&mut self) {
@@ -2233,18 +2518,47 @@ impl ShellApp {
         crate::desks::switch_to(desk);
         crate::desktop::on_desk_switch(crate::desks::current());
         self.user_pins = crate::desks::pins_for_current();
+        self.forget_tasks();
         self.request_bar_redraw();
     }
 
+    /// The bar's windows: listed once and kept until a window event says they changed
+    /// (`bar_events::TASKS`), a desk switch or housekeeping — not on every frame (the clock
+    /// with seconds paints one a second).
     fn tasks_on_current_desk(&self) -> Vec<taskbar::TaskEntry> {
-        let skip = self.our_hwnds();
-        taskbar::list_tasks(&skip)
+        if let Some(tasks) = self.tasks_cache.borrow().as_ref() {
+            return tasks.clone();
+        }
+        let skip = self.bar_skip_hwnds();
+        let tasks: Vec<taskbar::TaskEntry> = taskbar::list_tasks(&skip)
             .into_iter()
             .filter(|t| {
                 crate::desks::note_window(t.hwnd);
                 crate::desks::visible_on_current(t.hwnd)
             })
-            .collect()
+            .collect();
+        *self.tasks_cache.borrow_mut() = Some(tasks.clone());
+        tasks
+    }
+
+    /// A popout's window icon changed: the bar loads it again (its texture is per HWND).
+    fn set_popout_icon(&mut self, id: PopoutId, icon: crate::page_icons::PageIcon) {
+        let Some(pop) = self.popout(id) else { return };
+        if !crate::page_icons::set_window_icon(pop.surface.window(), icon) {
+            return;
+        }
+        if let Some(hwnd) = pop.hwnd() {
+            crate::page_icons::remember_window(hwnd.0 as isize, icon);
+            let key = icons::texture_key("", hwnd.0 as isize);
+            self.bar_textures.remove(&key);
+            self.icon_failed.remove(&key);
+        }
+        self.request_bar_redraw();
+    }
+
+    /// The window list is stale (an event, a desk switch, a window moved to another desk).
+    fn forget_tasks(&self) {
+        self.tasks_cache.borrow_mut().take();
     }
 
     fn persist_settings(&mut self) {
@@ -2272,6 +2586,7 @@ impl ShellApp {
             PopoutId::Personalize,
             PopoutId::Display,
             PopoutId::Update,
+            PopoutId::SysPage,
             PopoutId::Run,
             PopoutId::OpenWith,
             PopoutId::ClipHistory,
@@ -2334,6 +2649,7 @@ impl ShellApp {
             PopoutId::Personalize,
             PopoutId::Display,
             PopoutId::Update,
+            PopoutId::SysPage,
             PopoutId::Run,
             PopoutId::OpenWith,
             PopoutId::ClipHistory,
@@ -2365,6 +2681,7 @@ impl ShellApp {
             PopoutId::Personalize,
             PopoutId::Display,
             PopoutId::Update,
+            PopoutId::SysPage,
             PopoutId::ControlPanel,
         ] {
             if let Some(pop) = self.popout(id) {
@@ -2440,6 +2757,7 @@ impl ShellApp {
                 | PopoutId::Personalize
                 | PopoutId::Display
                 | PopoutId::Update
+                | PopoutId::SysPage
         ) {
             return false;
         }
@@ -2690,6 +3008,141 @@ impl ShellApp {
         self.bar_hidden_seen = hidden_now;
     }
 
+    /// A full-screen foreground window (game, Remote Desktop, video) gets the bar of its
+    /// monitor under it; the bar is topmost again once it is gone. On `fullscreen` events
+    /// (foreground, its location, the bar made topmost again by a display change).
+    fn sync_bars_under_fullscreen(&mut self, fg: isize) {
+        let fg = HWND(fg as *mut core::ffi::c_void);
+        let covered = crate::fullscreen::covered_monitor(fg, &self.our_hwnds());
+        let bars: Vec<HWND> = self.bar.iter().chain(&self.extra_bars).filter_map(GlowSurface::hwnd).collect();
+        self.bars_under_fullscreen.retain(|raw| bars.iter().any(|b| b.0 as isize == *raw));
+        for bar in bars {
+            let raw = bar.0 as isize;
+            let under = covered.is_some_and(|m| m == crate::fullscreen::monitor_of(bar));
+            let was = self.bars_under_fullscreen.contains(&raw);
+            let topmost = unsafe { GetWindowLongW(bar, windows::Win32::UI::WindowsAndMessaging::GWL_EXSTYLE) } as u32
+                & windows::Win32::UI::WindowsAndMessaging::WS_EX_TOPMOST.0
+                != 0;
+            if under && (!was || topmost) {
+                crate::fullscreen::place_bar(bar, Some(fg));
+                if !was {
+                    self.bars_under_fullscreen.push(raw);
+                    logutil::info(&format!("ui bar {raw:#x}: under full-screen hwnd={:#x}", fg.0 as isize));
+                }
+            } else if !under && was {
+                crate::fullscreen::place_bar(bar, None);
+                self.bars_under_fullscreen.retain(|b| *b != raw);
+                logutil::info(&format!("ui bar {raw:#x}: on top again"));
+            }
+        }
+    }
+
+    /// Every `HOUSEKEEPING` (with the clock tick): what has no event, or whose event can be
+    /// missed. Cheap at this rate; the bar repaints once with whatever it re-read.
+    fn housekeeping(&mut self) {
+        self.housekeeping_at = Instant::now();
+        if let Some(stats) = crate::bar_events::report() {
+            logutil::info(&format!("wake stats (1 min): {stats}"));
+        }
+        self.forget_tasks();
+        self.windows_pins.borrow_mut().take();
+        if self.accent_sweep_at.elapsed() >= ACCENT_SWEEP {
+            self.accent_sweep_at = Instant::now();
+            // Safety net for brand-new HWNDs that missed SHOW; skip-same exits immediately.
+            crate::window_accent::refresh();
+            crate::classic_chrome::refresh();
+        }
+        crate::desktop::tick();
+        self.watch_bar_visibility();
+        // The keyboard hook callback stuck: Windows drops the hook after a few timeouts
+        // and every key goes past LiteShell (stock panels, «stuck» Win).
+        if let Some((stage, ms)) = hotkey::hook_stuck(1000) {
+            logutil::error(&format!("hotkey: hook callback stuck at stage {stage} for {ms} ms"));
+        }
+        if self.settings.idle_explorer_factory {
+            crate::explorer_factory::tick();
+        }
+        self.wallpaper_accent_check();
+        self.rehide_shell_hosts();
+        // Status and tray have their notifications; this re-read catches a missed one and
+        // runs the bar's geometry reconcile (`place_bar`).
+        self.status = status::probe();
+        self.volume_state = audio::probe();
+        self.place_bar();
+        self.tray_icons = tray::list_notify_icons();
+        self.last_tray_refresh = Instant::now();
+        self.request_bar_redraw();
+    }
+
+    /// A new wallpaper (any setter: LiteShell, Settings, a program): its accent, measured
+    /// off-thread; the colour is applied once it is ready.
+    fn wallpaper_accent_check(&mut self) {
+        if self.settings.accent_from_wallpaper && crate::wallpaper_accent::poll() {
+            self.apply_chrome_style(false);
+            crate::window_accent::configure(&self.settings);
+            self.request_bar_redraw();
+            self.request_visible_popouts();
+        }
+    }
+
+    /// B5.4: ShellHost / Copilot surfaces hidden again, a restarted ShellHost frozen; stage 5:
+    /// a stray Search / Start / Widgets host frozen (whatever the declutter setting).
+    fn rehide_shell_hosts(&mut self) {
+        crate::slim_hosts::freeze_stray_hosts();
+        if !self.settings.declutter_shell_hosts {
+            return;
+        }
+        let n = crate::slim_hosts::rehide_shellhost_surfaces();
+        let frozen = crate::slim_hosts::freeze_shellhost();
+        if frozen > 0 {
+            logutil::info(&format!("slim_hosts: froze {frozen} restarted ShellHost"));
+        }
+        if n > 0 {
+            logutil::info(&format!("slim_hosts: re-hid {n} ShellHost window(s)"));
+        }
+    }
+
+    /// What `bar_events` marked since the last frame: re-read just that, repaint once.
+    fn on_bar_changed(&mut self) {
+        use crate::bar_events::{AUDIO, HOSTS, PANIC, STATUS, TASKS, TRAY, WALLPAPER};
+        let bits = crate::bar_events::take();
+        if bits & TASKS != 0 {
+            self.forget_tasks();
+        }
+        if bits & PANIC != 0 {
+            crate::desktop::poll_panic_flag();
+        }
+        if bits & TRAY != 0 {
+            self.tray_icons = tray::list_notify_icons();
+            self.last_tray_refresh = Instant::now();
+        }
+        if bits & STATUS != 0 {
+            self.status = status::probe();
+            // The status icons' width may change.
+            self.need_place_bar = true;
+        }
+        if bits & AUDIO != 0 {
+            self.volume_state = audio::probe();
+            if let Some(pop) = self.popout(PopoutId::Volume).filter(|pop| pop.visible) {
+                pop.surface.window().request_redraw();
+            }
+        }
+        if bits & WALLPAPER != 0 {
+            self.wallpaper_accent_check();
+        }
+        if bits & HOSTS != 0 {
+            self.rehide_shell_hosts();
+        }
+        if bits & (TASKS | TRAY) != 0 {
+            if let Some(pop) = self.popout(PopoutId::Overflow).filter(|pop| pop.visible) {
+                pop.surface.window().request_redraw();
+            }
+        }
+        if bits & (TASKS | TRAY | STATUS | AUDIO) != 0 {
+            self.request_bar_redraw();
+        }
+    }
+
     fn tick_foreground(&mut self, event_loop: &ActiveEventLoop) {
         if self.fg_poll_at.elapsed() < Duration::from_millis(FLYOUT_POLL_MS) {
             return;
@@ -2701,61 +3154,6 @@ impl ShellApp {
         if fg_changed {
             crate::window_accent::on_window(fg);
             crate::classic_chrome::on_window(fg);
-        }
-        if self.accent_sweep_at.elapsed() >= ACCENT_SWEEP {
-            self.accent_sweep_at = Instant::now();
-            // Safety net for brand-new HWNDs that missed SHOW; skip-same exits immediately.
-            crate::window_accent::refresh();
-            crate::classic_chrome::refresh();
-        }
-        if self.desktop_tick_at.elapsed() >= DESKTOP_TICK {
-            self.desktop_tick_at = Instant::now();
-            crate::desktop::tick();
-            self.watch_bar_visibility();
-            // The keyboard hook callback stuck: Windows drops the hook after a few timeouts
-            // and every key goes past LiteShell (stock panels, «stuck» Win).
-            if let Some((stage, ms)) = hotkey::hook_stuck(1000) {
-                logutil::error(&format!("hotkey: hook callback stuck at stage {stage} for {ms} ms"));
-            }
-        }
-        let rehide_every = if self.shellhost_idle_sweeps >= SHELLHOST_IDLE_CYCLES {
-            SHELLHOST_REHIDE_IDLE
-        } else {
-            SHELLHOST_REHIDE
-        };
-        if self.explorer_factory_at.elapsed() >= EXPLORER_FACTORY_TICK {
-            self.explorer_factory_at = Instant::now();
-            if self.settings.idle_explorer_factory {
-                crate::explorer_factory::tick();
-            }
-        }
-        // A new wallpaper (any setter: LiteShell, Settings, a program): its accent, off-thread.
-        if self.settings.accent_from_wallpaper
-            && self.wallpaper_accent_at.elapsed() >= Duration::from_secs(5)
-        {
-            self.wallpaper_accent_at = Instant::now();
-            if crate::wallpaper_accent::poll() {
-                self.apply_chrome_style(false);
-                crate::window_accent::configure(&self.settings);
-                self.request_bar_redraw();
-                self.request_visible_popouts();
-            }
-        }
-        if self.shellhost_rehide_at.elapsed() >= rehide_every {
-            self.shellhost_rehide_at = Instant::now();
-            if self.settings.declutter_shell_hosts {
-                let n = crate::slim_hosts::rehide_shellhost_surfaces();
-                let frozen = crate::slim_hosts::freeze_shellhost();
-                if frozen > 0 {
-                    logutil::info(&format!("slim_hosts: froze {frozen} restarted ShellHost"));
-                }
-                if n > 0 {
-                    self.shellhost_idle_sweeps = 0;
-                    logutil::info(&format!("slim_hosts: re-hid {n} ShellHost window(s)"));
-                } else {
-                    self.shellhost_idle_sweeps = self.shellhost_idle_sweeps.saturating_add(1);
-                }
-            }
         }
         if !self.flyout_poll_wanted() {
             self.flyout_poll_fg = Some(fg);
@@ -2863,32 +3261,40 @@ impl ShellApp {
         state.color = personalization::rgb_of(personalization::background_color());
         state.status.clear();
         state.tab = tab;
-        logutil::info(&format!("ui personalize popout tab={tab:?}"));
-        if self.popout_visible(PopoutId::Personalize) {
-            self.activate_popout_foreground(PopoutId::Personalize);
-            self.request_personalize_redraw();
-        } else {
-            self.show_popout(PopoutId::Personalize, event_loop);
-        }
+        logutil::info(&format!("ui personalize page tab={tab:?}"));
+        self.open_sys_page(SysPage::Personalize, event_loop);
+        self.request_personalize_redraw();
     }
 
     fn request_personalize_redraw(&self) {
-        if let Some(pop) = self.popout(PopoutId::Personalize) {
-            if pop.visible {
-                pop.surface.window().request_redraw();
-            }
+        self.request_page_redraw(SysPage::Personalize);
+    }
+
+    /// The Control Panel window shows `page` (and is on the screen).
+    fn page_shown(&self, page: SysPage) -> bool {
+        self.sys_page == page && self.popout_visible(PopoutId::SysPage)
+    }
+
+    fn request_page_redraw(&self, page: SysPage) {
+        if self.page_shown(page) {
+            self.request_popout_redraw(PopoutId::SysPage);
         }
+    }
+
+    /// The Control Panel window's HWND (owner of a page's dialogs).
+    fn sys_page_owner(&self) -> Option<HWND> {
+        self.popout(PopoutId::SysPage).and_then(PopoutWin::hwnd)
     }
 
     fn apply_personalize_cmd(&mut self, event_loop: &ActiveEventLoop, cmd: PersonalizeCmd) {
         match cmd {
             PersonalizeCmd::Close => {
                 self.personalize_state.color_picker = None;
-                self.hide_popout(PopoutId::Personalize, event_loop);
+                self.hide_popout(PopoutId::SysPage, event_loop);
                 return;
             }
             PersonalizeCmd::Drag => {
-                self.start_popout_drag(PopoutId::Personalize);
+                self.start_popout_drag(PopoutId::SysPage);
                 return;
             }
             PersonalizeCmd::Tab(tab) => self.personalize_state.tab = tab,
@@ -3103,7 +3509,8 @@ impl ShellApp {
         let Some((width, height, rgba)) = thumb else {
             return;
         };
-        let Some(pop) = self.personalize.as_ref() else {
+        // The page paints in the Control Panel window: its context holds the textures.
+        let Some(pop) = self.sys_page_win.as_ref() else {
             return;
         };
         let texture = pop.surface.egui_glow.egui_ctx.load_texture(
@@ -3157,6 +3564,7 @@ impl ShellApp {
             PopoutId::Files => self.popout_sizes.files_size = saved,
             PopoutId::Personalize => self.popout_sizes.personalize_size = saved,
             PopoutId::ControlPanel => self.popout_sizes.cpl_size = saved,
+            PopoutId::SysPage => self.popout_sizes.sys_page_size = saved,
             _ => return,
         }
         self.popout_sizes_dirty = true;
@@ -3243,11 +3651,7 @@ impl ShellApp {
             return;
         }
         logutil::info("ui control panel window");
-        if self.popout_visible(PopoutId::ControlPanel) {
-            self.activate_popout_foreground(PopoutId::ControlPanel);
-        } else {
-            self.show_popout(PopoutId::ControlPanel, event_loop);
-        }
+        self.open_sys_page(SysPage::Hub, event_loop);
     }
 
     /// A hub row: classic applets start in `cpl::dispatch`, LiteShell pages open here.
@@ -3262,13 +3666,20 @@ impl ShellApp {
             }
             cpl::CplUiRequest::OpenDisplay => self.open_display(event_loop),
             cpl::CplUiRequest::OpenWindowsUpdate => self.open_update(event_loop),
+            cpl::CplUiRequest::OpenPower => self.open_sys_page(SysPage::Power, event_loop),
+            cpl::CplUiRequest::OpenDevices => self.open_sys_page(SysPage::Devices, event_loop),
+            cpl::CplUiRequest::OpenFonts => self.open_sys_page(SysPage::Fonts, event_loop),
+            cpl::CplUiRequest::OpenSystem => self.open_sys_page(SysPage::System, event_loop),
+            cpl::CplUiRequest::OpenUsers => self.open_sys_page(SysPage::Users, event_loop),
+            cpl::CplUiRequest::OpenClock => self.open_sys_page(SysPage::Clock, event_loop),
+            cpl::CplUiRequest::OpenDefaults => self.open_sys_page(SysPage::Defaults, event_loop),
+            cpl::CplUiRequest::OpenSecurity => self.open_sys_page(SysPage::Security, event_loop),
             cpl::CplUiRequest::OpenTaskbarSettings => {
                 self.open_personalize(event_loop, PersonalizeTab::Taskbar);
             }
             cpl::CplUiRequest::ShowUnavailable { title, body } => {
                 logutil::info(&format!("ui control panel unavailable: {action:?}"));
-                let owner = self.popout(PopoutId::ControlPanel).and_then(PopoutWin::hwnd);
-                crate::shell_ops::info_owned(owner, body, title);
+                crate::shell_ops::info_owned(self.sys_page_owner(), body, title);
             }
         }
     }
@@ -3279,9 +3690,9 @@ impl ShellApp {
             logutil::info("display ignored: windows not created yet");
             return;
         }
-        logutil::info("ui display window");
-        if self.popout_visible(PopoutId::Display) {
-            self.activate_popout_foreground(PopoutId::Display);
+        logutil::info("ui display page");
+        if self.page_shown(SysPage::Display) {
+            self.activate_popout_foreground(PopoutId::SysPage);
             return;
         }
         let state = &mut self.display_state;
@@ -3290,7 +3701,7 @@ impl ShellApp {
         state.projection = display_settings::projection();
         state.status.clear();
         self.refresh_display_modes();
-        self.show_popout(PopoutId::Display, event_loop);
+        self.open_sys_page(SysPage::Display, event_loop);
     }
 
     /// Reload the mode list of the selected display; the picks follow the current mode.
@@ -3312,22 +3723,18 @@ impl ShellApp {
     }
 
     fn request_display_redraw(&self) {
-        if let Some(pop) = self.popout(PopoutId::Display) {
-            if pop.visible {
-                pop.surface.window().request_redraw();
-            }
-        }
+        self.request_page_redraw(SysPage::Display);
     }
 
     fn apply_display_cmd(&mut self, event_loop: &ActiveEventLoop, cmd: DisplayCmd) {
         let locked = self.display_state.busy || self.display_state.pending.is_some();
         match cmd {
             DisplayCmd::Close => {
-                self.hide_popout(PopoutId::Display, event_loop);
+                self.hide_popout(PopoutId::SysPage, event_loop);
                 return;
             }
             DisplayCmd::Drag => {
-                self.start_popout_drag(PopoutId::Display);
+                self.start_popout_drag(PopoutId::SysPage);
                 return;
             }
             DisplayCmd::Device(index) if !locked => {
@@ -3431,7 +3838,7 @@ impl ShellApp {
                         .to_string();
             }
         }
-        if !self.popout_visible(PopoutId::Display) {
+        if !self.page_shown(SysPage::Display) {
             // Closed while the change ran — a mode nobody can confirm must not stay.
             self.display_revert();
             return;
@@ -3441,12 +3848,12 @@ impl ShellApp {
             self.refresh_display_modes();
         }
         // The window may have ended up outside the new desktop bounds.
-        if let Some(pop) = self.popout_mut(PopoutId::Display) {
+        if let Some(pop) = self.popout_mut(PopoutId::SysPage) {
             pop.placed = false;
         }
-        let _ = self.lock_popout_geom(PopoutId::Display);
-        self.sync_popout_surface(PopoutId::Display);
-        self.activate_popout_foreground(PopoutId::Display);
+        let _ = self.lock_popout_geom(PopoutId::SysPage);
+        self.sync_popout_surface(PopoutId::SysPage);
+        self.activate_popout_foreground(PopoutId::SysPage);
     }
 
     /// Thin Windows Update window: the wuapi dates are read off the UI thread each open.
@@ -3455,9 +3862,9 @@ impl ShellApp {
             logutil::info("update ignored: windows not created yet");
             return;
         }
-        logutil::info("ui windows update window");
-        if self.popout_visible(PopoutId::Update) {
-            self.activate_popout_foreground(PopoutId::Update);
+        logutil::info("ui windows update page");
+        if self.page_shown(SysPage::Update) {
+            self.activate_popout_foreground(PopoutId::SysPage);
             return;
         }
         if !self.update_state.scanning && !self.update_state.opening_system {
@@ -3470,7 +3877,7 @@ impl ShellApp {
             let posture = windows_update::read_posture();
             let _ = proxy.send_event(UserEvent::UpdateDone(UpdateOutcome::Posture(posture)));
         });
-        self.show_popout(PopoutId::Update, event_loop);
+        self.open_sys_page(SysPage::Update, event_loop);
     }
 
     /// A tray balloon arrived (`NIF_INFO`): show it by the status area without taking the
@@ -3564,7 +3971,7 @@ impl ShellApp {
     }
 
     /// LiteShell's «Відкрити за допомогою» for `path` (`open_with.rs`).
-    fn open_open_with(&mut self, path: PathBuf, event_loop: &ActiveEventLoop) {
+    fn open_open_with(&mut self, path: PathBuf, assign: bool, event_loop: &ActiveEventLoop) {
         if self.bar.is_none() && !self.files_host {
             logutil::info("open_with ignored: windows not created yet");
             return;
@@ -3579,6 +3986,7 @@ impl ShellApp {
             path,
             handlers,
             always: false,
+            assign,
             failed: false,
         });
         if self.popout_visible(PopoutId::OpenWith) {
@@ -3634,15 +4042,19 @@ impl ShellApp {
         let Some(state) = self.open_with.clone() else {
             return;
         };
-        let ok = match index {
-            Some(index) => open_with::launch(index, &state.path, state.always),
-            None => {
-                let owner = self.popout(PopoutId::OpenWith).and_then(PopoutWin::hwnd);
-                open_with::browse(owner, &state.path, state.always)
-            }
+        let owner = self.popout(PopoutId::OpenWith).and_then(PopoutWin::hwnd);
+        let ok = match (index, state.assign) {
+            (Some(index), true) => open_with::assign(index, &state.path),
+            (Some(index), false) => open_with::launch(index, &state.path, state.always),
+            (None, true) => open_with::browse_assign(owner, &state.path),
+            (None, false) => open_with::browse(owner, &state.path, state.always),
         };
         if ok {
             self.hide_popout(PopoutId::OpenWith, event_loop);
+            // «Програми за замовчуванням» shows the new choice.
+            if state.assign && self.sys_page == SysPage::Defaults {
+                self.defaults_reload();
+            }
         } else if index.is_some() {
             if let Some(state) = self.open_with.as_mut() {
                 state.failed = true;
@@ -3660,11 +4072,7 @@ impl ShellApp {
     }
 
     fn request_update_redraw(&self) {
-        if let Some(pop) = self.popout(PopoutId::Update) {
-            if pop.visible {
-                pop.surface.window().request_redraw();
-            }
-        }
+        self.request_page_redraw(SysPage::Update);
     }
 
     fn apply_update_cmd(&mut self, event_loop: &ActiveEventLoop, cmd: UpdateCmd) {
@@ -3678,11 +4086,11 @@ impl ShellApp {
         let state = &mut self.update_state;
         match cmd {
             UpdateCmd::Close => {
-                self.hide_popout(PopoutId::Update, event_loop);
+                self.hide_popout(PopoutId::SysPage, event_loop);
                 return;
             }
             UpdateCmd::Drag => {
-                self.start_popout_drag(PopoutId::Update);
+                self.start_popout_drag(PopoutId::SysPage);
                 return;
             }
             UpdateCmd::Check if !state.scanning && !state.installing => {
@@ -3734,7 +4142,12 @@ impl ShellApp {
                     );
                     let proxy = self.proxy.clone();
                     std::thread::spawn(move || {
-                        let outcome = windows_update::install_by_ids(&ids);
+                        let mut outcome = windows_update::install_by_ids(&ids);
+                        // Some updates (drivers, cumulative ones) install only elevated: the
+                        // same ones again through a UAC helper, not a dead end.
+                        if outcome == windows_update::InstallOutcome::NeedsAdmin {
+                            outcome = windows_update::install_elevated(&ids);
+                        }
                         let _ = proxy
                             .send_event(UserEvent::UpdateDone(UpdateOutcome::Installed(outcome)));
                     });
@@ -3901,8 +4314,8 @@ impl ShellApp {
                     )
                     .to_string(),
                     InstallOutcome::NeedsAdmin => loc::t(
-                        "Встановлення потребує прав адміністратора. Запустіть LiteShell від імені адміністратора або скористайтесь «Системні оновлення».",
-                        "Install needs administrator rights. Run LiteShell elevated or use “System updates”.",
+                        "Встановлення потребує прав адміністратора, а запит UAC не підтверджено.",
+                        "Install needs administrator rights and the UAC prompt was not confirmed.",
                     )
                     .to_string(),
                     InstallOutcome::Failed(err) => loc::owned(
@@ -4039,9 +4452,13 @@ impl ShellApp {
     }
 
     fn files_enter(&mut self, path: std::path::PathBuf, event_loop: &ActiveEventLoop) {
-        if crate::files::is_shell_namespace(&path) {
-            // Drive / Recycle namespace — thin Explorer until IShellFolder enum lands (E5).
+        let bin = crate::recycle::is_bin(&path);
+        if crate::files::is_shell_namespace(&path) && !bin {
             crate::files::open_path(&path);
+            return;
+        }
+        // A deleted folder is not browsed inside the bin (its `$R…` copy).
+        if crate::recycle::is_inside_bin(&path) {
             return;
         }
         let view = crate::files::view_options();
@@ -4055,7 +4472,12 @@ impl ShellApp {
                 self.files_sort = (crate::files::SortKey::Modified, true);
             }
         }
-        match crate::files::list_dir_with(&path, view.show_hidden) {
+        let listed = if bin {
+            Ok(crate::recycle::list())
+        } else {
+            crate::files::list_dir_with(&path, view.show_hidden)
+        };
+        match listed {
             Ok(mut entries) => {
                 crate::files::sort_entries(&mut entries, self.files_sort.0, self.files_sort.1);
                 crate::files::group_entries(&mut entries, crate::files::view_in(Some(&path)).group);
@@ -4096,6 +4518,12 @@ impl ShellApp {
             }
             Err(err) => logutil::error(&format!("files list: {err}")),
         }
+    }
+
+    /// Files shows the Recycle Bin (`recycle`): its rows are restored or deleted for good,
+    /// never copied, pasted into, renamed or entered.
+    fn files_in_bin(&self) -> bool {
+        self.files_cwd.as_deref().is_some_and(crate::recycle::is_bin)
     }
 
     /// The selected rows' paths, in list order.
@@ -4217,6 +4645,8 @@ impl ShellApp {
                         .collect()
                 };
                 match rows.as_slice() {
+                    // In the bin a folder is not entered (its `$R…` copy).
+                    [one] if one.is_dir && self.files_in_bin() => {}
                     [one] if one.is_dir => self.files_enter(one.path.clone(), event_loop),
                     _ => {
                         for row in rows.iter().filter(|row| !row.is_dir) {
@@ -4228,8 +4658,9 @@ impl ShellApp {
             }
             FilesSel::Copy { cut } => {
                 let paths = self.files_selected_paths();
-                // The roots list (known folders, drives) is no place to cut from.
-                if !paths.is_empty() && self.files_cwd.is_some() {
+                // The roots list (known folders, drives) is no place to cut from; the bin's
+                // rows are put back with «Відновити», not pasted from their `$R…` copies.
+                if !paths.is_empty() && self.files_cwd.is_some() && !self.files_in_bin() {
                     if let Err(err) = crate::shell_clipboard::set_files(&paths, cut) {
                         logutil::info(&format!("files: clipboard failed: {err}"));
                     }
@@ -4237,7 +4668,7 @@ impl ShellApp {
                 return;
             }
             FilesSel::Paste => {
-                if let Some(cwd) = self.files_cwd.clone() {
+                if let Some(cwd) = self.files_cwd.clone().filter(|_| !self.files_in_bin()) {
                     // What the paste made (names before vs after), for Ctrl+Z.
                     let cut_from = crate::shell_clipboard::get_files()
                         .filter(|(_, cut)| *cut)
@@ -4265,6 +4696,14 @@ impl ShellApp {
                 }
                 return;
             }
+            FilesSel::Delete { .. } if self.files_in_bin() => {
+                // Del in the bin: for good (Explorer's), after LiteShell's question.
+                let paths = self.files_selected_paths();
+                if crate::recycle::delete_for_good(owner, &paths) {
+                    self.files_reload(event_loop);
+                }
+                return;
+            }
             FilesSel::Delete { permanent } => {
                 let paths = self.files_selected_paths();
                 if !paths.is_empty() && self.files_cwd.is_some() {
@@ -4273,6 +4712,7 @@ impl ShellApp {
                 }
                 return;
             }
+            FilesSel::Rename if self.files_in_bin() => return,
             FilesSel::Rename if self.files_selected.len() > 1 && self.files_cwd.is_some() => {
                 self.files_rename_batch(event_loop);
                 return;
@@ -4513,6 +4953,12 @@ impl ShellApp {
         let Some(owner) = self.popout(PopoutId::Files).and_then(|pop| pop.hwnd()) else {
             return;
         };
+        if crate::recycle::is_bin(&folder) {
+            if crate::recycle::show_menu(owner, &items) {
+                self.files_reload(event_loop);
+            }
+            return;
+        }
         // The desktop's menu (the shell's, with LiteShell's fixes): one for the whole shell.
         use crate::desktop::FolderMenuPick as Pick;
         match crate::desktop::show_folder_menu(owner, &folder, &items) {
@@ -4833,8 +5279,10 @@ impl ShellApp {
             );
             pop.surface.window().set_title(&format!("{place} — {}", loc::t("Файли", "Files")));
         }
-        crate::files::watch_dir(hwnd.0 as isize, cwd);
-        crate::files_dragdrop::set_cwd(hwnd, cwd.map(std::path::Path::to_path_buf));
+        let bin = cwd.is_some_and(crate::recycle::is_bin);
+        let watched = if bin { crate::recycle::watch_folder() } else { cwd.map(std::path::Path::to_path_buf) };
+        crate::files::watch_dir(hwnd.0 as isize, watched.as_deref());
+        crate::files_dragdrop::set_cwd(hwnd, cwd.filter(|_| !bin).map(std::path::Path::to_path_buf));
         // In the shell's list of folder windows, so «show in folder» finds it.
         if self.files_host {
             crate::files_shellwindow::navigate(hwnd.0 as isize, cwd);
@@ -4970,7 +5418,7 @@ impl ShellApp {
     /// Ctrl+Shift+N: «Нова тека» (or «Нова тека (2)»), then its name asked at once, as
     /// Explorer edits it in place.
     fn files_new_folder(&mut self, event_loop: &ActiveEventLoop) {
-        let Some(cwd) = self.files_cwd.clone() else {
+        let Some(cwd) = self.files_cwd.clone().filter(|_| !self.files_in_bin()) else {
             return;
         };
         let path = crate::files::unique_child(&cwd, loc::t("Нова тека", "New folder"));
@@ -5126,11 +5574,8 @@ impl ShellApp {
     }
 
     fn open_search(&mut self, event_loop: &ActiveEventLoop) {
-        if !self.settings.show_search {
-            logutil::info("ui Win+S -> ms-search (button hidden)");
-            taskbar::open_uri("ms-search:");
-            return;
-        }
+        // Stage 5: always LiteShell's own search (Windows' is SearchHost — not started),
+        // with the bar's button hidden too.
         if self.bar.is_none() {
             if self.create_failed {
                 logutil::error("Win+S ignored: windows were never created");
@@ -5192,7 +5637,9 @@ impl ShellApp {
         self.show_popout(PopoutId::Run, event_loop);
     }
 
-    fn switcher_step(&mut self, event_loop: &ActiveEventLoop, backward: bool) {
+    /// `focus`: take the foreground (Alt+Tab by the hot key: an elevated / UIAccess window in
+    /// front hides Alt from LiteShell, and its release would never be seen).
+    fn switcher_step(&mut self, event_loop: &ActiveEventLoop, backward: bool, focus: bool) {
         if self.bar.is_none() {
             return;
         }
@@ -5208,17 +5655,18 @@ impl ShellApp {
         // The hover preview of a bar tile would sit over the overlay.
         self.clear_thumb_preview();
         let started = Instant::now();
-        let entries = switcher::entries_current_desk(&self.our_hwnds());
+        let mut entries = switcher::entries_current_desk(&self.our_hwnds());
         if entries.is_empty() {
             return;
         }
+        switcher::foreground_first(&mut entries, unsafe { GetForegroundWindow() }.0 as isize);
         let listed = started.elapsed();
         self.switcher_index = switcher::step_index(entries.len(), 0, backward);
         self.switcher_entries = entries;
         self.switcher_open = true;
         // The first frame is the tiles alone: `sync_switcher_thumbs` registers no DWM
         // thumbnail while the overlay is parked, so the reveal does not wait for them.
-        self.present_popout(PopoutId::Switcher, false, event_loop);
+        self.present_popout(PopoutId::Switcher, focus, event_loop);
         if !self.popout_visible(PopoutId::Switcher) {
             self.switcher_open = false;
             return;
@@ -5271,12 +5719,19 @@ impl ShellApp {
             return;
         }
         let target = self.switcher_entries.get(self.switcher_index).map(|e| e.hwnd);
+        logutil::info(&format!(
+            "ui switcher commit index={} of {} hwnd={target:?}",
+            self.switcher_index,
+            self.switcher_entries.len()
+        ));
         self.clear_thumb_preview();
-        self.hide_popout(PopoutId::Switcher, event_loop);
+        // The pick first, then the overlay goes: hiding a focused switcher would hand the
+        // foreground back to the window it was opened over.
         if let Some(hwnd) = target {
             hotkey::unlock_foreground();
-            taskbar::activate(hwnd, false);
+            taskbar::switch_to(hwnd);
         }
+        self.hide_popout(PopoutId::Switcher, event_loop);
     }
 
     fn open_desks_overview(&mut self, event_loop: &ActiveEventLoop) {
@@ -5370,7 +5825,7 @@ impl ShellApp {
         index: u8,
         mods: TaskMods,
     ) {
-        let skip = self.our_hwnds();
+        let skip = self.bar_skip_hwnds();
         let tasks = taskbar::list_tasks(&skip);
         let pins = self.displayed_pins();
         let slots = self.merge_slots_for_settings(&pins, &tasks);
@@ -5420,7 +5875,7 @@ impl ShellApp {
     }
 
     fn task_slots(&mut self) -> Vec<BarSlot> {
-        let skip = self.our_hwnds();
+        let skip = self.bar_skip_hwnds();
         let tasks = taskbar::list_tasks(&skip);
         let pins = self.displayed_pins();
         self.merge_slots_for_settings(&pins, &tasks)
@@ -5639,6 +6094,10 @@ impl ShellApp {
     }
 
     fn present_popout(&mut self, id: PopoutId, take_focus: bool, event_loop: &ActiveEventLoop) {
+        if self.popout(id).is_some_and(|pop| pop.app_window) {
+            self.forget_tasks();
+            self.request_bar_redraw();
+        }
         if id == PopoutId::TaskMenu && self.task_menu_target.is_none() {
             // Nothing to list — an empty panel would only flash.
             logutil::info("ui show TaskMenu skipped: no target");
@@ -5708,6 +6167,10 @@ impl ShellApp {
     }
 
     fn hide_popout(&mut self, id: PopoutId, event_loop: &ActiveEventLoop) {
+        if self.popout(id).is_some_and(|pop| pop.app_window) {
+            self.forget_tasks();
+            self.request_bar_redraw();
+        }
         // The Files host lives for its Files windows: one closed, the next becomes active;
         // the last one closed ends the process.
         if self.files_host && id == PopoutId::Files {
@@ -5734,11 +6197,14 @@ impl ShellApp {
             event_loop.exit();
             return;
         }
-        if id == PopoutId::Display {
+        if id == PopoutId::Display || (id == PopoutId::SysPage && self.sys_page == SysPage::Display) {
             self.display_revert();
         }
-        if id == PopoutId::Personalize {
+        if id == PopoutId::Personalize || (id == PopoutId::SysPage && self.sys_page == SysPage::Personalize) {
             self.close_wallpaper_picker();
+        }
+        if id == PopoutId::SysPage && self.sys_page == SysPage::Fonts {
+            self.fonts_drop_previews();
         }
         self.save_popout_sizes();
         if let Some(pop) = self.popout_mut(id) {
@@ -6013,6 +6479,7 @@ impl ShellApp {
                 UPDATE_WIDTH_DIP,
                 UPDATE_HEIGHT_DIP,
             ),
+            PopoutId::SysPage => (560.0, 420.0, 8000.0, 8000.0),
             PopoutId::Start => {
                 let w = bar_logic::launcher_flyout_width(bar_logic::LAUNCHER_FOLDER_DIP);
                 (w, 400.0, 720.0, MENU_HEIGHT_DIP)
@@ -6142,6 +6609,8 @@ impl ShellApp {
                             SWP_NOACTIVATE | SWP_SHOWWINDOW,
                         );
                     }
+                    // Topmost again: back under a full-screen window, if one is in front.
+                    crate::fullscreen::changed();
                 }
             }
             (geom_stable, bar_hwnd)
@@ -6320,6 +6789,7 @@ impl ShellApp {
                         SWP_NOACTIVATE | SWP_SHOWWINDOW,
                     );
                 }
+                crate::fullscreen::changed();
             }
             work_area::apply_for_bar_mode(
                 bar.hwnd(),
@@ -6384,11 +6854,26 @@ impl ShellApp {
             400
         } else if self.popout_visible(PopoutId::Wifi) || self.popout_visible(PopoutId::Bluetooth) {
             WIFI_REFRESH_MS
-        } else if self.settings.auto_hide {
+        } else if let Some(until) = self.auto_hide_hide_after.filter(|_| self.settings.auto_hide) {
+            // Hiding is due at a known time.
+            (until.saturating_duration_since(Instant::now()).as_millis() as u64).max(16)
+        } else if self.settings.auto_hide && self.auto_hide_revealed && !self.cursor_over_bar() {
+            // Shown for a flyout with the pointer elsewhere: the pointer's way back is not an
+            // event of the bar's window.
             AUTO_HIDE_POLL_MS
         } else {
-            CLOCK_TICK_MS
+            // Hidden, or the pointer is on the bar: the bar's own cursor events (`window_event`)
+            // reveal / hide it — no polling.
+            let (_, _, second, millis) = crate::bar_events::local_clock();
+            crate::bar_events::ms_to_next_clock_tick(second, millis, self.settings.clock_seconds)
         };
+        let housekeeping = HOUSEKEEPING
+            .saturating_sub(self.housekeeping_at.elapsed())
+            .as_millis() as u64;
+        ms = ms.min(housekeeping.max(16));
+        if let Some(at) = repaint_later_due() {
+            ms = ms.min(at.saturating_duration_since(Instant::now()).as_millis() as u64);
+        }
         if let Some(until) = self.volume_osd_until {
             let left = until.saturating_duration_since(Instant::now()).as_millis() as u64;
             ms = ms.min(left.max(32));
@@ -6714,7 +7199,7 @@ impl ShellApp {
             }
             FlyoutShellCmd::Launch(item) => self.launch(&item, event_loop),
             FlyoutShellCmd::TogglePin { path, title } => {
-                let now_pinned = pins::toggle(&mut self.user_pins, path.clone(), title);
+                let now_pinned = pins::toggle(self.pins_mut(), path.clone(), title);
                 self.sync_desk_pins();
                 logutil::info(&format!(
                     "flyout pin {} {path}",
@@ -7024,7 +7509,7 @@ impl ShellApp {
         let quick_settings = self.quick_settings;
         let task = self.task_menu_target.clone();
         let task_windows = task.as_ref().map(|target| {
-            let tasks = taskbar::list_tasks(&self.our_hwnds());
+            let tasks = taskbar::list_tasks(&self.bar_skip_hwnds());
             windows_of_same_app(&tasks, target.hwnd)
         });
         let bt_devices = self.bt_devices.clone();
@@ -7075,8 +7560,9 @@ impl ShellApp {
         };
         let personalize = self.personalize_state.clone();
         // Desktop state lock — only for the popout that shows it.
+        let embedded = |page: SysPage| id == PopoutId::SysPage && self.sys_page == page;
         let personalize_view =
-            (id == PopoutId::Personalize).then(crate::desktop::view_settings);
+            (id == PopoutId::Personalize || embedded(SysPage::Personalize)).then(crate::desktop::view_settings);
         let mut run_text = self.run_text.clone();
         let run_history = self.run_history.clone();
         let mut run_focus = self.run_focus;
@@ -7093,7 +7579,7 @@ impl ShellApp {
             Vec::new()
         };
         let desk_now = crate::desks::current();
-        let display = if id == PopoutId::Display {
+        let display = if id == PopoutId::Display || embedded(SysPage::Display) {
             self.display_state.clone()
         } else {
             DisplayState::default()
@@ -7113,7 +7599,26 @@ impl ShellApp {
         } else {
             None
         };
-        let update = if id == PopoutId::Update {
+        let sys_page = (id == PopoutId::SysPage).then(|| SysPageView {
+            page: self.sys_page,
+            power: self.power_state.clone(),
+            net: self.net_state.clone(),
+            programs: self.programs_state.clone(),
+            firewall: self.firewall_state.clone(),
+            devices: self.devices_state.clone(),
+            fonts: self.fonts_state.clone(),
+            system: self.system_state.clone(),
+            builtin: self.builtin_state.clone(),
+            users: self.users_state.clone(),
+            clock: self.clock_state.clone(),
+            defaults: self.defaults_state.clone(),
+            security: self.security_state.clone(),
+            sound: self.sound_state.clone(),
+            input: self.input_state.clone(),
+            bin: self.bin_state.clone(),
+            services: self.services_state.clone(),
+        });
+        let update = if id == PopoutId::Update || embedded(SysPage::Update) {
             UpdateState {
                 mode: self.settings.windows_update_mode,
                 ..self.update_state.clone()
@@ -7122,7 +7627,7 @@ impl ShellApp {
             UpdateState::default()
         };
         // Out of `self` for the frame (it holds textures); back right after the paint.
-        let picker = if id == PopoutId::Personalize {
+        let picker = if id == PopoutId::Personalize || embedded(SysPage::Personalize) {
             self.wallpaper_picker.take()
         } else {
             None
@@ -7178,7 +7683,7 @@ impl ShellApp {
                     id == PopoutId::Files && files_cwd.is_some() && ctx.input(|i| i.key_pressed(Key::Escape));
                 // Esc leaves the wallpaper / colour picker, not the window.
                 let picker_open = picker.is_some()
-                    || (id == PopoutId::Personalize && personalize.color_picker.is_some());
+                    || ((id == PopoutId::Personalize || personalize_view.is_some()) && personalize.color_picker.is_some());
                 let picker_escape = picker_open && ctx.input(|i| i.key_pressed(Key::Escape));
                 if ctx.input(|i| i.key_pressed(Key::Escape))
                     && !files_escape_up
@@ -7273,6 +7778,19 @@ impl ShellApp {
                                         }),
                                     PopoutId::Display => paint_display_panel(ui, &display),
                                     PopoutId::Update => paint_update_panel(ui, &update),
+                                    PopoutId::SysPage => sys_page.as_ref().map_or(BarCmd::None, |view| {
+                                        // The pages that live in `ui.rs`, painted in the window's
+                                        // content area under its own title bar.
+                                        sys_pages::paint_sys_page(ui, view, |ui, page| match page {
+                                            SysPage::Hub => paint_cpl_panel(ui),
+                                            SysPage::Display => paint_display_panel(ui, &display),
+                                            SysPage::Update => paint_update_panel(ui, &update),
+                                            SysPage::Personalize => personalize_view.map_or(BarCmd::None, |v| {
+                                                paint_personalize_panel(ui, &personalize, v, &settings, picker.as_ref())
+                                            }),
+                                            _ => BarCmd::None,
+                                        })
+                                    }),
                                     PopoutId::Switcher => {
                                         paint_switcher_panel(
                                             ui,
@@ -7445,6 +7963,7 @@ impl ShellApp {
     }
 
     fn redraw_popout(&mut self, id: PopoutId, event_loop: &ActiveEventLoop) {
+        crate::bar_events::bump(crate::bar_events::Stat::PopoutFrame);
         // A paint's command repaints at once (and that paint may send one again): past a
         // few levels the repaint waits for the next frame instead of recursing on.
         const DEPTH_MAX: u32 = 4;
@@ -7473,17 +7992,12 @@ impl ShellApp {
     }
 
     fn redraw_bar(&mut self, event_loop: &ActiveEventLoop) {
+        crate::bar_events::bump(crate::bar_events::Stat::BarFrame);
+        let prep_at = Instant::now();
         if self.need_sync_extra_bars {
             self.sync_extra_bars(event_loop);
         }
         if std::mem::take(&mut self.need_place_bar) {
-            self.place_bar();
-        }
-        self.status_ticks = self.status_ticks.saturating_add(1);
-        if self.status_ticks >= 3 {
-            self.status_ticks = 0;
-            self.status = status::probe();
-            self.volume_state = audio::probe();
             self.place_bar();
         }
         let tasks = self.tasks_on_current_desk();
@@ -7518,13 +8032,9 @@ impl ShellApp {
         let seat_overflow_open = self.popout_visible(PopoutId::Overflow)
             && self.overflow_panel == OverflowPanel::Windows;
         let px = chrome::bar_icon_size() as i32;
-        // Slower poll once LiteShell owns the tray host — cuts EnumWindows/clone churn.
-        let tray_interval = if self.settings.corner_tray.is_empty() {
-            Duration::from_secs(2)
-        } else {
-            Duration::from_millis(800)
-        };
-        if self.tray_icons.is_empty() || self.last_tray_refresh.elapsed() >= tray_interval {
+        // Re-listed on the tray host's own changes (`bar_events::TRAY`); this only fills
+        // the first frame and backs up a missed one.
+        if self.tray_icons.is_empty() || self.last_tray_refresh.elapsed() >= HOUSEKEEPING {
             self.tray_icons = tray::list_notify_icons();
             self.last_tray_refresh = Instant::now();
         }
@@ -7587,6 +8097,7 @@ impl ShellApp {
             let textures = &self.bar_textures;
             let mut hidden_slots = Vec::new();
             let bar_hwnd = bar.hwnd();
+            crate::bar_events::add_time(crate::bar_events::Span::BarPrep, prep_at);
             if let Err(err) = bar.run_and_swap(|ctx| {
                 cmd = paint_bar(
                     ctx,
@@ -7807,7 +8318,7 @@ impl ShellApp {
                 taskbar::runas(&exe);
             }
             BarCmd::TogglePin { path, title } => {
-                let now_pinned = pins::toggle(&mut self.user_pins, path.clone(), title);
+                let now_pinned = pins::toggle(self.pins_mut(), path.clone(), title);
                 self.sync_desk_pins();
                 self.hide_popout(PopoutId::TaskMenu, event_loop);
                 logutil::info(&format!(
@@ -7835,7 +8346,7 @@ impl ShellApp {
                 }
             }
             BarCmd::ReorderPins { from, to } => {
-                pins::reorder(&mut self.user_pins, from, to);
+                pins::reorder(self.pins_mut(), from, to);
                 self.sync_desk_pins();
                 logutil::info(&format!("pin reorder {from} -> {to}"));
             }
@@ -8071,6 +8582,29 @@ impl ShellApp {
             BarCmd::Personalize(cmd) => self.apply_personalize_cmd(event_loop, cmd),
             BarCmd::Display(cmd) => self.apply_display_cmd(event_loop, cmd),
             BarCmd::Update(cmd) => self.apply_update_cmd(event_loop, cmd),
+            BarCmd::Power(cmd) => self.apply_power_cmd(event_loop, cmd),
+            BarCmd::Net(cmd) => self.apply_net_cmd(event_loop, cmd),
+            BarCmd::Programs(cmd) => self.apply_programs_cmd(event_loop, cmd),
+            BarCmd::Firewall(cmd) => self.apply_firewall_cmd(cmd),
+            BarCmd::Devices(cmd) => self.apply_devices_cmd(cmd),
+            BarCmd::Fonts(cmd) => self.apply_fonts_cmd(cmd),
+            BarCmd::System(cmd) => self.apply_system_cmd(cmd),
+            BarCmd::Builtin(cmd) => self.apply_builtin_cmd(cmd),
+            BarCmd::Users(cmd) => self.apply_users_cmd(cmd),
+            BarCmd::Clock(cmd) => self.apply_clock_cmd(cmd),
+            BarCmd::Defaults(cmd) => self.apply_defaults_cmd(cmd),
+            BarCmd::Security(cmd) => self.apply_security_cmd(cmd, event_loop),
+            BarCmd::Sound(cmd) => self.apply_sound_cmd(cmd),
+            BarCmd::Input(cmd) => self.apply_input_cmd(cmd),
+            BarCmd::Bin(cmd) => self.apply_bin_cmd(cmd),
+            BarCmd::Services(cmd) => self.apply_services_cmd(cmd),
+            BarCmd::SysNav(page) => match page {
+                SysPage::Hub => self.open_control_panel(event_loop),
+                SysPage::Display => self.open_display(event_loop),
+                SysPage::Update => self.open_update(event_loop),
+                SysPage::Personalize => self.open_personalize(event_loop, PersonalizeTab::Look),
+                page => self.open_sys_page(page, event_loop),
+            },
             BarCmd::OpenTaskView => {
                 self.hide_all_popouts(event_loop);
                 self.open_desks_overview(event_loop);
@@ -8091,6 +8625,16 @@ impl ShellApp {
                     self.switch_desk(desk);
                 }
                 taskbar::activate(hwnd, false);
+            }
+            BarCmd::DesksMove { hwnd, desk } => {
+                crate::desks::move_window_to(hwnd, desk);
+                self.forget_tasks();
+                logutil::info(&format!("desks: moved hwnd={hwnd} -> desk {desk}"));
+                self.desks_entries = switcher::entries_all_desks(&self.our_hwnds()).into();
+                if let Some(pop) = self.popout(PopoutId::DesksOverview) {
+                    pop.surface.window().request_redraw();
+                }
+                self.request_bar_redraw();
             }
             BarCmd::OpenNotificationCenter => {
                 self.hide_all_popouts(event_loop);
@@ -8150,11 +8694,26 @@ impl ShellApp {
             }
             BarCmd::FilesClose => self.hide_popout(PopoutId::Files, event_loop),
             BarCmd::FilesDrag => self.start_popout_drag(PopoutId::Files),
+            BarCmd::FilesBinRestore | BarCmd::FilesBinEmpty => {
+                let Some(owner) = self.popout(PopoutId::Files).and_then(PopoutWin::hwnd) else {
+                    return;
+                };
+                let done = if matches!(cmd, BarCmd::FilesBinRestore) {
+                    crate::recycle::restore(owner, &self.files_selected_paths())
+                } else {
+                    crate::recycle::empty(owner)
+                };
+                if done {
+                    self.files_reload(event_loop);
+                }
+            }
             BarCmd::FilesGoto(path) => {
                 // The address bar's words: %VAR%, ~, shell:downloads, a path under the folder.
                 let path = crate::files::resolve_address(&path.to_string_lossy(), self.files_cwd.as_deref())
                     .unwrap_or(path);
-                if crate::files::is_shell_namespace(&path) {
+                if crate::recycle::is_bin(&path) {
+                    self.files_enter(path, event_loop);
+                } else if crate::files::is_shell_namespace(&path) {
                     crate::files::open_path(&path);
                 } else if path.is_dir() || crate::files::server_of(&path).is_some() {
                     // `\\server` alone is no folder to Windows — its shares are its list.
@@ -8212,19 +8771,12 @@ impl ShellApp {
                 self.files_focus = self.files_selected.first().copied();
                 self.redraw_popout(PopoutId::Files, event_loop);
             }
-            BarCmd::FilesOpenExplorer => {
-                if let Some(cwd) = self.files_cwd.clone() {
-                    crate::files::open_in_explorer(&cwd);
-                } else {
-                    taskbar::open_explorer_home();
-                }
-            }
             BarCmd::OpenWinX => self.show_popout(PopoutId::WinX, event_loop),
             BarCmd::OpenControlPanel => {
                 self.hide_popout(PopoutId::Settings, event_loop);
                 self.open_control_panel(event_loop);
             }
-            BarCmd::CplClose => self.hide_popout(PopoutId::ControlPanel, event_loop),
+            BarCmd::CplClose => self.hide_popout(PopoutId::SysPage, event_loop),
             BarCmd::OpenWithLaunch(index) => self.open_with_launch(Some(index), event_loop),
             BarCmd::OpenWithBrowse => self.open_with_launch(None, event_loop),
             BarCmd::OpenWithAlways(always) => {
@@ -8270,7 +8822,7 @@ impl ShellApp {
                 self.end_balloon(tray::NIN_BALLOONUSERCLICK, event_loop);
             }
             BarCmd::BalloonClose => self.end_balloon(tray::NIN_BALLOONTIMEOUT, event_loop),
-            BarCmd::CplDrag => self.start_popout_drag(PopoutId::ControlPanel),
+            BarCmd::CplDrag => self.start_popout_drag(PopoutId::SysPage),
             BarCmd::SetLiteShellShell => {
                 match crate::shell_swap::set_liteshell_shell() {
                     Ok(host) => {
@@ -8366,7 +8918,7 @@ impl ShellApp {
             }
             BarCmd::OpenRecycleBin => {
                 self.dismiss_for_launch(event_loop);
-                taskbar::open_uri("shell:RecycleBinFolder");
+                crate::files::open_path(std::path::Path::new(crate::recycle::BIN));
             }
             BarCmd::OpenLiteShellDir => {
                 self.dismiss_for_launch(event_loop);
@@ -8412,10 +8964,6 @@ impl ShellApp {
                     self.settings.show_on_all_displays != next.show_on_all_displays;
                 let hide_native_changed =
                     self.settings.hide_native_taskbar != next.hide_native_taskbar;
-                if self.settings.own_folder_windows != next.own_folder_windows {
-                    crate::files::set_own_folder_windows(next.own_folder_windows);
-                    crate::files_host::register_folder_handler(next.own_folder_windows);
-                }
                 let bar_size_changed = (self.settings.bar_scale - next.bar_scale).abs() > f32::EPSILON
                     || self.settings.bar_island != next.bar_island
                     || self.settings.bar_dock != next.bar_dock;
@@ -8595,6 +9143,7 @@ impl ShellApp {
             PopoutId::Personalize,
             PopoutId::Display,
             PopoutId::Update,
+            PopoutId::SysPage,
             PopoutId::Run,
             PopoutId::OpenWith,
             PopoutId::ClipHistory,
@@ -8628,6 +9177,7 @@ impl ShellApp {
             PopoutId::Personalize,
             PopoutId::Display,
             PopoutId::Update,
+            PopoutId::SysPage,
             PopoutId::Run,
             PopoutId::OpenWith,
             PopoutId::ClipHistory,
@@ -8698,6 +9248,17 @@ impl ApplicationHandler<UserEvent> for ShellApp {
                 .any(|bar| bar.window_id() == window_id);
 
         if is_bar {
+            // Auto-hide on the bar's own cursor events: the pointer on the peek strip reveals
+            // it, leaving it starts the hide delay.
+            if self.settings.auto_hide
+                && match &event {
+                    WindowEvent::CursorEntered { .. } | WindowEvent::CursorMoved { .. } => !self.auto_hide_revealed,
+                    WindowEvent::CursorLeft { .. } => true,
+                    _ => false,
+                }
+            {
+                self.tick_auto_hide();
+            }
             match &event {
                 WindowEvent::CloseRequested => {
                     logutil::info("taskbar CloseRequested ignored (bar stays)");
@@ -8735,7 +9296,7 @@ impl ApplicationHandler<UserEvent> for ShellApp {
                 }
                 WindowEvent::DroppedFile(path) => {
                     let path = path.to_string_lossy().into_owned();
-                    if pins::pin_from_path(&mut self.user_pins, &path) {
+                    if pins::pin_from_path(self.pins_mut(), &path) {
                         self.sync_desk_pins();
                         logutil::info(&format!("pin dropped onto bar: {path}"));
                         self.request_bar_redraw();
@@ -8807,6 +9368,7 @@ impl ApplicationHandler<UserEvent> for ShellApp {
                     PopoutId::Personalize => self.personalize = None,
                     PopoutId::Display => self.display = None,
                     PopoutId::Update => self.update_win = None,
+                    PopoutId::SysPage => self.sys_page_win = None,
                     PopoutId::Run => self.run_win = None,
                     PopoutId::OpenWith => self.open_with_win = None,
                     PopoutId::ClipHistory => self.clip_win = None,
@@ -8975,7 +9537,17 @@ impl ApplicationHandler<UserEvent> for ShellApp {
                     .rem_euclid(crate::desks::DESK_COUNT as i32) as usize;
                 self.switch_desk(next);
             }
-            UserEvent::AltTabStep { backward } => self.switcher_step(event_loop, backward),
+            UserEvent::AltTabStep { backward, focus } => self.switcher_step(event_loop, backward, focus),
+            UserEvent::BarChanged => {
+                crate::bar_events::bump(crate::bar_events::Stat::BarChanged);
+                self.on_bar_changed();
+            }
+            UserEvent::FullscreenCheck => {
+                if crate::fullscreen::take_pending() {
+                    let fg = unsafe { GetForegroundWindow() }.0 as isize;
+                    self.sync_bars_under_fullscreen(fg);
+                }
+            }
             UserEvent::AltTabCommit => self.switcher_commit(event_loop),
             UserEvent::AltTabCancel => {
                 if self.switcher_open {
@@ -9004,6 +9576,7 @@ impl ApplicationHandler<UserEvent> for ShellApp {
             UserEvent::Screenshot(kind) => self.take_screenshot(event_loop, kind),
             UserEvent::ShotDone(done) => self.show_shot_banner(done, event_loop),
             UserEvent::RequestRedraw(source) => {
+                crate::bar_events::bump(crate::bar_events::Stat::RequestRedraw);
                 self.request_bar_redraw();
                 self.request_live_popouts(source);
             }
@@ -9037,7 +9610,7 @@ impl ApplicationHandler<UserEvent> for ShellApp {
                 self.open_display(event_loop);
             }
             UserEvent::DisplayDone(outcome) => self.on_display_done(outcome),
-            UserEvent::OpenWith(path) => self.open_open_with(path, event_loop),
+            UserEvent::OpenWith(path, assign) => self.open_open_with(path, assign, event_loop),
             UserEvent::Balloon(balloon) => {
                 self.toast_sender = None;
                 self.show_balloon(balloon, event_loop);
@@ -9068,7 +9641,10 @@ impl ApplicationHandler<UserEvent> for ShellApp {
             }
             UserEvent::FilesChanged(path) => {
                 self.files_each_window(event_loop, &mut |app, event_loop| {
-                    if app.files_cwd.as_deref() == Some(path.as_path()) && app.popout_visible(PopoutId::Files) {
+                    // The bin is watched through its `$Recycle.Bin` folder.
+                    let shown = app.files_cwd.as_deref() == Some(path.as_path())
+                        || (app.files_in_bin() && crate::recycle::is_inside_bin(&path));
+                    if shown && app.popout_visible(PopoutId::Files) {
                         app.files_reload(event_loop);
                     }
                 });
@@ -9083,6 +9659,16 @@ impl ApplicationHandler<UserEvent> for ShellApp {
                 self.redraw_popout(PopoutId::Files, event_loop);
             }
             UserEvent::OpenFilesAt(path) if self.files_host && self.files.is_some() => {
+                // «Відкрити розташування файлу»: its folder, the file selected.
+                if path.is_file() {
+                    if let Some(parent) = path.parent().map(std::path::Path::to_path_buf) {
+                        crate::files_shellwindow::register_pending(&parent);
+                        self.files_new_window(Some(parent), event_loop);
+                        self.files_select_path(&path);
+                        self.redraw_popout(PopoutId::Files, event_loop);
+                        return;
+                    }
+                }
                 if path.is_dir() {
                     crate::files_shellwindow::register_pending(&path);
                 }
@@ -9100,16 +9686,48 @@ impl ApplicationHandler<UserEvent> for ShellApp {
                 self.open_update(event_loop);
             }
             UserEvent::UpdateDone(outcome) => self.on_update_done(outcome),
+            UserEvent::OpenSysPage(page) => {
+                self.task_nav = None;
+                self.open_sys_page(page, event_loop);
+            }
+            UserEvent::PowerLoaded(snap) => self.on_power_loaded(snap, event_loop),
+            UserEvent::PowerAdminDone(result) => self.on_power_admin_done(result),
+            UserEvent::NetLoaded(snap) => self.on_net_loaded(snap, event_loop),
+            UserEvent::NetAdminDone(result) => self.on_net_admin_done(result),
+            UserEvent::NetChanged => self.on_net_changed(),
+            UserEvent::ProgramsLoaded(snap) => self.on_programs_loaded(snap, event_loop),
+            UserEvent::ProgramsActionDone(result) => self.on_programs_action_done(result),
+            UserEvent::FirewallLoaded(snap) => self.on_firewall_loaded(snap, event_loop),
+            UserEvent::FirewallAdminDone(result) => self.on_firewall_admin_done(result),
+            UserEvent::DevicesLoaded(snap) => self.on_devices_loaded(snap, event_loop),
+            UserEvent::FontsLoaded(snap) => self.on_fonts_loaded(snap, event_loop),
+            UserEvent::SystemLoaded(snap) => self.on_system_loaded(snap, event_loop),
+            UserEvent::BuiltinLoaded(snap) => self.on_builtin_loaded(snap, event_loop),
+            UserEvent::BuiltinDone(result) => self.on_builtin_done(result),
+            UserEvent::UsersLoaded(snap) => self.on_users_loaded(snap, event_loop),
+            UserEvent::UsersDone(result) => self.on_users_done(result),
+            UserEvent::ClockLoaded(snap) => self.on_clock_loaded(snap, event_loop),
+            UserEvent::ClockDone(result) => self.on_clock_done(result),
+            UserEvent::DefaultsLoaded(snap) => self.on_defaults_loaded(snap, event_loop),
+            UserEvent::SecurityLoaded(snap) => self.on_security_loaded(snap, event_loop),
+            UserEvent::SecurityDone(result) => self.on_security_done(result),
+            UserEvent::SoundLoaded(snap) => self.on_sound_loaded(snap, event_loop),
+            UserEvent::SoundDone(result) => self.on_sound_done(result),
+            UserEvent::InputLoaded(snap) => self.on_input_loaded(snap, event_loop),
+            UserEvent::InputDone(result) => self.on_input_done(result),
+            UserEvent::BinLoaded(snap) => self.on_bin_loaded(snap, event_loop),
+            UserEvent::ServicesLoaded(snap) => self.on_services_loaded(snap, event_loop),
+            UserEvent::ServicesDone(result) => self.on_services_done(result),
             UserEvent::PinRequest(request) => {
                 match request {
                     pins::PinRequest::Pin(path) => {
-                        if pins::pin_from_path(&mut self.user_pins, &path) {
+                        if pins::pin_from_path(self.pins_mut(), &path) {
                             self.sync_desk_pins();
                             logutil::info(&format!("pin add (desktop) {path}"));
                         }
                     }
                     pins::PinRequest::Toggle { path, title } => {
-                        let now_pinned = pins::toggle(&mut self.user_pins, path.clone(), title);
+                        let now_pinned = pins::toggle(self.pins_mut(), path.clone(), title);
                         self.sync_desk_pins();
                         logutil::info(&format!(
                             "pin {} (desktop) {path}",
@@ -9123,6 +9741,9 @@ impl ApplicationHandler<UserEvent> for ShellApp {
     }
 
     fn new_events(&mut self, event_loop: &ActiveEventLoop, cause: StartCause) {
+        if !self.files_host {
+            crate::bar_events::bump(crate::bar_events::Stat::Wake);
+        }
         // The tick is due (also when other events woke the loop past its time).
         let due = match cause {
             StartCause::ResumeTimeReached { .. } => true,
@@ -9130,6 +9751,7 @@ impl ApplicationHandler<UserEvent> for ShellApp {
             _ => false,
         };
         if due {
+            crate::bar_events::bump(crate::bar_events::Stat::Due);
             self.note_last_app_hwnd();
             self.tick_dismiss();
             self.tick_launch_dismiss(event_loop);
@@ -9139,8 +9761,27 @@ impl ApplicationHandler<UserEvent> for ShellApp {
             self.tick_balloon(event_loop);
             self.tick_display_confirm();
             self.tick_auto_hide();
-            self.request_bar_redraw();
-            self.request_live_popouts(None);
+            // The clock face moved (minute, or second with seconds on): the bar and the
+            // calendar repaint — nothing else does on a timer.
+            let (hour, minute, second, _) = crate::bar_events::local_clock();
+            let face = (hour, minute, if self.settings.clock_seconds { second } else { 0 });
+            if face != self.clock_drawn {
+                self.clock_drawn = face;
+                self.request_bar_redraw();
+                if let Some(pop) = self.popout(PopoutId::Calendar).filter(|pop| pop.visible) {
+                    pop.surface.window().request_redraw();
+                }
+            }
+            if self.housekeeping_at.elapsed() >= HOUSEKEEPING {
+                self.housekeeping();
+            }
+            let due = take_due_repaints(Instant::now());
+            if !due.is_empty() {
+                self.request_bar_redraw();
+                for source in due {
+                    self.request_live_popouts(Some(source));
+                }
+            }
             event_loop.set_control_flow(self.wait_flow());
         }
     }
@@ -9188,6 +9829,7 @@ impl ApplicationHandler<UserEvent> for ShellApp {
             return;
         }
         crate::slim_hosts::release_shellhost();
+        crate::slim_hosts::release_stray_hosts();
         self.close_wallpaper_picker();
         self.save_popout_sizes();
         for id in [
@@ -9207,6 +9849,7 @@ impl ApplicationHandler<UserEvent> for ShellApp {
             PopoutId::Personalize,
             PopoutId::Display,
             PopoutId::Update,
+            PopoutId::SysPage,
             PopoutId::Run,
             PopoutId::OpenWith,
             PopoutId::ClipHistory,
@@ -12767,6 +13410,37 @@ fn paint_language_panel(ui: &mut egui::Ui, layouts: &[taskbar::InputLayout], cur
     cmd
 }
 
+/// How much a cut item keeps (Explorer ghosts them at about half).
+const CUT_FADE: f32 = 0.5;
+
+/// The paths on the clipboard as a Cut (any program's), re-read only when the clipboard
+/// changed (`GetClipboardSequenceNumber`), kept in egui's memory.
+fn files_cut_set(ctx: &egui::Context) -> std::sync::Arc<std::collections::HashSet<std::path::PathBuf>> {
+    type Cached = (u32, std::sync::Arc<std::collections::HashSet<std::path::PathBuf>>);
+    let id = Id::new("liteshell-files-cut");
+    let seq = unsafe { windows::Win32::System::DataExchange::GetClipboardSequenceNumber() };
+    if let Some((s, set)) = ctx.data(|d| d.get_temp::<Cached>(id)) {
+        if s == seq {
+            return set;
+        }
+    }
+    let set: std::collections::HashSet<std::path::PathBuf> = crate::shell_clipboard::get_files()
+        .filter(|(_, cut)| *cut)
+        .map(|(paths, _)| paths.into_iter().collect())
+        .unwrap_or_default();
+    let set = std::sync::Arc::new(set);
+    ctx.data_mut(|d| d.insert_temp::<Cached>(id, (seq, set.clone())));
+    set
+}
+
+fn cut_tint(cut: &std::collections::HashSet<std::path::PathBuf>, path: &std::path::Path) -> Color32 {
+    if cut.contains(path) {
+        Color32::from_white_alpha((255.0 * CUT_FADE) as u8)
+    } else {
+        Color32::WHITE
+    }
+}
+
 fn paint_files_panel(
     ui: &mut egui::Ui,
     cwd: Option<&std::path::Path>,
@@ -13174,7 +13848,7 @@ fn paint_files_panel(
                     // (Explorer's) — the one on the path marked.
                     let parent = &crumbs[i - 1].path;
                     let on_path = &crumb.path;
-                    ui.menu_button(RichText::new("›").color(chrome::muted()), |ui| {
+                    files_crumb_chevron(ui, |ui| {
                         if let Some(path) = files_crumb_menu(ui, parent, Some(on_path), nav.view.show_hidden) {
                             cmd = BarCmd::FilesGoto(path);
                             ui.close();
@@ -13197,7 +13871,7 @@ fn paint_files_panel(
             }
             // After the last crumb: its own subfolders.
             if let Some(last) = crumbs.last() {
-                ui.menu_button(RichText::new("›").color(chrome::muted()), |ui| {
+                files_crumb_chevron(ui, |ui| {
                     if let Some(path) = files_crumb_menu(ui, &last.path, None, nav.view.show_hidden) {
                         cmd = BarCmd::FilesGoto(path);
                         ui.close();
@@ -13260,10 +13934,20 @@ fn paint_files_panel(
         }
     });
     let [w_name, w_date, w_made, w_kind, w_size] = col_w;
+    // The bin's rows: when deleted, and where from (in the «Створено» column's place).
+    let in_bin = cwd.is_some_and(crate::recycle::is_bin);
     let columns = [
         (crate::files::SortKey::Name, loc::t("Ім'я", "Name"), w_name),
-        (crate::files::SortKey::Modified, loc::t("Змінено", "Modified"), w_date),
-        (crate::files::SortKey::Created, loc::t("Створено", "Created"), w_made),
+        (
+            crate::files::SortKey::Modified,
+            if in_bin { loc::t("Видалено", "Deleted") } else { loc::t("Змінено", "Modified") },
+            w_date,
+        ),
+        (
+            crate::files::SortKey::Created,
+            if in_bin { loc::t("Звідки", "Original location") } else { loc::t("Створено", "Created") },
+            w_made,
+        ),
         (crate::files::SortKey::Kind, loc::t("Тип", "Type"), w_kind),
         (crate::files::SortKey::Size, loc::t("Розмір", "Size"), w_size),
     ];
@@ -13430,6 +14114,8 @@ fn paint_files_panel(
         area = area.vertical_scroll_offset(offset);
     }
     let grid = cwd.is_some() && nav.view.mode == crate::files::ViewMode::Icons;
+    // Cut items look faded until pasted (Explorer's ghosting), whoever cut them.
+    let cut = files_cut_set(ui.ctx());
     // Rubber band: a drag starting on empty space of the list (rows are on top of it).
     let band_area = Rect::from_min_size(ui.cursor().min, Vec2::new(ui.available_width(), list_h));
     let band_response = ui.interact(band_area, Id::new("liteshell-files-band"), Sense::click_and_drag());
@@ -13571,7 +14257,7 @@ fn paint_files_panel(
                                 let size = tex.size() / ppp;
                                 let fit = (px / size.x.max(size.y)).min(1.0);
                                 let shown = Rect::from_center_size(image_box.center(), size * fit);
-                                tex.image(shown.size()).paint_at(ui, shown);
+                                tex.image(shown.size()).tint(cut_tint(&cut, &entry.path)).paint_at(ui, shown);
                                 drawn = true;
                             }
                         }
@@ -13586,10 +14272,13 @@ fn paint_files_panel(
                                 icons_pending = true;
                             }
                             if let Some(tex) = icons.get(&key) {
-                                tex.image(image_box.size()).paint_at(ui, image_box);
+                                tex.image(image_box.size()).tint(cut_tint(&cut, &entry.path)).paint_at(ui, image_box);
                             }
                         }
-                        let color = if is_selected { chrome::panel() } else { chrome::text() };
+                        let mut color = if is_selected { chrome::panel() } else { chrome::text() };
+                        if cut.contains(&entry.path) && !is_selected {
+                            color = color.gamma_multiply(CUT_FADE);
+                        }
                         let name = crate::files::shown_name(entry, nav.view.show_ext);
                         let mut job = egui::text::LayoutJob::single_section(
                             name,
@@ -13677,7 +14366,14 @@ fn paint_files_panel(
                                 egui::StrokeKind::Inside,
                             );
                         }
-                        let text_color = if is_selected { chrome::panel() } else { chrome::text() };
+                        let is_cut = cut.contains(&entry.path);
+                        let text_color = if is_selected {
+                            chrome::panel()
+                        } else if is_cut {
+                            chrome::text().gamma_multiply(CUT_FADE)
+                        } else {
+                            chrome::text()
+                        };
                         // Icon
                         let key = icon_key(entry);
                         if !icons.contains_key(&key) && icon_budget > 0 {
@@ -13694,7 +14390,7 @@ fn paint_files_panel(
                             Vec2::splat(ICON_DIP),
                         );
                         if let Some(tex) = icons.get(&key) {
-                            tex.image(icon_rect.size()).paint_at(ui, icon_rect);
+                            tex.image(icon_rect.size()).tint(cut_tint(&cut, &entry.path)).paint_at(ui, icon_rect);
                         }
                         // Columns
                         let mut x = rect.left();
@@ -13731,7 +14427,10 @@ fn paint_files_panel(
                             cell(ui, x, w_date, &date, false, muted);
                             x += w_date;
                             if w_made > 0.0 {
-                                let made = entry.created.map(crate::files::time_label).unwrap_or_default();
+                                let made = match &entry.origin {
+                                    Some(origin) => origin.clone(),
+                                    None => entry.created.map(crate::files::time_label).unwrap_or_default(),
+                                };
                                 cell(ui, x, w_made, &made, false, muted);
                                 x += w_made;
                             }
@@ -13856,18 +14555,23 @@ fn paint_files_panel(
             ""
         ));
     }
-    ui.horizontal(|ui| {
+    // The row ends at the window's edge: the list above (its columns) can leave the panel
+    // wider than the window, and the right-hand buttons went past it, cut off.
+    let row_w = (ui.clip_rect().right() - ui.cursor().left() - 12.0).max(120.0);
+    ui.allocate_ui_with_layout(Vec2::new(row_w, 30.0), Layout::left_to_right(Align::Center), |ui| {
         ui.label(RichText::new(status.trim_end()).color(chrome::muted()).size(12.0));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if ui
-                .add(
-                    Button::new(loc::t("У Explorer", "Open in Explorer"))
-                        .fill(chrome::elevated())
-                        .sense(Sense::click()),
-                )
-                .clicked()
-            {
-                cmd = BarCmd::FilesOpenExplorer;
+            let button = |ui: &mut egui::Ui, text: &str| {
+                ui.add(Button::new(text).fill(chrome::elevated()).sense(Sense::click())).clicked()
+            };
+            if cwd.is_some_and(crate::recycle::is_bin) {
+                // The bin's own verbs; it never opens in Explorer.
+                if button(ui, loc::t("Очистити кошик", "Empty Recycle Bin")) {
+                    cmd = BarCmd::FilesBinEmpty;
+                }
+                if !picked.is_empty() && button(ui, loc::t("Відновити", "Restore")) {
+                    cmd = BarCmd::FilesBinRestore;
+                }
             }
         });
     });
@@ -13931,13 +14635,6 @@ fn files_entry_interact(
                         } else {
                             BarCmd::FilesOpen(entry.path.clone())
                         };
-                        ui.close();
-                    }
-                    if ui
-                        .button(loc::t("У Explorer", "Open in Explorer"))
-                        .clicked()
-                    {
-                        crate::files::open_in_explorer(&entry.path);
                         ui.close();
                     }
                     if cwd.is_some() {
@@ -14170,6 +14867,21 @@ fn files_tree(
     }
 }
 
+/// The chevron between two breadcrumbs, opening `content`: narrow, no fill until hovered
+/// (the crumbs are the buttons), a vector glyph in the text colour — the `›` character in
+/// a full-padding button was a wide grey box with a speck in it.
+fn files_crumb_chevron(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui)) {
+    ui.scope(|ui| {
+        ui.spacing_mut().button_padding = Vec2::new(2.0, 8.0);
+        let glyph = chrome::glyph_text(GLYPH_TREE_SHUT).size(11.0).color(chrome::text());
+        let button = Button::new(glyph)
+            .frame_when_inactive(false)
+            .corner_radius(chrome::row_rounding())
+            .min_size(Vec2::new(20.0, 0.0));
+        egui::containers::menu::MenuButton::from_button(button).ui(ui, content);
+    });
+}
+
 /// A breadcrumb chevron's list: `folder`'s subfolders (read when it opens, kept while it is
 /// open), `on_path` marked; the one clicked.
 fn files_crumb_menu(
@@ -14386,6 +15098,10 @@ fn paint_files_side(ui: &mut egui::Ui, cwd: Option<&std::path::Path>, cmd: &mut 
                 if row(ui, loc::t("Нещодавні файли", "Recent files"), cwd == Some(recent.as_path())).clicked() {
                     *cmd = BarCmd::FilesGoto(recent);
                 }
+            }
+            let in_bin = cwd.is_some_and(crate::recycle::is_bin);
+            if row(ui, loc::t("Кошик", "Recycle Bin"), in_bin).clicked() {
+                *cmd = BarCmd::FilesGoto(std::path::PathBuf::from(crate::recycle::BIN));
             }
             ui.add_space(8.0);
             if row(ui, loc::t("Цей ПК", "This PC"), cwd.is_none()).clicked() {
@@ -16162,15 +16878,14 @@ fn paint_bar_settings_cards(ui: &mut egui::Ui, settings: &Settings) -> BarCmd {
 
     personalize_caption(ui, loc::t("Теки", "Folders"));
     personalize_card(ui, |ui| {
-        changed |= ui
-            .checkbox(
-                &mut draft.own_folder_windows,
-                loc::t(
-                    "Відкривати теки у Файлах LiteShell (і ті, що відкривають інші програми)",
-                    "Open folders in LiteShell Files (also those other programs open)",
-                ),
-            )
-            .changed();
+        ui.label(
+            RichText::new(loc::t(
+                "Теки (і ті, що відкривають інші програми) відкриваються у Файлах LiteShell.",
+                "Folders (also those other programs open) open in LiteShell Files.",
+            ))
+            .color(chrome::text())
+            .size(13.0),
+        );
         ui.label(
             RichText::new(loc::t(
                 "Вимкнено — теки, як раніше, відкриває Explorer.",
@@ -16731,7 +17446,48 @@ const FLOATING_HEADER_GAP_DIP: f32 = 4.0;
 /// width, flush with its top edge. The system moves the window by all of it but the close
 /// (X) zone on the right (`WM_NCHITTEST` → `HTCAPTION`, see `free_popout_hit`); the egui
 /// grip under it only serves a window that is not hit-tested.
+/// The shell's own app windows (by class title) and the name they show in the taskbar and
+/// Alt+Tab. These are normal windows — never always-on-top, a button on the bar — like Files.
+fn app_window_title(class_title: &str) -> Option<&'static str> {
+    Some(match class_title {
+        "LiteShellControlPanel" => loc::t("Панель керування", "Control Panel"),
+        "LiteShellPersonalize" => loc::t("Персоналізація", "Personalization"),
+        "LiteShellDisplay" => loc::t("Дисплей", "Display"),
+        "LiteShellUpdate" => loc::t("Оновлення Windows", "Windows Update"),
+        "LiteShellSysPage" => loc::t("Панель керування", "Control Panel"),
+        _ => return None,
+    })
+}
+
+/// LiteShell's own icon (`page_icons.rs`) of a shell app window.
+fn app_window_icon(class_title: &str) -> Option<crate::page_icons::PageIcon> {
+    use crate::page_icons::PageIcon;
+    Some(match class_title {
+        "LiteShellControlPanel" | "LiteShellSysPage" => PageIcon::ControlPanel,
+        "LiteShellPersonalize" => PageIcon::Personalize,
+        "LiteShellDisplay" => PageIcon::Display,
+        "LiteShellUpdate" => PageIcon::Update,
+        _ => return None,
+    })
+}
+
+thread_local! {
+    /// A page painted inside the Control Panel window: the window has the title bar already.
+    static EMBEDDED_PAGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Paint a page with no title bar of its own (`floating_header` is a no-op meanwhile).
+fn paint_embedded<R>(paint: impl FnOnce() -> R) -> R {
+    EMBEDDED_PAGE.with(|e| e.set(true));
+    let out = paint();
+    EMBEDDED_PAGE.with(|e| e.set(false));
+    out
+}
+
 fn floating_header(ui: &mut egui::Ui, title: &str) -> FloatingHeader {
+    if EMBEDDED_PAGE.with(std::cell::Cell::get) {
+        return FloatingHeader::None;
+    }
     let window = ui.ctx().screen_rect();
     let (strip, _) = ui.allocate_exact_size(
         Vec2::new(ui.available_width(), popout_geom::CAPTION_DIP),
@@ -16991,7 +17747,8 @@ fn truncated_galley(
 }
 
 /// Win+Tab — a floating window with one column per desk: the header or the empty part of
-/// a column switches to the desk, a tile activates its window.
+/// a column switches to the desk, a tile activates its window; a tile dragged onto another
+/// column moves its window to that desk.
 fn paint_desks_overview(
     ui: &mut egui::Ui,
     desks: &[Vec<switcher::SwitcherEntry>],
@@ -17013,11 +17770,21 @@ fn paint_desks_overview(
     let body = outer.shrink(BAR_HOVER_OUTLINE_PAD);
     let count = desks.len().max(1) as f32;
     let col_w = ((body.width() - GAP * (count - 1.0)) / count).max(120.0);
-    for (desk, entries) in desks.iter().enumerate() {
-        let column = Rect::from_min_size(
+    let column_of = |desk: usize| {
+        Rect::from_min_size(
             Pos2::new(body.left() + desk as f32 * (col_w + GAP), body.top()),
             Vec2::new(col_w, body.height()),
-        );
+        )
+    };
+    // The tile being dragged: (window, its desk, its title for the ghost).
+    let drag_id = ui.id().with("liteshell-desk-drag");
+    let mut dragging: Option<(isize, usize, String)> = ui.ctx().data(|d| d.get_temp(drag_id));
+    let pointer = ui.ctx().pointer_latest_pos();
+    let drop_desk = |pointer: Option<Pos2>| {
+        pointer.and_then(|p| (0..desks.len()).find(|&d| column_of(d).contains(p)))
+    };
+    for (desk, entries) in desks.iter().enumerate() {
+        let column = column_of(desk);
         // Under the header and the tiles: they take their own clicks, the rest of the
         // column is the desk's.
         let background = ui.interact(
@@ -17063,11 +17830,15 @@ fn paint_desks_overview(
                     .show(ui, |ui| {
                         for entry in entries {
                             let size = Vec2::new(ui.available_width(), 44.0);
-                            if paint_window_tile(ui, entry, false, size) {
+                            let tile = paint_window_tile(ui, entry, false, size);
+                            if tile.clicked() {
                                 cmd = BarCmd::DesksActivate {
                                     desk,
                                     hwnd: entry.hwnd,
                                 };
+                            }
+                            if tile.drag_started() {
+                                dragging = Some((entry.hwnd, desk, entry.title.clone()));
                             }
                             ui.add_space(4.0);
                         }
@@ -17075,17 +17846,52 @@ fn paint_desks_overview(
             },
         );
     }
+    if let Some((hwnd, from, title)) = dragging.clone() {
+        let target = drop_desk(pointer).filter(|&d| d != from);
+        if let Some(desk) = target {
+            ui.painter().rect_stroke(
+                column_of(desk),
+                chrome::pill_rounding(),
+                egui::Stroke::new(2.0_f32, chrome::accent()),
+                egui::StrokeKind::Inside,
+            );
+        }
+        if ui.input(|i| i.pointer.any_released() || !i.pointer.any_down()) {
+            dragging = None;
+            if let Some(desk) = target {
+                cmd = BarCmd::DesksMove { hwnd, desk };
+            }
+        } else if let Some(at) = pointer {
+            // The ghost of the tile under the cursor, over everything in the window.
+            let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, drag_id));
+            let ghost = Rect::from_center_size(at, Vec2::new((col_w - 16.0).max(80.0), 40.0));
+            painter.rect(
+                ghost,
+                chrome::pill_rounding(),
+                chrome::elevated().gamma_multiply(0.92),
+                egui::Stroke::new(1.0_f32, chrome::accent()),
+                egui::StrokeKind::Inside,
+            );
+            let text = truncated_galley(&painter, &title, 13.0, chrome::text(), ghost.width() - 16.0);
+            painter.galley(ghost.left_center() + Vec2::new(8.0, -text.size().y / 2.0), text, chrome::text());
+            ui.ctx().request_repaint();
+        }
+    }
+    ui.ctx().data_mut(|d| match dragging {
+        Some(drag) => d.insert_temp(drag_id, drag),
+        None => d.remove::<(isize, usize, String)>(drag_id),
+    });
     cmd
 }
 
-/// A titled tile; `true` when clicked.
+/// A titled tile: clicked to activate, dragged to move to another desk.
 fn paint_window_tile(
     ui: &mut egui::Ui,
     entry: &switcher::SwitcherEntry,
     selected: bool,
     size: Vec2,
-) -> bool {
-    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click_and_drag());
     let fill = if response.hovered() {
         chrome::elevated()
     } else {
@@ -17117,7 +17923,7 @@ fn paint_window_tile(
         title,
         chrome::text(),
     );
-    response.clicked()
+    response
 }
 
 /// A text field's menu was just tracked: its click is not a click away from the flyout.
@@ -17473,7 +18279,12 @@ fn paint_clip_panel(ui: &mut egui::Ui, state: &ClipState) -> BarCmd {
 fn paint_open_with_panel(ui: &mut egui::Ui, state: &OpenWithState) -> BarCmd {
     let mut cmd = BarCmd::None;
     ui.set_width(ui.available_width());
-    match floating_header(ui, loc::t("Відкрити за допомогою", "Open with")) {
+    let title = if state.assign {
+        loc::t("Програма для файлів цього типу", "Program for this file type")
+    } else {
+        loc::t("Відкрити за допомогою", "Open with")
+    };
+    match floating_header(ui, title) {
         FloatingHeader::Close => cmd = BarCmd::OpenWithClose,
         FloatingHeader::Drag => cmd = BarCmd::OpenWithDrag,
         FloatingHeader::None => {}
@@ -17565,7 +18376,16 @@ fn paint_open_with_panel(ui: &mut egui::Ui, state: &OpenWithState) -> BarCmd {
         .map(|ext| format!(".{}", ext.to_string_lossy().to_lowercase()))
         .unwrap_or_default();
     let mut always = state.always;
-    if !ext.is_empty()
+    if state.assign {
+        // The pick is the default: no «Завжди» to tick.
+        ui.colored_label(
+            chrome::muted(),
+            loc::owned(
+                format!("Обрана програма відкриватиме файли {ext}."),
+                format!("The program picked will open {ext} files."),
+            ),
+        );
+    } else if !ext.is_empty()
         && ui
             .checkbox(
                 &mut always,
@@ -18902,6 +19722,16 @@ fn paint_winx_panel(ui: &mut egui::Ui) -> BarCmd {
             }
             if item.id == "shutdown" {
                 ui.menu_button(winx::label(item), |ui| {
+                    // Sleep / Hibernate as the shutdown settings show them (`power_page`).
+                    let (sleep, hibernate, _) = crate::power_page::menu_items();
+                    if sleep && ui.button(loc::t("Сон", "Sleep")).clicked() {
+                        cmd = BarCmd::WinXLaunch("sleep");
+                        ui.close();
+                    }
+                    if hibernate && ui.button(loc::t("Гібернація", "Hibernate")).clicked() {
+                        cmd = BarCmd::WinXLaunch("hibernate");
+                        ui.close();
+                    }
                     if ui.button(loc::t("Завершити роботу", "Shut down")).clicked() {
                         cmd = BarCmd::WinXLaunch("shutdown_s");
                         ui.close();
@@ -20065,7 +20895,10 @@ fn ensure_bar_icon(
     } else {
         HWND(hwnd as *mut c_void)
     };
-    let rgba = if exe.to_lowercase().ends_with(".lnk") {
+    let own = crate::page_icons::icon_of_window(hwnd).and_then(|icon| crate::page_icons::rgba(icon, px.max(1) as u32));
+    let rgba = if own.is_some() {
+        own
+    } else if exe.to_lowercase().ends_with(".lnk") {
         icons::rgba_from_path(Path::new(exe), px)
             .or_else(|| icons::rgba_from_window(hwnd_win, exe, px))
     } else {
@@ -20168,8 +21001,9 @@ fn monitor_geom(use_cursor: bool) -> Option<MonitorGeom> {
             }
             Err(err) => {
                 if !CURSOR_FAILING.swap(true, AtomicOrdering::Relaxed) {
-                    logutil::error(&format!(
-                        "GetCursorPos failed ({err}); placing on the primary monitor"
+                    // Normal while the lock screen or a UAC prompt holds the input desktop.
+                    logutil::info(&format!(
+                        "GetCursorPos failed ({err}) — input desktop not ours (lock / UAC); placing on the primary monitor"
                     ));
                 }
                 false
@@ -20592,6 +21426,7 @@ fn flyout_resets(id: PopoutId) -> bool {
             | PopoutId::ClipHistory
             | PopoutId::Display
             | PopoutId::Update
+            | PopoutId::SysPage
     )
 }
 

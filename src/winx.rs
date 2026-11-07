@@ -58,7 +58,10 @@ pub fn launch(id: &str) {
         "explorer" => taskbar::open_uri("explorer"),
         "search" => taskbar::open_uri("ms-search:"),
         "run" => crate::hotkey::open_run(),
-        "shutdown_s" => taskbar::open_cmd("shutdown.exe", "/s /t 0"),
+        // As Windows' own menu: hybrid with fast startup on (`power_page`).
+        "shutdown_s" => crate::power_page::shutdown(),
+        "sleep" => crate::power_page::sleep(),
+        "hibernate" => crate::power_page::hibernate(),
         "shutdown_r" => taskbar::open_cmd("shutdown.exe", "/r /t 0"),
         "shutdown_l" => taskbar::open_cmd("shutdown.exe", "/l"),
         "desktop" => taskbar::toggle_desktop(),

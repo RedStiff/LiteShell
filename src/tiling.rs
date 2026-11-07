@@ -1,6 +1,7 @@
 //! Tiling (Seelen-style window manager, native): master + stack on every monitor — one
 //! window fills the work area; with more, the first takes the left `MASTER_SHARE`, the rest
-//! share the right column. In process, on window events (`SetWinEventHook`); nothing polls.
+//! share the right column. In process, on window events (`SetWinEventHook`, hooked only while
+//! on); nothing polls.
 //! Dragging a tiled window onto another swaps the two. Maximized, full-screen and
 //! fixed-size windows float (are left where they are). Off by default (`Settings::tiling`).
 
@@ -9,7 +10,7 @@ use std::sync::Mutex;
 
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{MonitorFromWindow, HMONITOR, MONITOR_DEFAULTTONEAREST};
-use windows::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
+use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetAncestor, GetCursorPos, GetWindowLongW, GetWindowRect, IsIconic, IsZoomed,
     KillTimer, SetTimer, WindowFromPoint, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_DESTROY,
@@ -36,6 +37,9 @@ static ORDER: Mutex<Vec<isize>> = Mutex::new(Vec::new());
 static TIMER: Mutex<usize> = Mutex::new(0);
 /// Where each window was before tiling first moved it — given back when tiling goes off.
 static BEFORE: Mutex<Vec<(isize, RECT)>> = Mutex::new(Vec::new());
+/// The window event hooks — only while tiling is on: global destroy / show / hide / cloak
+/// hooks wake the UI thread on every window of the system.
+static HOOKS: Mutex<Vec<isize>> = Mutex::new(Vec::new());
 
 pub fn enabled() -> bool {
     ENABLED.load(Ordering::Relaxed)
@@ -44,6 +48,9 @@ pub fn enabled() -> bool {
 /// Turn tiling on / off (on: tile now; off: the windows go back where they were before).
 pub fn set_enabled(on: bool) {
     let was = ENABLED.swap(on, Ordering::Relaxed);
+    if on != was {
+        hook_events(on);
+    }
     if on && !was {
         logutil::info("tiling: on");
         retile();
@@ -71,8 +78,27 @@ pub fn set_enabled(on: bool) {
     }
 }
 
-/// Window event hooks (UI thread — its message loop delivers them). Call once.
+/// Window event hooks for the setting at start (UI thread — its message loop delivers them).
 pub fn install() {
+    hook_events(enabled());
+}
+
+/// Hook the window events (`on`) or drop the hooks.
+fn hook_events(on: bool) {
+    let Ok(mut hooks) = HOOKS.lock() else {
+        return;
+    };
+    if !on {
+        for hook in hooks.drain(..) {
+            unsafe {
+                let _ = UnhookWinEvent(HWINEVENTHOOK(hook as *mut core::ffi::c_void));
+            }
+        }
+        return;
+    }
+    if !hooks.is_empty() {
+        return;
+    }
     let hook = |from: u32, to: u32| unsafe {
         SetWinEventHook(
             from,
@@ -84,14 +110,14 @@ pub fn install() {
             WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
         )
     };
-    let ok = [
+    let installed = [
         hook(EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE),
         hook(EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
         hook(EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
         hook(EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND),
-    ]
-    .iter()
-    .all(|h: &HWINEVENTHOOK| !h.is_invalid());
+    ];
+    let ok = installed.iter().all(|h: &HWINEVENTHOOK| !h.is_invalid());
+    hooks.extend(installed.iter().filter(|h| !h.is_invalid()).map(|h| h.0 as isize));
     logutil::info(&format!("tiling: hooks installed={ok}"));
 }
 

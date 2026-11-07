@@ -332,6 +332,41 @@ pub fn list_overflow(skip: &[isize]) -> Vec<TaskEntry> {
     items
 }
 
+// `SwitchToThisWindow` / `EndTask` (user32; not in the windows-rs features used here).
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn SwitchToThisWindow(hwnd: HWND, alt_tab: windows::core::BOOL);
+    fn EndTask(hwnd: HWND, shutdown: windows::core::BOOL, force: windows::core::BOOL) -> windows::core::BOOL;
+}
+
+/// Restore a minimized window. A window of higher integrity (an admin program, Steps
+/// Recorder with uiAccess) refuses `ShowWindow` to LiteShell — UIPI, access denied; the
+/// system's own switch (what Alt+Tab does) still restores it.
+fn restore(hwnd: HWND) {
+    unsafe {
+        if !ShowWindow(hwnd, SW_RESTORE).as_bool() && IsIconic(hwnd).as_bool() {
+            SwitchToThisWindow(hwnd, true.into());
+            logutil::info(&format!("task restore hwnd={} via SwitchToThisWindow (UIPI)", hwnd.0 as isize));
+        }
+    }
+}
+
+/// Alt+Tab's pick: in front, restored if minimized — never minimized, unlike a bar click
+/// (the switcher hiding hands the foreground back to the window it was opened over).
+pub fn switch_to(hwnd_raw: isize) {
+    if hwnd_raw == 0 {
+        return;
+    }
+    let hwnd = HWND(hwnd_raw as *mut std::ffi::c_void);
+    unsafe {
+        if IsIconic(hwnd).as_bool() {
+            restore(hwnd);
+        }
+        let ok = SetForegroundWindow(hwnd).as_bool();
+        logutil::info(&format!("task switch hwnd={hwnd_raw} SetForegroundWindow={ok}"));
+    }
+}
+
 pub fn activate(hwnd_raw: isize, was_foreground_before_click: bool) {
     if hwnd_raw == 0 {
         return;
@@ -345,7 +380,7 @@ pub fn activate(hwnd_raw: isize, was_foreground_before_click: bool) {
         let foreground = foreground_now || was_foreground_before_click;
         match crate::bar_logic::task_click_action(iconic, foreground) {
             crate::bar_logic::TaskClickAction::Restore => {
-                let _ = ShowWindow(hwnd, SW_RESTORE);
+                restore(hwnd);
                 let _ = SetForegroundWindow(hwnd);
                 logutil::info(&format!("task restore hwnd={hwnd_raw}"));
             }
@@ -374,15 +409,23 @@ pub fn close_window(hwnd_raw: isize) {
         return;
     }
     let hwnd = HWND(hwnd_raw as *mut std::ffi::c_void);
-    unsafe {
-        let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+    let posted = unsafe {
+        windows::Win32::UI::WindowsAndMessaging::PostMessageW(
             Some(hwnd),
             windows::Win32::UI::WindowsAndMessaging::WM_CLOSE,
             windows::Win32::Foundation::WPARAM(0),
             windows::Win32::Foundation::LPARAM(0),
-        );
+        )
+        .is_ok()
+    };
+    if posted {
+        logutil::info(&format!("task close hwnd={hwnd_raw}"));
+        return;
     }
-    logutil::info(&format!("task close hwnd={hwnd_raw}"));
+    // UIPI (a window of higher integrity) refuses LiteShell's WM_CLOSE; the system's own
+    // close request — not forced, the program still asks to save — goes through.
+    let ended = unsafe { EndTask(hwnd, false.into(), false.into()) }.as_bool();
+    logutil::info(&format!("task close hwnd={hwnd_raw} via EndTask (UIPI) ok={ended}"));
 }
 
 pub fn open_uri(uri: &str) {
@@ -413,37 +456,19 @@ pub fn open_cmd_pid(file: &str, params: Option<&str>) -> Option<u32> {
     shell_execute("open", &expanded, params, "open cmd", SW_SHOWNORMAL.0, true)
 }
 
-/// Reveal `path` in Explorer (`/select`). For `.lnk`, selects the shortcut itself.
+/// Reveal `path` (its folder, the item selected) — in LiteShell Files, not Explorer's
+/// `/select`. For `.lnk`, the shortcut itself.
 pub fn open_file_location(path: &str) {
     let reveal = expand_env(path);
     if reveal.is_empty() {
         return;
     }
-    let params = format!("/select,\"{reveal}\"");
-    let _ = shell_execute(
-        "open",
-        "explorer.exe",
-        Some(&params),
-        "open file location",
-        SW_SHOWNORMAL.0,
-        false,
-    );
-    crate::desktop::after_thin_explorer_launch();
+    crate::files_host::open(Some(std::path::Path::new(&reveal)));
 }
 
-/// Thin `explorer.exe` folder window (This PC), not the desktop shell.
-/// Prefer LiteShell Files (Win+E); this is for «У Explorer» / `/select` paths.
+/// «Цей ПК» — Files' roots (stage 5: no Explorer window for it).
 pub fn open_explorer_home() {
-    // `/n` = new single-pane window; avoids promoting explorer to Progman when we hold SetShellWindow.
-    let _ = shell_execute(
-        "open",
-        "explorer.exe",
-        Some("/n,shell:MyComputerFolder"),
-        "open explorer",
-        SW_SHOWNORMAL.0,
-        false,
-    );
-    crate::desktop::after_thin_explorer_launch();
+    crate::files_host::open(None);
 }
 
 fn expand_env(raw: &str) -> String {

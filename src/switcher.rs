@@ -3,7 +3,7 @@
 use crate::desks::{self, DESK_COUNT};
 use crate::taskbar::{self, TaskEntry};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct SwitcherEntry {
     pub hwnd: isize,
     pub title: String,
@@ -30,6 +30,15 @@ pub fn entries_current_desk(skip: &[isize]) -> Vec<SwitcherEntry> {
         })
         .map(|t| SwitcherEntry::from(&t))
         .collect()
+}
+
+/// The window Alt+Tab starts from at the head, the rest in their order: the first step
+/// goes to `entries[1]`. Z-order puts every always-on-top window ahead of the foreground
+/// one (Steps Recorder, a pinned player), and the first Alt+Tab picked the window in front.
+pub fn foreground_first(entries: &mut [SwitcherEntry], fg: isize) {
+    if let Some(at) = entries.iter().position(|e| e.hwnd == fg) {
+        entries[..=at].rotate_right(1);
+    }
 }
 
 /// Per-desk window lists for the overview (length = DESK_COUNT). Includes windows that
@@ -156,6 +165,16 @@ mod tests {
         assert_eq!(ids(1), vec![4, 5, 6]);
         assert_eq!(ids(2), vec![2]);
         assert_eq!(ids(3), vec![3]);
+    }
+
+    #[test]
+    fn the_foreground_window_leads() {
+        let entry = |hwnd| SwitcherEntry { hwnd, ..SwitcherEntry::default() };
+        let mut list = vec![entry(1), entry(2), entry(3), entry(4)];
+        foreground_first(&mut list, 3);
+        assert_eq!(list.iter().map(|e| e.hwnd).collect::<Vec<_>>(), [3, 1, 2, 4]);
+        foreground_first(&mut list, 9);
+        assert_eq!(list.iter().map(|e| e.hwnd).collect::<Vec<_>>(), [3, 1, 2, 4]);
     }
 
     #[test]

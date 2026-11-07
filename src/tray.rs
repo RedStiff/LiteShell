@@ -360,10 +360,8 @@ fn refresh_tray_display_icons(icons: &mut [TrayIcon]) {
             continue;
         }
         if !icon.exe.is_empty() {
-            if let Some(rgba) = icons::rgba_from_path(
-                std::path::Path::new(&icon.exe),
-                crate::chrome::BAR_ICON_SIZE as i32,
-            ) {
+            // The exe's icon from the cache (the list is rebuilt on every tray change).
+            if let Some(rgba) = exe_icon_cached(&icon.exe) {
                 icon.rgba = Some(rgba);
             }
         }
@@ -1524,13 +1522,19 @@ fn rgba_from_hicon(icon: HICON) -> Option<Vec<u8>> {
     }
 }
 
-fn upsert_icon(map: &Mutex<HashMap<(isize, u32), TrayIcon>>, icon: TrayIcon) {
-    if let Ok(mut guard) = map.lock() {
-        guard.insert(icon_key(&icon), icon);
+/// `true` when the icon was not there before.
+fn upsert_icon(map: &Mutex<HashMap<(isize, u32), TrayIcon>>, icon: TrayIcon) -> bool {
+    // The bar lists the icons again on this, not on a timer.
+    crate::bar_events::mark(crate::bar_events::TRAY);
+    match map.lock() {
+        Ok(mut guard) => guard.insert(icon_key(&icon), icon).is_none(),
+        Err(_) => false,
     }
 }
 
 fn remove_icon(map: &Mutex<HashMap<(isize, u32), TrayIcon>>, hwnd: isize, uid: u32) {
+    // The bar lists the icons again on this, not on a timer.
+    crate::bar_events::mark(crate::bar_events::TRAY);
     if let Ok(mut guard) = map.lock() {
         guard.remove(&(hwnd, uid));
     }
@@ -2182,6 +2186,12 @@ unsafe extern "system" fn tray_host_wndproc(
                 if cds.dw_data == 0 {
                     return LRESULT(crate::appbar_host::handle(cds.lp_data, cds.cb_data as usize));
                 }
+                // dwData `COPYDATA_PAGE`: another LiteShell process (Files) asks for a page.
+                if cds.dw_data == crate::sysutil::COPYDATA_PAGE && !cds.lp_data.is_null() {
+                    let bytes = unsafe { std::slice::from_raw_parts(cds.lp_data, cds.cb_data as usize) };
+                    let name = String::from_utf8_lossy(bytes).into_owned();
+                    return LRESULT(crate::sysutil::open_page_named(&name) as isize);
+                }
                 // dwData 3 = `Shell_NotifyIconGetRect`: where the program's icon is.
                 if cds.dw_data == 3 && !cds.lp_data.is_null() {
                     let bytes = unsafe { std::slice::from_raw_parts(cds.lp_data, cds.cb_data as usize) };
@@ -2331,10 +2341,12 @@ fn handle_copydata(lparam: LPARAM) {
         // Keep 0 if the wire field is empty — classic callback layout until a real version arrives.
         if let Ok(mut guard) = host_icons().lock() {
             if let Some(prev) = guard.get_mut(&(hwnd, uid)) {
+                if prev.notify_version != notify_version {
+                    logutil::info(&format!(
+                        "tray NIM_SETVERSION hwnd={hwnd:#x} uid={uid} ver={notify_version}"
+                    ));
+                }
                 prev.notify_version = notify_version;
-                logutil::info(&format!(
-                    "tray NIM_SETVERSION hwnd={hwnd:#x} uid={uid} ver={notify_version}"
-                ));
             } else {
                 // SETVERSION before/without cached ADD — remember version via a stub entry.
                 guard.insert(
@@ -2433,7 +2445,7 @@ fn handle_copydata(lparam: LPARAM) {
     };
     remember_notify_target(&icon);
     let balloon = (flags & NIF_INFO != 0).then(|| wire_balloon(nid, &icon)).flatten();
-    upsert_icon(host_icons(), icon);
+    let new = upsert_icon(host_icons(), icon);
     if let (Some(balloon), Some(sink)) = (balloon, BALLOON_SINK.get()) {
         logutil::info(&format!(
             "tray balloon hwnd={:#x} uid={} title={:?} len={}",
@@ -2444,7 +2456,8 @@ fn handle_copydata(lparam: LPARAM) {
         ));
         sink(balloon);
     }
-    if message == NIM_ADD {
+    // Some programs (Intel DSA) add their icon again every minute: only a new one is logged.
+    if message == NIM_ADD && new {
         logutil::info(&format!(
             "tray NIM_ADD hwnd={hwnd:#x} uid={uid} cb={callback} ver={notify_version} tip={}",
             parsed.title_log

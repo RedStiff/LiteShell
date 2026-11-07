@@ -142,6 +142,8 @@ function Test-Progman {
 
 # LiteShell keeps ShellHost.exe suspended (stock Quick Settings off); sihost restarts it fresh.
 Get-Process ShellHost -ErrorAction SilentlyContinue | Stop-Process -Force
+# And the Search / Start / Widgets hosts LiteShell froze as a safety net (stage 5).
+Get-Process SearchHost, StartMenuExperienceHost, Widgets, WidgetService, SearchApp -ErrorAction SilentlyContinue | Stop-Process -Force
 Get-Process explorer -ErrorAction SilentlyContinue | Stop-Process -Force
 Start-Sleep -Milliseconds 800
 

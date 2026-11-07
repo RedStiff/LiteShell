@@ -40,6 +40,14 @@ const WM_ALT_MASK: u32 = WM_USER + 6;
 const WM_REHOOK: u32 = WM_USER + 7;
 /// Host timer: re-install the hook now and then, so it stays first in the chain.
 const REHOOK_TIMER: usize = 1;
+/// Alt+Tab opened by the hot key (the hook not called): watch for the Alt release.
+const ALT_TAB_TIMER: usize = 2;
+const ALT_TAB_POLL_MS: u32 = 25;
+/// Hot key ids of Alt+Tab, Alt+Shift+Tab and of Esc while that switcher is open — after
+/// the ids of `FALLBACK_HOTKEYS`.
+const HOTKEY_ALT_TAB: i32 = 100;
+const HOTKEY_ALT_SHIFT_TAB: i32 = 101;
+const HOTKEY_ALT_TAB_ESC: i32 = 102;
 const REHOOK_MS: u32 = 2_000;
 /// Re-install the hook this often while nothing is held (stays first in the chain).
 const REHOOK_IDLE_MS: u32 = 30_000;
@@ -81,7 +89,9 @@ pub enum HotkeyWake {
     ActivateTask { index: u8, mods: TaskMods },
     TaskNavigate(TaskNav),
     DeskDelta { delta: i32 },
-    AltTabStep { backward: bool },
+    /// `focus`: the switcher takes the foreground (opened by the hot key — the window in
+    /// front hides the keyboard state from LiteShell until it is no longer in front).
+    AltTabStep { backward: bool, focus: bool },
     AltTabCommit,
     AltTabCancel,
     OpenDesksOverview,
@@ -185,12 +195,50 @@ fn register_fallback_hotkeys(host: HWND) {
             taken.push(format!("{vk:#x}{}", if shift { "+shift" } else { "" }));
         }
     }
+    // Alt+Tab too: with an elevated / UIAccess window in front (Task Manager, Steps
+    // Recorder) the hook never sees it and nothing switched. Held Tab repeats.
+    use windows::Win32::UI::Input::KeyboardAndMouse::MOD_ALT;
+    for (id, mods) in [(HOTKEY_ALT_TAB, MOD_ALT), (HOTKEY_ALT_SHIFT_TAB, MOD_ALT | MOD_SHIFT)] {
+        if unsafe { RegisterHotKey(Some(host), id, mods, u32::from(VK_TAB.0)) }.is_err() {
+            taken.push(format!("alt{}+tab", if id == HOTKEY_ALT_SHIFT_TAB { "+shift" } else { "" }));
+        }
+    }
     crate::logutil::info(&format!(
-        "hotkey: {} fallback Win hot key(s) registered; taken by another program: [{}]",
-        FALLBACK_HOTKEYS.len() - taken.len(),
+        "hotkey: {} fallback hot key(s) registered (Win chords, Alt+Tab); taken by another program: [{}]",
+        FALLBACK_HOTKEYS.len() + 2 - taken.len(),
         taken.join(", ")
     ));
 }
+
+/// Alt+Tab from the hot key: step the switcher; the first step starts watching Alt (its
+/// release commits) and takes Esc (cancels) until then.
+fn alt_tab_hotkey(host: HWND, backward: bool) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, HOT_KEY_MODIFIERS};
+    if !ALT_TAB_BY_HOTKEY.swap(true, Ordering::SeqCst) {
+        unsafe {
+            let _ = RegisterHotKey(Some(host), HOTKEY_ALT_TAB_ESC, HOT_KEY_MODIFIERS(0), 0x1B);
+            let _ = windows::Win32::UI::WindowsAndMessaging::SetTimer(Some(host), ALT_TAB_TIMER, ALT_TAB_POLL_MS, None);
+        }
+        crate::logutil::info_async("hotkey fallback Alt+Tab (hook not called: elevated window in front?)".into());
+    }
+    grant_foreground();
+    wake_ui(HotkeyWake::AltTabStep { backward, focus: true });
+}
+
+/// End of a hot-key Alt+Tab: commit (Alt released) or cancel (Esc).
+fn alt_tab_hotkey_end(host: HWND, cmd: HostCmd) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::UnregisterHotKey;
+    if !ALT_TAB_BY_HOTKEY.swap(false, Ordering::SeqCst) {
+        return;
+    }
+    unsafe {
+        let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(Some(host), ALT_TAB_TIMER);
+        let _ = UnregisterHotKey(Some(host), HOTKEY_ALT_TAB_ESC);
+    }
+    apply_host_cmd(&cmd);
+}
+
+static ALT_TAB_BY_HOTKEY: AtomicBool = AtomicBool::new(false);
 
 fn create_message_host() -> Option<HWND> {
     unsafe {
@@ -234,6 +282,19 @@ unsafe extern "system" fn host_wndproc(
 ) -> LRESULT {
     unsafe {
         match msg {
+            windows::Win32::UI::WindowsAndMessaging::WM_HOTKEY
+                if matches!(wparam.0 as i32, HOTKEY_ALT_TAB | HOTKEY_ALT_SHIFT_TAB) =>
+            {
+                alt_tab_hotkey(hwnd, wparam.0 as i32 == HOTKEY_ALT_SHIFT_TAB);
+            }
+            windows::Win32::UI::WindowsAndMessaging::WM_HOTKEY if wparam.0 as i32 == HOTKEY_ALT_TAB_ESC => {
+                alt_tab_hotkey_end(hwnd, HostCmd::AltTabCancel);
+            }
+            windows::Win32::UI::WindowsAndMessaging::WM_TIMER if wparam.0 == ALT_TAB_TIMER => {
+                if !os_alt_down() {
+                    alt_tab_hotkey_end(hwnd, HostCmd::AltTabCommit);
+                }
+            }
             windows::Win32::UI::WindowsAndMessaging::WM_HOTKEY => {
                 if let Some(&(_, vk, cmd)) = FALLBACK_HOTKEYS.get(wparam.0.wrapping_sub(1)) {
                     crate::logutil::info_async(format!(
@@ -532,6 +593,7 @@ fn apply_host_cmd(cmd: &HostCmd) {
             grant_foreground();
             wake_ui(HotkeyWake::AltTabStep {
                 backward: *backward,
+                focus: false,
             });
         }
         HostCmd::AltMenuMask => post_host(WM_ALT_MASK, 0, 0),

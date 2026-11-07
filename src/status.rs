@@ -815,6 +815,46 @@ fn radio_phys(handle: HANDLE, guid: &GUID) -> Vec<WLAN_PHY_RADIO_STATE> {
     }
 }
 
+/// Wi-Fi connect / disconnect / radio / adapter changes mark `bar_events::STATUS` — the
+/// bar re-reads the Wi-Fi chip on them instead of polling WLAN every few seconds. The
+/// handle stays open for the process (the callback runs on a WLAN service thread).
+pub fn watch_wifi() {
+    use windows::Win32::NetworkManagement::WiFi::{
+        WlanRegisterNotification, WLAN_NOTIFICATION_SOURCE_ACM, WLAN_NOTIFICATION_SOURCE_MSM,
+    };
+    unsafe {
+        let mut version = 0u32;
+        let mut handle = HANDLE::default();
+        if WlanOpenHandle(2, None, &mut version, &mut handle) != 0 {
+            // No WLAN service (no Wi-Fi adapter): nothing to watch.
+            return;
+        }
+        let sources = WLAN_NOTIFICATION_SOURCE_ACM | WLAN_NOTIFICATION_SOURCE_MSM;
+        let code = WlanRegisterNotification(handle, sources, true, Some(wlan_changed), None, None, None);
+        if code != 0 {
+            logutil::info(&wlan_status_text(code, "WlanRegisterNotification"));
+            let _ = WlanCloseHandle(handle, None);
+        }
+    }
+}
+
+unsafe extern "system" fn wlan_changed(
+    data: *mut windows::Win32::NetworkManagement::WiFi::L2_NOTIFICATION_DATA,
+    _context: *mut core::ffi::c_void,
+) {
+    use windows::Win32::NetworkManagement::WiFi::{wlan_notification_msm_signal_quality_change, WLAN_NOTIFICATION_SOURCE_MSM};
+    let Some(data) = (unsafe { data.as_ref() }) else {
+        return;
+    };
+    // Signal quality moves every few seconds; the bar shows no strength.
+    if data.NotificationSource == WLAN_NOTIFICATION_SOURCE_MSM
+        && data.NotificationCode == wlan_notification_msm_signal_quality_change.0 as u32
+    {
+        return;
+    }
+    crate::bar_events::mark(crate::bar_events::STATUS);
+}
+
 fn open_wlan_interfaces() -> Result<(HANDLE, Vec<WLAN_INTERFACE_INFO>), String> {
     unsafe {
         let mut version = 0u32;

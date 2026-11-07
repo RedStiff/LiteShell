@@ -136,6 +136,12 @@ pub fn rgba_from_path(path: &Path, px: i32) -> Option<Vec<u8>> {
         })
 }
 
+/// A Windows icon by location (`%SystemRoot%\System32\ncpa.cpl`, index; a negative index is
+/// a resource id) as RGBA `px`×`px`.
+pub fn rgba_from_system_icon(file: &str, index: i32, px: i32) -> Option<Vec<u8>> {
+    rgba_from_icon_location(&expand_env_strings(file), index, px).filter(|p| pixels_visible(p))
+}
+
 pub fn pixels_visible(rgba: &[u8]) -> bool {
     rgba.chunks_exact(4)
         .any(|px| px[3] > 8 && (px[0] > 4 || px[1] > 4 || px[2] > 4))
@@ -613,3 +619,4 @@ mod tests {
         }
     }
 }
+

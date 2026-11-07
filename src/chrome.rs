@@ -341,6 +341,10 @@ pub fn row_rounding() -> CornerRadius {
     CornerRadius::same(RADIUS_ROW)
 }
 
+pub fn separator() -> Color32 {
+    tokens().separator
+}
+
 pub fn separator_stroke() -> Stroke {
     Stroke::new(1.0_f32, tokens().separator)
 }

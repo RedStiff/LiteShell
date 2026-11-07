@@ -26,6 +26,8 @@ pub struct FileEntry {
     pub modified: Option<std::time::SystemTime>,
     /// When it was made (the «Створено» column; `None` where it is not read).
     pub created: Option<std::time::SystemTime>,
+    /// A Recycle Bin item: the folder it was deleted from (`modified` is then when).
+    pub origin: Option<String>,
 }
 
 /// «Цей ПК» — what the browser opens with (Win+E): the drives (the known folders are the
@@ -40,7 +42,7 @@ pub fn roots() -> Vec<FileEntry> {
             is_dir: true,
             ejectable: false,
             size: None,
-            modified: None, created: None,
+            modified: None, created: None, origin: None,
         });
     }
     // Otherwise this list is LiteShell's «Цей ПК»: drives first — USB ones with «Вилучити» (the tray's Safely Remove is
@@ -52,11 +54,11 @@ pub fn roots() -> Vec<FileEntry> {
             is_dir: true,
             ejectable: drive.ejectable,
             size: None,
-            modified: None, created: None,
+            modified: None, created: None, origin: None,
         });
     }
     for (root, name) in network_drives() {
-        out.push(FileEntry { name, path: root, is_dir: true, ejectable: false, size: None, modified: None , created: None});
+        out.push(FileEntry { name, path: root, is_dir: true, ejectable: false, size: None, modified: None , created: None, origin: None });
     }
     out
 }
@@ -140,7 +142,7 @@ pub fn server_shares(server: &str) -> Result<Vec<FileEntry>, String> {
             ejectable: false,
             size: None,
             modified: None,
-            created: None,
+            created: None, origin: None,
         })
         .collect())
 }
@@ -187,7 +189,7 @@ fn push_known(out: &mut Vec<FileEntry>, name: &str, id: &windows::core::GUID) {
             is_dir: true,
             ejectable: false,
             size: None,
-            modified: None, created: None,
+            modified: None, created: None, origin: None,
         });
     }
 }
@@ -225,6 +227,7 @@ pub fn list_dir_with(path: &Path, show_hidden: bool) -> Result<Vec<FileEntry>, S
             ejectable: false,
             size: meta.as_ref().filter(|_| !is_dir).map(|m| m.len()),
             created: meta.as_ref().and_then(|m| m.created().ok()),
+            origin: None,
             modified: meta.and_then(|m| m.modified().ok()),
         });
     }
@@ -429,6 +432,11 @@ pub fn open_at(folder: PathBuf) {
 
 pub fn open_path(path: &Path) {
     let s = path.to_string_lossy();
+    // The Recycle Bin is a place in Files (`recycle`), not an Explorer window.
+    if crate::recycle::is_bin(path) {
+        open_at(path.to_path_buf());
+        return;
+    }
     if s.eq_ignore_ascii_case("shell:MyComputerFolder") {
         if own_folder_windows() {
             open_at(PathBuf::new());
@@ -443,22 +451,6 @@ pub fn open_path(path: &Path) {
     taskbar::shell_execute_open(&s);
 }
 
-pub fn open_in_explorer(path: &Path) {
-    crate::explorer_takeover::allow_next();
-    let s = path.to_string_lossy();
-    if s.eq_ignore_ascii_case("shell:MyComputerFolder") {
-        taskbar::open_explorer_home();
-        return;
-    }
-    if path.is_dir() {
-        // Folder window only — `/n` keeps Progman from replacing LiteShell (C4.2).
-        taskbar::open_cmd("explorer.exe", &format!("/n,\"{}\"", path.display()));
-    } else {
-        taskbar::open_file_location(&path.to_string_lossy());
-    }
-    crate::desktop::after_thin_explorer_launch();
-}
-
 pub fn is_shell_namespace(path: &Path) -> bool {
     let s = path.to_string_lossy();
     s.eq_ignore_ascii_case("shell:MyComputerFolder")
@@ -467,6 +459,17 @@ pub fn is_shell_namespace(path: &Path) -> bool {
 
 /// Path segments for the Files breadcrumb trail (drive/root → leaf).
 pub fn breadcrumbs(cwd: &Path) -> Vec<FileEntry> {
+    // The bin has no parent folders: one crumb, its name.
+    if crate::recycle::is_bin(cwd) {
+        return vec![FileEntry {
+            name: display_name(cwd),
+            path: cwd.to_path_buf(),
+            is_dir: true,
+            ejectable: false,
+            size: None,
+            modified: None, created: None, origin: None,
+        }];
+    }
     let mut chain = Vec::new();
     let mut cur = Some(cwd.to_path_buf());
     while let Some(path) = cur {
@@ -482,7 +485,7 @@ pub fn breadcrumbs(cwd: &Path) -> Vec<FileEntry> {
             is_dir: true,
             ejectable: false,
             size: None,
-            modified: None, created: None,
+            modified: None, created: None, origin: None,
         });
         cur = path.parent().map(|p| p.to_path_buf());
         if path.parent() == Some(path.as_path()) {
@@ -635,6 +638,9 @@ pub fn set_quick_access(list: &[PathBuf]) {
 
 /// A folder's name for the side panel: its last part, or the drive (`C:\`).
 pub fn display_name(path: &Path) -> String {
+    if crate::recycle::is_bin(path) {
+        return loc::t("Кошик", "Recycle Bin").to_string();
+    }
     static NAMES: std::sync::Mutex<Vec<(PathBuf, String)>> = std::sync::Mutex::new(Vec::new());
     if let Some(name) = NAMES
         .lock()
@@ -1482,7 +1488,7 @@ mod ops_tests {
             is_dir,
             ejectable: false,
             size: None,
-            modified: None, created: None,
+            modified: None, created: None, origin: None,
         }
     }
 
@@ -1564,7 +1570,7 @@ mod tests {
         assert_eq!(server_of_share(Path::new(r"\\nas\media\")), Some(PathBuf::from(r"\\nas")));
         assert_eq!(server_of_share(Path::new(r"\\nas\media\films")), None);
         assert_eq!(server_of_share(Path::new(r"C:\media")), None);
-        let lnk = FileEntry { name: "Звіт.docx.lnk".into(), path: PathBuf::new(), is_dir: false, ejectable: false, size: None, modified: None , created: None};
+        let lnk = FileEntry { name: "Звіт.docx.lnk".into(), path: PathBuf::new(), is_dir: false, ejectable: false, size: None, modified: None , created: None, origin: None };
         assert_eq!(shown_name(&lnk, true), "Звіт.docx");
     }
 
@@ -1587,7 +1593,7 @@ mod tests {
             ejectable: false,
             size: Some(size),
             modified: None,
-            created: None,
+            created: None, origin: None,
         };
         let big = parse_query("тип:pdf розмір:>1мб");
         assert!(big.matches(&file("Звіт.PDF", 2 << 20), None));
@@ -1615,7 +1621,7 @@ mod tests {
             ejectable: false,
             size: None,
             modified: None,
-            created: None,
+            created: None, origin: None,
         };
         let mut rows = vec![file("b.txt", false), file("a.pdf", false), file("dir", true), file("c.txt", false)];
         group_entries(&mut rows, GroupBy::Kind);
@@ -1684,3 +1690,4 @@ mod tests {
         assert_eq!(crumbs.last().map(|c| c.path.as_path()), Some(dir.as_path()));
     }
 }
+

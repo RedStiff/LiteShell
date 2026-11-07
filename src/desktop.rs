@@ -61,7 +61,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_COMMAND, WM_DESTROY, WM_DISPLAYCHANGE, WM_DROPFILES,
     WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
     WM_APP, WM_CLIPBOARDUPDATE, WM_CONTEXTMENU, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP,
-    WM_CHAR, WM_CLOSE, WM_DEVICECHANGE, WM_SETTINGCHANGE, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSW,
+    WM_CHAR, WM_CLOSE, WM_DEVICECHANGE, WM_POWERBROADCAST, WM_SETTINGCHANGE, WM_SYSKEYDOWN, WM_TIMECHANGE, WM_TIMER, WNDCLASSW,
     WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
@@ -886,7 +886,7 @@ pub fn sync() {
 
 /// `%LOCALAPPDATA%\LiteShell\panic.flag` → same path as Settings panic. Written by the
 /// tray agent's «Повернути Explorer» (and the C1.1 test hook).
-fn poll_panic_flag() {
+pub fn poll_panic_flag() {
     let panic_flag = crate::logutil::app_dir().join(crate::shell_swap::RESTORE_FLAG_FILE);
     if panic_flag.is_file() {
         let _ = std::fs::remove_file(&panic_flag);
@@ -896,6 +896,33 @@ fn poll_panic_flag() {
             std::process::exit(code);
         }
     }
+}
+
+/// panic.flag is acted on when it is written, not at the next housekeeping minute: a thread
+/// sleeps on the app folder's file-name changes and wakes the UI (`bar_events::PANIC`).
+pub fn watch_panic_flag() {
+    use windows::Win32::Storage::FileSystem::{FindFirstChangeNotificationW, FindNextChangeNotification, FILE_NOTIFY_CHANGE_FILE_NAME};
+    use windows::Win32::System::Threading::{WaitForSingleObject, INFINITE};
+    let dir = crate::logutil::app_dir();
+    let _ = std::thread::Builder::new().name("liteshell-panic-watch".into()).spawn(move || unsafe {
+        let wide: Vec<u16> = dir.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        let Ok(change) = FindFirstChangeNotificationW(PCWSTR(wide.as_ptr()), false, FILE_NOTIFY_CHANGE_FILE_NAME) else {
+            logutil::info("desktop: panic.flag watch unavailable — housekeeping checks it");
+            return;
+        };
+        loop {
+            if WaitForSingleObject(change, INFINITE).0 != 0 {
+                return;
+            }
+            let flag = dir.join(crate::shell_swap::RESTORE_FLAG_FILE);
+            if flag.is_file() {
+                crate::bar_events::mark(crate::bar_events::PANIC);
+            }
+            if FindNextChangeNotification(change).is_err() {
+                return;
+            }
+        }
+    });
 }
 
 /// Light steady-state tick from the UI loop (seconds apart). `sync` runs only on
@@ -1014,6 +1041,8 @@ fn on_shell_notify(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) {
             let _ = SHChangeNotification_Unlock(lock);
         }
     }
+    // The bar's bin chip counts again on this, not on a timer.
+    crate::sysstat::poke_recycle();
     arm_live_refresh(hwnd);
 }
 
@@ -2777,7 +2806,19 @@ unsafe extern "system" fn desktop_wndproc(
         WM_CLOSE => LRESULT(0),
         WM_DEVICECHANGE => {
             on_device_change(wparam, lparam);
+            // A Bluetooth radio / adapter came or went: the bar's status chips.
+            crate::bar_events::mark(crate::bar_events::STATUS);
             LRESULT(1)
+        }
+        // Power source, battery level, resume: the battery chip, and the clock after sleep.
+        WM_POWERBROADCAST => {
+            crate::bar_events::mark(crate::bar_events::STATUS | crate::bar_events::TASKS);
+            LRESULT(1)
+        }
+        // The clock was set / the time zone changed: the clock face.
+        WM_TIMECHANGE => {
+            crate::bar_events::mark(crate::bar_events::TASKS);
+            LRESULT(0)
         }
         WM_SYSKEYDOWN if wparam.0 == VK_RETURN.0 as usize && alt_held() => {
             // Alt+Enter — Properties of the focused filesystem icon.
@@ -2852,6 +2893,11 @@ unsafe extern "system" fn desktop_wndproc(
             }
             // F3.1: a metrics broadcast may have reset `ARW_HIDE` — not throttled.
             reassert_minimized_hidden();
+            // A new wallpaper: its accent (measured off-thread, `wallpaper_accent`).
+            const SPI_SETDESKWALLPAPER: usize = 0x0014;
+            if wparam.0 == SPI_SETDESKWALLPAPER {
+                crate::bar_events::mark(crate::bar_events::WALLPAPER);
+            }
             if allow {
                 reload_metrics();
                 update_work_client(hwnd);
@@ -3221,7 +3267,12 @@ fn primary_selected(guard: &DesktopState) -> Option<PathBuf> {
 
 fn show_selection_properties() {
     let target = state().lock().ok().and_then(|guard| primary_selected(&guard));
-    if let Some(path) = target.filter(|p| !is_shell_namespace_path(p)) {
+    // A file / folder — or «Цей комп'ютер» / «Мережа», whose Properties are LiteShell pages.
+    let own = |p: &Path| {
+        let s = p.to_string_lossy();
+        s.eq_ignore_ascii_case(SHELL_THIS_PC) || s.eq_ignore_ascii_case(SHELL_NETWORK)
+    };
+    if let Some(path) = target.filter(|p| !is_shell_namespace_path(p) || own(p)) {
         logutil::info(&format!("desktop B3: properties {}", path.display()));
         crate::shell_ops::show_properties(&path);
     }
@@ -4067,12 +4118,18 @@ fn paint(hwnd: HWND) {
                 paint_background(cache.wall.dc, &rc);
                 cache.wall_gen = wall_gen;
             }
-            let _ = BitBlt(cache.back.dc, 0, 0, cw, ch, Some(cache.wall.dc), 0, 0, SRCCOPY);
-            paint_items(cache.back.dc);
+            // Only the invalidated part is composed again: the widget's once-a-second tick
+            // redrew the whole virtual screen (wallpaper copy + every icon) for a few
+            // characters. The rest of the back buffer is never shown until it is invalid.
+            let dirty = ps.rcPaint;
+            let (dw, dh) = (dirty.right - dirty.left, dirty.bottom - dirty.top);
+            let _ = BitBlt(cache.back.dc, dirty.left, dirty.top, dw, dh, Some(cache.wall.dc), dirty.left, dirty.top, SRCCOPY);
+            let _ = windows::Win32::Graphics::Gdi::IntersectClipRect(cache.back.dc, dirty.left, dirty.top, dirty.right, dirty.bottom);
+            paint_items(cache.back.dc, Some(dirty));
             if show_widgets {
                 paint_widget(cache.back.dc);
             }
-            let dirty = ps.rcPaint;
+            let _ = windows::Win32::Graphics::Gdi::SelectClipRgn(cache.back.dc, None);
             let _ = BitBlt(
                 hdc,
                 dirty.left,
@@ -4089,7 +4146,7 @@ fn paint(hwnd: HWND) {
         if !buffered {
             // No memory surface (GDI out of resources) — paint straight to the window.
             paint_background(hdc, &rc);
-            paint_items(hdc);
+            paint_items(hdc, None);
             if show_widgets {
                 paint_widget(hdc);
             }
@@ -4116,7 +4173,9 @@ fn paint_background(hdc: HDC, rc: &RECT) {
     }
 }
 
-fn paint_items(hdc: HDC) {
+/// The icons, only those near `dirty` (when given): a label can run past its cell, so a
+/// cell's height of margin around it.
+fn paint_items(hdc: HDC, dirty: Option<RECT>) {
     unsafe {
         let _ = SetBkMode(hdc, TRANSPARENT);
 
@@ -4140,6 +4199,16 @@ fn paint_items(hdc: HDC) {
             let items: Vec<DesktopItem> = guard.items.clone();
             for item in &items {
                 let (cx, cy) = item_position(&guard, item);
+                if let Some(d) = dirty {
+                    let pad = metrics.cell_h;
+                    let off = cx + metrics.cell_w + pad < d.left
+                        || cx - pad > d.right
+                        || cy + metrics.cell_h + pad < d.top
+                        || cy - pad > d.bottom;
+                    if off {
+                        continue;
+                    }
+                }
                 let is_sel = selected.contains(&item.path);
                 if is_sel {
                     draw_selection(hdc, cx, cy, &metrics, accent);
@@ -4598,6 +4667,7 @@ const POWER_RESTART: usize = 2;
 const POWER_SLEEP: usize = 3;
 const POWER_SIGN_OUT: usize = 4;
 const POWER_LOCK: usize = 5;
+const POWER_HIBERNATE: usize = 6;
 
 /// Alt+F4 on the desktop — Explorer's «Завершення роботи Windows»: the power choices as a
 /// menu in the middle of the bar monitor's work area.
@@ -4606,12 +4676,21 @@ fn show_power_menu(hwnd: HWND) {
     let Ok(menu) = (unsafe { CreatePopupMenu() }) else {
         return;
     };
+    // Sleep / Hibernate / Lock as the shutdown settings show them («Електроживлення»).
+    let (sleep, hibernate, lock) = crate::power_page::menu_items();
     append_menu_loc(menu, MF_STRING | MF_DEFAULT, POWER_SHUTDOWN, "Завершити роботу", "Shut down");
     append_menu_loc(menu, MF_STRING, POWER_RESTART, "Перезавантажити", "Restart");
-    append_menu_loc(menu, MF_STRING, POWER_SLEEP, "Сон", "Sleep");
+    if sleep {
+        append_menu_loc(menu, MF_STRING, POWER_SLEEP, "Сон", "Sleep");
+    }
+    if hibernate {
+        append_menu_loc(menu, MF_STRING, POWER_HIBERNATE, "Гібернація", "Hibernate");
+    }
     append_menu_loc(menu, MF_SEPARATOR, 0, "", "");
     append_menu_loc(menu, MF_STRING, POWER_SIGN_OUT, "Вийти", "Sign out");
-    append_menu_loc(menu, MF_STRING, POWER_LOCK, "Заблокувати", "Lock");
+    if lock {
+        append_menu_loc(menu, MF_STRING, POWER_LOCK, "Заблокувати", "Lock");
+    }
     let mut work = RECT::default();
     unsafe {
         let _ = SystemParametersInfoW(
@@ -4631,13 +4710,12 @@ fn show_power_menu(hwnd: HWND) {
     }
     logutil::info(&format!("desktop B3: Alt+F4 power menu → {cmd}"));
     match cmd {
-        POWER_SHUTDOWN => taskbar::open_cmd("shutdown.exe", "/s /t 0"),
+        POWER_SHUTDOWN => crate::power_page::shutdown(),
+        POWER_HIBERNATE => crate::power_page::hibernate(),
         POWER_RESTART => taskbar::open_cmd("shutdown.exe", "/r /t 0"),
         POWER_SIGN_OUT => taskbar::open_cmd("shutdown.exe", "/l"),
         POWER_LOCK => taskbar::open_cmd("rundll32.exe", "user32.dll,LockWorkStation"),
-        POWER_SLEEP => unsafe {
-            let _ = windows::Win32::System::Power::SetSuspendState(false, false, false);
-        },
+        POWER_SLEEP => crate::power_page::sleep(),
         _ => {}
     }
 }
@@ -4767,6 +4845,18 @@ fn show_context_menu(
         });
         if folder_like && crate::files::own_folder_windows() {
             reroute.extend(reroute_folder_open(&labels));
+        }
+        // «Цей комп'ютер» / «Мережа»: the shell's Properties asks Explorer (nothing opens in
+        // sole-shell) — LiteShell's «Система» / «Мережеві підключення» instead.
+        let own_properties = hit.is_some_and(|item| {
+            let p = item.path.to_string_lossy();
+            // The bin's own sheet is Windows' too: LiteShell's «Кошик» page has its settings.
+            p.eq_ignore_ascii_case(SHELL_THIS_PC) || p.eq_ignore_ascii_case(SHELL_NETWORK) || p.eq_ignore_ascii_case(SHELL_RECYCLE_BIN)
+        });
+        if own_properties {
+            if let Some(label) = labels.iter().find(|l| l.id != u32::MAX && (l.text == "властивості" || l.text == "properties")) {
+                reroute.push((label.id, CMD_PROPERTIES));
+            }
         }
         // One file (not a folder, program or namespace icon): LiteShell's picker.
         let open_with_target = match (hit, shell_items.as_slice()) {
@@ -5529,7 +5619,9 @@ fn same_dir(a: &Path, b: &Path) -> bool {
 }
 
 /// `SHFileOperationW` copy / move of `sources` into `root`; true when it succeeded and
-/// nothing was aborted.
+/// nothing was aborted or skipped. A name already taken there is asked about first
+/// (LiteShell's «Replace / Keep both / Skip», `file_conflict`); the planned items then go
+/// in one operation with their exact destinations.
 fn transfer_onto_desktop(
     sources: &[PathBuf],
     root: &Path,
@@ -5538,21 +5630,49 @@ fn transfer_onto_desktop(
 ) -> bool {
     use windows::core::BOOL;
     use windows::Win32::UI::Shell::{
-        SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMMKDIR, FOF_RENAMEONCOLLISION,
-        SHFILEOPSTRUCTW,
+        SHFileOperationW, FO_MOVE, FOF_ALLOWUNDO, FOF_MULTIDESTFILES, FOF_NOCONFIRMATION,
+        FOF_NOCONFIRMMKDIR, SHFILEOPSTRUCTW,
     };
     if sources.is_empty() {
         return false;
     }
-    let root = root.to_path_buf();
-    let mut from = shell_path_list(sources);
-    let mut to = shell_path_list(std::slice::from_ref(&root));
+    // The Files host has no desktop window: the prompt goes over the window pasted into.
+    let owner = hwnd()
+        .or_else(|| Some(unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow() }))
+        .filter(|h| !h.0.is_null());
+    let mut asked = false;
+    let plan = crate::file_conflict::plan(sources, root, &mut |conflict| {
+        asked = true;
+        ask_conflict(owner, conflict)
+    });
+    let Some(plan) = plan else {
+        logutil::info(&format!("desktop B3: {via} → {} cancelled at a name collision", root.display()));
+        return false;
+    };
+    let skipped = asked && plan.pairs.len() < sources.len();
+    if plan.pairs.is_empty() {
+        logutil::info(&format!("desktop B3: {via} → {} — everything skipped", root.display()));
+        return false;
+    }
+    if !plan.recycle.is_empty() {
+        delete_items(owner.unwrap_or_default(), &plan.recycle, false, false);
+        if plan.recycle.iter().any(|p| p.exists()) {
+            logutil::info("desktop B3: replace — the old item did not go; transfer stopped");
+            refresh_content(true);
+            return false;
+        }
+    }
+    let (froms, tos): (Vec<PathBuf>, Vec<PathBuf>) = plan.pairs.iter().cloned().unzip();
+    let mut from = shell_path_list(&froms);
+    let mut to = shell_path_list(&tos);
     let mut op = SHFILEOPSTRUCTW {
-        hwnd: hwnd().unwrap_or_default(),
+        hwnd: owner.unwrap_or_default(),
         wFunc: func,
         pFrom: PCWSTR(from.as_mut_ptr()),
         pTo: PCWSTR(to.as_mut_ptr()),
-        fFlags: FOF_RENAMEONCOLLISION.0 as u16
+        // Every collision is answered already: an overwrite here is one asked for.
+        fFlags: FOF_MULTIDESTFILES.0 as u16
+            | FOF_NOCONFIRMATION.0 as u16
             | FOF_ALLOWUNDO.0 as u16
             | FOF_NOCONFIRMMKDIR.0 as u16,
         fAnyOperationsAborted: BOOL(0),
@@ -5560,15 +5680,91 @@ fn transfer_onto_desktop(
         lpszProgressTitle: PCWSTR::null(),
     };
     let result = unsafe { SHFileOperationW(&mut op) };
+    let ok = result == 0 && !op.fAnyOperationsAborted.as_bool();
+    // A move merged item by item leaves the source folders behind, empty.
+    if ok && func == FO_MOVE {
+        for dir in plan.merged.iter().rev() {
+            let _ = std::fs::remove_dir(dir);
+        }
+    }
     logutil::info(&format!(
-        "desktop B3: {via} {} item(s) → {} code={result} aborted={}",
+        "desktop B3: {via} {} item(s) → {} pairs={} recycled={} merged={} code={result} aborted={}",
         sources.len(),
         root.display(),
+        plan.pairs.len(),
+        plan.recycle.len(),
+        plan.merged.len(),
         op.fAnyOperationsAborted.as_bool()
     ));
     // A cancelled / failed batch may still have copied some of the items.
     refresh_content(true);
-    result == 0 && !op.fAnyOperationsAborted.as_bool()
+    ok && !skipped
+}
+
+/// LiteShell's «the name is taken» window for one collision of a paste / drop.
+fn ask_conflict(owner: Option<HWND>, conflict: &crate::file_conflict::Conflict) -> crate::file_conflict::Answer {
+    use crate::file_conflict::{Answer, Choice};
+    let name = |p: &Path| {
+        crate::shell_ops::elide_name(&p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())
+    };
+    let folder = conflict.dst.parent().map(name).unwrap_or_default();
+    let item = name(conflict.dst);
+    let about = |p: &Path| {
+        let meta = std::fs::metadata(p).ok();
+        let when = meta.as_ref().and_then(|m| m.modified().ok()).map(crate::files::time_label).unwrap_or_default();
+        match meta {
+            Some(m) if m.is_file() => format!("{}, {when}", crate::files::size_label(m.len())),
+            _ => when,
+        }
+    };
+    let dst_dir = conflict.dst.is_dir();
+    let message = if conflict.folders {
+        loc::owned(
+            format!("У «{folder}» уже є тека «{item}».\n\nНаявна: {}\nНова: {}", about(conflict.dst), about(conflict.src)),
+            format!("'{folder}' already has a folder '{item}'.\n\nExisting: {}\nNew: {}", about(conflict.dst), about(conflict.src)),
+        )
+    } else {
+        let what = if dst_dir { loc::t("тека", "a folder") } else { loc::t("файл", "a file") };
+        loc::owned(
+            format!("У «{folder}» уже є {what} «{item}».\n\nНаявний: {}\nНовий: {}", about(conflict.dst), about(conflict.src)),
+            format!("'{folder}' already has {what} '{item}'.\n\nExisting: {}\nNew: {}", about(conflict.dst), about(conflict.src)),
+        )
+    };
+    let (choices, labels): (Vec<Choice>, Vec<&str>) = if conflict.folders {
+        [
+            (Choice::Merge, loc::t("Об'єднати теки", "Merge the folders")),
+            (Choice::Replace, loc::t("Замінити повністю (стара — в Кошик)", "Replace entirely (old one to the Recycle Bin)")),
+            (Choice::KeepBoth, loc::t("Зберегти обидві", "Keep both")),
+            (Choice::Skip, loc::t("Пропустити", "Skip")),
+        ]
+        .into_iter()
+        .unzip()
+    } else {
+        let replace = if dst_dir || conflict.src.is_dir() {
+            loc::t("Замінити (наявне — в Кошик)", "Replace (the existing one to the Recycle Bin)")
+        } else {
+            loc::t("Замінити", "Replace")
+        };
+        [
+            (Choice::Replace, replace),
+            (Choice::KeepBoth, loc::t("Зберегти обидва", "Keep both")),
+            (Choice::Skip, loc::t("Пропустити", "Skip")),
+        ]
+        .into_iter()
+        .unzip()
+    };
+    let mut buttons = labels;
+    buttons.push(loc::t("Скасувати", "Cancel"));
+    let all = if conflict.folders {
+        loc::t("Так само для решти тек", "The same for the other folders")
+    } else {
+        loc::t("Так само для решти файлів", "The same for the other files")
+    };
+    let title = loc::t("Таке ім'я вже є", "The name is taken");
+    match crate::shell_ops::choose_owned(owner, &message, title, &buttons, Some(all)) {
+        Some((i, all)) if i < choices.len() => Answer::Pick { choice: choices[i], all },
+        _ => Answer::Cancel,
+    }
 }
 
 /// One entry of a clipboard `FILEGROUPDESCRIPTORW`.
@@ -5895,6 +6091,10 @@ fn open_item(item: &DesktopItem) {
         }
         return;
     }
+    if path.eq_ignore_ascii_case(SHELL_RECYCLE_BIN) {
+        crate::files::open_path(&item.path);
+        return;
+    }
     if path.eq_ignore_ascii_case(SHELL_USER_FILES) {
         // The profile folder itself — a real path every folder opener understands.
         if let Some(home) = std::env::var_os("USERPROFILE") {
@@ -5920,6 +6120,8 @@ pub(crate) fn delete_items(owner: HWND, paths: &[PathBuf], permanent: bool, conf
     if paths.is_empty() {
         return;
     }
+    // The bin's «Показувати підтвердження видалення» (Windows' own switch, the bin's properties).
+    let confirm = confirm && crate::recycle::confirm_recycle();
     let prompt = if paths.len() == 1 {
         let name = crate::shell_ops::elide_name(
             &paths[0]

@@ -1,7 +1,8 @@
 //! Accent from the wallpaper (Seelen-style dynamic accent, native): the wallpaper's dominant
 //! vivid colour, tuned to read as LiteShell's selection / bar edge / window border accent.
-//! Decoding a 4K wallpaper takes tens of ms, so it runs on a thread of its own; the UI polls
-//! `poll` on its tick and repaints when a new colour is ready. `Settings::edge_accent_rgb`
+//! Decoding a 4K wallpaper takes tens of ms, so it runs on a thread of its own; the UI calls
+//! `poll` on a wallpaper change (and its housekeeping minute) and repaints when a new colour
+//! is ready (`bar_events::WALLPAPER`). `Settings::edge_accent_rgb`
 //! (the user's own pick) is never overwritten — `effective` chooses between the two.
 
 use std::path::PathBuf;
@@ -83,6 +84,8 @@ fn measure(path: PathBuf) {
             state.fresh = true;
         }
     }
+    // The UI applies it now, not at its next check.
+    crate::bar_events::mark(crate::bar_events::WALLPAPER);
 }
 
 /// The dominant vivid hue of RGBA pixels, as an accent: 36 hue bins weighted by saturation ×

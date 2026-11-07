@@ -1,6 +1,8 @@
-//! Numbers for the bar's «Система» and «Кошик» modules: CPU and memory once a second, the
-//! Recycle Bin's item count every few seconds. One worker, asleep (one check a second) while
-//! neither module is on the bar; it wakes the UI only when a number it shows changes.
+//! Numbers for the bar's «Система» and «Кошик» modules: CPU and memory once a second while
+//! that chip is shown, the Recycle Bin's item count when the bin changes (the desktop's shell
+//! notification pokes the worker; a minute's check as a safety net). One worker, asleep on a
+//! condition variable while neither module is on the bar; it wakes the UI only when a number
+//! it shows changes.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -15,8 +17,9 @@ use windows::Win32::UI::Shell::{SHQueryRecycleBinW, SHQUERYRBINFO};
 use crate::logutil;
 
 const TICK: Duration = Duration::from_millis(1000);
-/// The bin is queried every this many ticks (`SHQueryRecycleBinW` walks every drive's bin).
-const RECYCLE_EVERY: u32 = 3;
+/// The bin's safety-net check without a notification (`SHQueryRecycleBinW` walks every
+/// drive's bin).
+const RECYCLE_SAFETY: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Stats {
@@ -41,6 +44,36 @@ static STATS: Mutex<Stats> = Mutex::new(Stats {
 });
 static WANT_SYSTEM: AtomicBool = AtomicBool::new(false);
 static WANT_RECYCLE: AtomicBool = AtomicBool::new(false);
+/// «Look again»: the modules changed, or the bin did (`poke_recycle`).
+static WAKE: (Mutex<bool>, std::sync::Condvar) = (Mutex::new(false), std::sync::Condvar::new());
+static RECYCLE_DIRTY: AtomicBool = AtomicBool::new(true);
+
+fn wake() {
+    let (lock, cvar) = &WAKE;
+    *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+    cvar.notify_one();
+}
+
+/// The Recycle Bin (or the desktop) changed: count the bin again.
+pub fn poke_recycle() {
+    if WANT_RECYCLE.load(Ordering::Relaxed) {
+        RECYCLE_DIRTY.store(true, Ordering::Relaxed);
+        wake();
+    }
+}
+
+/// Sleep up to `limit` (`None` = until woken).
+fn sleep_until_woken(limit: Option<Duration>) {
+    let (lock, cvar) = &WAKE;
+    let mut woken = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if !*woken {
+        woken = match limit {
+            Some(d) => cvar.wait_timeout(woken, d).map(|(g, _)| g).unwrap_or_else(|e| e.into_inner().0),
+            None => cvar.wait(woken).unwrap_or_else(|e| e.into_inner()),
+        };
+    }
+    *woken = false;
+}
 
 pub fn current() -> Stats {
     *STATS.lock().unwrap_or_else(|e| e.into_inner())
@@ -49,7 +82,11 @@ pub fn current() -> Stats {
 /// Which modules are on the bar now (the worker samples only what they show).
 pub fn set_wanted(system: bool, recycle: bool) {
     WANT_SYSTEM.store(system, Ordering::Relaxed);
-    WANT_RECYCLE.store(recycle, Ordering::Relaxed);
+    let was = WANT_RECYCLE.swap(recycle, Ordering::Relaxed);
+    if recycle && !was {
+        RECYCLE_DIRTY.store(true, Ordering::Relaxed);
+    }
+    wake();
 }
 
 fn ft(t: FILETIME) -> u64 {
@@ -62,14 +99,24 @@ pub fn start(on_change: impl Fn() + Send + 'static) {
         .name("liteshell-sysstat".into())
         .spawn(move || {
             let mut last_cpu: Option<(u64, u64)> = None;
-            let mut tick: u32 = 0;
+            let mut recycle_at = std::time::Instant::now();
             loop {
-                std::thread::sleep(TICK);
                 let system = WANT_SYSTEM.load(Ordering::Relaxed);
                 let recycle = WANT_RECYCLE.load(Ordering::Relaxed);
-                if !system && !recycle {
+                // CPU needs a tick a second; the bin only its notifications (and the safety net).
+                sleep_until_woken(if system {
+                    Some(TICK)
+                } else if recycle {
+                    Some(RECYCLE_SAFETY.saturating_sub(recycle_at.elapsed()).max(Duration::from_millis(100)))
+                } else {
+                    None
+                });
+                let system = WANT_SYSTEM.load(Ordering::Relaxed);
+                let recycle = WANT_RECYCLE.load(Ordering::Relaxed);
+                if !system {
                     last_cpu = None;
-                    tick = 0;
+                }
+                if !system && !recycle {
                     continue;
                 }
                 let mut next = current();
@@ -102,7 +149,9 @@ pub fn start(on_change: impl Fn() + Send + 'static) {
                         next.ram_pct = mem.dwMemoryLoad.min(100) as u8;
                     }
                 }
-                if recycle && tick % RECYCLE_EVERY == 0 {
+                let bin_due = recycle_at.elapsed() >= RECYCLE_SAFETY;
+                if recycle && (RECYCLE_DIRTY.swap(false, Ordering::Relaxed) || bin_due) {
+                    recycle_at = std::time::Instant::now();
                     let mut info = SHQUERYRBINFO {
                         cbSize: std::mem::size_of::<SHQUERYRBINFO>() as u32,
                         ..Default::default()
@@ -118,7 +167,7 @@ pub fn start(on_change: impl Fn() + Send + 'static) {
                         Err(_) => {}
                     }
                 }
-                tick = tick.wrapping_add(1);
+
                 // RAM moves by bytes every tick — wake the UI only for what the chip shows.
                 let shown = |s: &Stats| {
                     (s.cpu, (s.ram_used_gb * 10.0).round() as i32, s.recycle_items)

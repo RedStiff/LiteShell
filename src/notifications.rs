@@ -72,9 +72,12 @@ pub struct NewToast {
     pub text: String,
 }
 
-/// How often the history is compared for new toasts. `NotificationChanged` is not raised
-/// for an unpackaged listener, so it is polled.
-const WATCH_MS: u64 = 2000;
+/// `NotificationChanged` is not raised for an unpackaged listener. A new toast is written to
+/// the user's notification database (`%LOCALAPPDATA%\Microsoft\Windows\Notifications`), so the
+/// history is compared when that folder changes; this backs up a missed change.
+const WATCH_MS: u64 = 30_000;
+/// Without a folder watch: the old 2 s comparison.
+const POLL_MS: u64 = 2000;
 
 /// Pop up toasts as they arrive. In sole-shell nobody draws them — `ShellExperienceHost`
 /// does not run (checked: toasts land in the history, nothing shows) — so LiteShell
@@ -92,6 +95,7 @@ pub fn watch(on_new: impl Fn(NewToast) + Send + 'static) {
                 )
             };
             let mut seen: Option<std::collections::HashSet<u32>> = None;
+            let change = database_change();
             loop {
                 if let Some(current) = current_toasts() {
                     if let Some(old) = &seen {
@@ -113,11 +117,46 @@ pub fn watch(on_new: impl Fn(NewToast) + Send + 'static) {
                     }
                     seen = Some(current.iter().map(|(id, _)| *id).collect());
                 }
-                std::thread::sleep(std::time::Duration::from_millis(WATCH_MS));
+                wait_for_change(change);
             }
         });
     if let Err(err) = spawned {
         logutil::error(&format!("notifications: watch thread failed: {err}"));
+    }
+}
+
+/// A change notification on the notification database's folder; `None` = poll.
+fn database_change() -> Option<windows::Win32::Foundation::HANDLE> {
+    use windows::Win32::Storage::FileSystem::{FindFirstChangeNotificationW, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE};
+    let dir = std::env::var_os("LOCALAPPDATA")?;
+    let dir = std::path::Path::new(&dir).join("Microsoft").join("Windows").join("Notifications");
+    let wide: Vec<u16> = {
+        use std::os::windows::ffi::OsStrExt;
+        dir.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
+    };
+    let flags = FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_FILE_NAME;
+    match unsafe { FindFirstChangeNotificationW(windows::core::PCWSTR(wide.as_ptr()), false, flags) } {
+        Ok(handle) => Some(handle),
+        Err(err) => {
+            logutil::info(&format!("notifications: no watch on {} ({err}) — polling", dir.display()));
+            None
+        }
+    }
+}
+
+/// Until the database folder changes (or `WATCH_MS`); a fixed `POLL_MS` without a watch.
+fn wait_for_change(change: Option<windows::Win32::Foundation::HANDLE>) {
+    use windows::Win32::Storage::FileSystem::FindNextChangeNotification;
+    use windows::Win32::System::Threading::WaitForSingleObject;
+    let Some(change) = change else {
+        std::thread::sleep(std::time::Duration::from_millis(POLL_MS));
+        return;
+    };
+    unsafe {
+        let _ = WaitForSingleObject(change, WATCH_MS as u32);
+        // The database is written in a burst (the WAL, then the checkpoint).
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let _ = FindNextChangeNotification(change);
     }
 }
 
@@ -168,7 +207,8 @@ pub fn launch_sender(aumid: &str) {
     }
     let target = format!(r"shell:AppsFolder\{aumid}");
     logutil::info(&format!("notifications: start sender {aumid}"));
-    crate::taskbar::shell_execute_open(&target);
+    // Through the packaged-app chain (`shell_ops::open_special_uri`): works without Explorer.
+    crate::taskbar::open_uri(&target);
 }
 
 /// Windows' own switches for banners: all notifications off

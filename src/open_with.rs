@@ -7,9 +7,11 @@
 //!   `DelegateExecute` activation Explorer would use does not answer without it.
 //! * With no alias, or no association, LiteShell shows its own picker (`ui.rs`
 //!   `PopoutId::OpenWith`): the handlers `SHAssocEnumHandlers` lists, «Інша програма…»,
-//!   and «Завжди» kept in `open-with.json` (LiteShell's own — the system `UserChoice` is
-//!   hash-protected).
-//! * `OpenWith.exe` windows are closed while LiteShell runs (`install_suppressor`).
+//!   and «Завжди» kept in `open-with.json` (LiteShell's own). Choosing the program for a
+//!   type (Properties «Змінити…») also writes Windows' `UserChoice` (`user_choice`).
+//! * Windows' own «Відкрити за допомогою» (a menu's «Вибрати іншу програму», Properties
+//!   «Змінити…») comes to this picker directly: the shell serves its COM class while it runs
+//!   (`open_with_com`), so `OpenWith.exe` does not start.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -18,22 +20,13 @@ use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 use windows::core::{PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, HWND};
+use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
-use windows::Win32::System::Threading::{
-    OpenProcess, QueryFullProcessImageNameW, TerminateProcess, PROCESS_NAME_WIN32,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
-};
-use windows::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
     AssocQueryStringW, FileOpenDialog, IAssocHandler, IFileOpenDialog, SHAssocEnumHandlers,
-    ASSOCF_NONE, ASSOCSTR, ASSOCSTR_APPID, ASSOCSTR_DELEGATEEXECUTE, ASSOCSTR_EXECUTABLE,
+    ASSOCF_NONE, ASSOCSTR, ASSOCSTR_APPID, ASSOCSTR_FRIENDLYAPPNAME, ASSOCSTR_DELEGATEEXECUTE, ASSOCSTR_EXECUTABLE,
     ASSOC_FILTER_NONE, ASSOC_FILTER_RECOMMENDED, SIGDN_FILESYSPATH,
-};
-use windows::Win32::UI::WindowsAndMessaging::{
-    GetClassNameW, GetWindowThreadProcessId, EVENT_OBJECT_SHOW, WINEVENT_OUTOFCONTEXT,
-    WINEVENT_SKIPOWNPROCESS,
 };
 
 use crate::logutil;
@@ -71,17 +64,28 @@ thread_local! {
     static HANDLERS: RefCell<Vec<Handler>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Shows the picker for a file (`ui.rs` posts `UserEvent::OpenWith`).
-static OPENER: OnceLock<Box<dyn Fn(PathBuf) + Send + Sync>> = OnceLock::new();
+/// Shows the picker for a file (`ui.rs` posts `UserEvent::OpenWith`); `true` = to assign
+/// the program for its type (Properties «Змінити…»), not to open the file.
+static OPENER: OnceLock<Box<dyn Fn(PathBuf, bool) + Send + Sync>> = OnceLock::new();
 
-pub fn set_opener(open: impl Fn(PathBuf) + Send + Sync + 'static) {
+pub fn set_opener(open: impl Fn(PathBuf, bool) + Send + Sync + 'static) {
     let _ = OPENER.set(Box::new(open));
 }
 
 /// The picker for `path` (also the desktop's «Відкрити за допомогою…»).
 pub fn show_picker(path: &Path) {
+    open_picker(path, false);
+}
+
+/// The picker to choose the program for `path`'s type (Windows' «Змінити…»): a pick is
+/// kept as the default, the file is not opened.
+pub fn show_assign(path: &Path) {
+    open_picker(path, true);
+}
+
+fn open_picker(path: &Path, assign: bool) {
     match OPENER.get() {
-        Some(open) => open(path.to_path_buf()),
+        Some(open) => open(path.to_path_buf(), assign),
         None => logutil::info("open_with: no picker yet — UI not started"),
     }
 }
@@ -123,6 +127,35 @@ fn save_choice(ext: &str, choice: Choice) {
     }
 }
 
+/// What opens `ext` (`.mp3`, or a scheme like `mailto`): LiteShell's own «Завжди» (`true`)
+/// or Windows' default (`false`). Blocking (COM: an STA thread).
+pub fn program_for(ext: &str) -> Option<(String, bool)> {
+    let exe_name = |p: &Path| p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    if let Some(choice) = load_choices().get(ext) {
+        let name = match choice {
+            Choice::Exe { path } => exe_name(path),
+            Choice::Handler { key } => enumerate(ext)
+                .iter()
+                .find(|h| &h.key == key)
+                .map(|h| h.info.name.clone())
+                .unwrap_or_else(|| exe_name(Path::new(key))),
+        };
+        return Some((name, true));
+    }
+    assoc(ext, ASSOCSTR_FRIENDLYAPPNAME).filter(|n| !n.is_empty()).map(|n| (n, false))
+}
+
+/// Drop LiteShell's own «Завжди» for `ext` (Windows' default applies again).
+pub fn forget_choice(ext: &str) -> bool {
+    let mut all = load_choices();
+    if all.remove(ext).is_none() {
+        return false;
+    }
+    match serde_json::to_string_pretty(&all) {
+        Ok(json) => std::fs::write(choices_path(), json).is_ok(),
+        Err(_) => false,
+    }
+}
 /// `.ext`, lower case.
 fn extension(path: &Path) -> Option<String> {
     path.extension()
@@ -289,6 +322,10 @@ pub fn open_file(path: &Path) -> bool {
     }
     let no_handler = assoc(&ext, ASSOCSTR_EXECUTABLE).is_none()
         && assoc(&ext, ASSOCSTR_DELEGATEEXECUTE).is_none();
+    // An archive nothing is set for: 7-Zip, which opens them all.
+    if no_handler && is_archive(&ext) {
+        return open_archive(path);
+    }
     if no_handler {
         logutil::info(&format!("open_with: {ext} has no association — picker"));
         show_picker(path);
@@ -297,8 +334,43 @@ pub fn open_file(path: &Path) -> bool {
     false
 }
 
+/// Archives 7-Zip opens as folders (Files does not browse archives yet).
+pub fn is_archive(ext: &str) -> bool {
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        ".zip" | ".7z" | ".rar" | ".tar" | ".gz" | ".tgz" | ".bz2" | ".tbz2" | ".xz" | ".txz"
+            | ".zst" | ".lzma" | ".iso" | ".cab" | ".wim" | ".arj" | ".lzh" | ".z"
+    )
+}
+
+/// Open an archive in 7-Zip File Manager; without 7-Zip, say where to get it (never an
+/// Explorer window). `true` = handled.
+pub fn open_archive(path: &Path) -> bool {
+    match seven_zip_fm() {
+        Some(fm) => run_exe(&fm, path),
+        None => {
+            logutil::info(&format!("open_with: {} — no 7-Zip", path.display()));
+            crate::shell_ops::info_owned(
+                None,
+                &crate::loc::owned(
+                    format!(
+                        "Щоб відкрити архів «{}», встановіть 7-Zip (7-zip.org).",
+                        path.file_name().unwrap_or_default().to_string_lossy()
+                    ),
+                    format!(
+                        "To open the archive «{}», install 7-Zip (7-zip.org).",
+                        path.file_name().unwrap_or_default().to_string_lossy()
+                    ),
+                ),
+                crate::loc::t("Архів", "Archive"),
+            );
+            true
+        }
+    }
+}
+
 /// 7-Zip File Manager, where the installer puts it.
-fn seven_zip_fm() -> Option<PathBuf> {
+pub fn seven_zip_fm() -> Option<PathBuf> {
     ["ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"]
         .iter()
         .filter_map(std::env::var_os)
@@ -448,6 +520,56 @@ pub fn launch(index: usize, path: &Path, always: bool) -> bool {
     })
 }
 
+/// Row `index` becomes the program for `path`'s type, the file is not opened: LiteShell's
+/// own «Завжди», and Windows' default (`user_choice` — `IAssocHandler::MakeDefault` answers
+/// `S_OK` and changes nothing). `true` when it was kept.
+pub fn assign(index: usize, path: &Path) -> bool {
+    let Some(ext) = extension(path) else {
+        return false;
+    };
+    HANDLERS.with(|cell| {
+        let list = cell.borrow();
+        let Some(handler) = list.get(index) else {
+            return false;
+        };
+        let choice = match &handler.launch {
+            Launch::Alias(alias) => Choice::Exe { path: alias.clone() },
+            Launch::Unavailable => return false,
+            Launch::Invoke => Choice::Handler { key: handler.key.clone() },
+        };
+        save_choice(&ext, choice);
+        let exe = PathBuf::from(&handler.key);
+        let prog_id = match family_of_package_exe(&exe) {
+            Some(family) => crate::user_choice::prog_id_for_family(&ext, &family),
+            None if exe.is_absolute() => crate::user_choice::prog_id_for_exe(&ext, &exe),
+            None => None,
+        };
+        let system = match prog_id {
+            Some(prog_id) => crate::user_choice::set(&ext, &prog_id),
+            None => Err(format!("no ProgId for {}", handler.key)),
+        };
+        logutil::info(&format!(
+            "open_with: {ext} → {} (LiteShell); system default: {system:?}",
+            handler.info.name
+        ));
+        true
+    })
+}
+
+/// «Інша програма…» while assigning: the exe picked becomes the program for `path`'s type —
+/// LiteShell's own and the system's (`Applications\<exe>`, as the system dialog makes it).
+pub fn browse_assign(owner: Option<HWND>, path: &Path) -> bool {
+    let (Some(ext), Some(exe)) = (extension(path), pick_exe(owner)) else {
+        return false;
+    };
+    let system = crate::user_choice::prog_id_for_exe(&ext, &exe)
+        .ok_or_else(|| "no ProgId".to_string())
+        .and_then(|prog_id| crate::user_choice::set(&ext, &prog_id));
+    logutil::info(&format!("open_with: {ext} → {} (LiteShell); system default: {system:?}", exe.display()));
+    save_choice(&ext, Choice::Exe { path: exe });
+    true
+}
+
 /// «Інша програма…»: pick an exe, open `path` with it.
 pub fn browse(owner: Option<HWND>, path: &Path, always: bool) -> bool {
     let Some(exe) = pick_exe(owner) else {
@@ -463,6 +585,11 @@ pub fn browse(owner: Option<HWND>, path: &Path, always: bool) -> bool {
 }
 
 fn pick_exe(owner: Option<HWND>) -> Option<PathBuf> {
+    pick_exe_titled(owner, crate::loc::t("Відкрити за допомогою", "Open with"))
+}
+
+/// The system's open dialog for one `.exe` (`None` = cancelled).
+pub(crate) fn pick_exe_titled(owner: Option<HWND>, title: &str) -> Option<PathBuf> {
     unsafe {
         let dialog: IFileOpenDialog =
             CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
@@ -473,7 +600,7 @@ fn pick_exe(owner: Option<HWND>) -> Option<PathBuf> {
             pszSpec: PCWSTR(spec.as_ptr()),
         }];
         let _ = dialog.SetFileTypes(&filters);
-        let title = wide(crate::loc::t("Відкрити за допомогою", "Open with"));
+        let title = wide(title);
         let _ = dialog.SetTitle(PCWSTR(title.as_ptr()));
         dialog.Show(owner).ok()?;
         let item = dialog.GetResult().ok()?;
@@ -485,79 +612,6 @@ fn pick_exe(owner: Option<HWND>) -> Option<PathBuf> {
 
 // --- the system dialog -------------------------------------------------------------
 
-fn process_image(pid: u32) -> Option<String> {
-    unsafe {
-        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-        let mut buf = [0u16; 512];
-        let mut len = buf.len() as u32;
-        let ok = QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len);
-        let _ = CloseHandle(handle);
-        ok.ok()?;
-        Some(String::from_utf16_lossy(&buf[..len as usize]))
-    }
-}
-
-unsafe extern "system" fn on_window_shown(
-    _hook: HWINEVENTHOOK,
-    _event: u32,
-    hwnd: HWND,
-    id_object: i32,
-    id_child: i32,
-    _thread: u32,
-    _time: u32,
-) {
-    // OBJID_WINDOW / CHILDID_SELF: a window itself, not a part of one.
-    if id_object != 0 || id_child != 0 || hwnd.0.is_null() {
-        return;
-    }
-    let mut class = [0u16; 32];
-    let n = unsafe { GetClassNameW(hwnd, &mut class) };
-    if n <= 0 || String::from_utf16_lossy(&class[..n as usize]) != "Open With" {
-        return;
-    }
-    let mut pid = 0u32;
-    unsafe {
-        GetWindowThreadProcessId(hwnd, Some(&mut pid));
-    }
-    let is_open_with = process_image(pid).is_some_and(|image| {
-        Path::new(&image)
-            .file_name()
-            .is_some_and(|name| name.eq_ignore_ascii_case("OpenWith.exe"))
-    });
-    if !is_open_with {
-        return;
-    }
-    let killed = unsafe {
-        OpenProcess(PROCESS_TERMINATE, false, pid).is_ok_and(|handle| {
-            let ok = TerminateProcess(handle, 1).is_ok();
-            let _ = CloseHandle(handle);
-            ok
-        })
-    };
-    logutil::info(&format!(
-        "open_with: system Open With (pid {pid}) closed={killed} — LiteShell owns «Відкрити за допомогою»"
-    ));
-}
-
-/// Close every system Open With window while LiteShell runs. Call on a thread with a
-/// message loop (the UI thread).
-pub fn install_suppressor() {
-    let hook = unsafe {
-        SetWinEventHook(
-            EVENT_OBJECT_SHOW,
-            EVENT_OBJECT_SHOW,
-            None,
-            Some(on_window_shown),
-            0,
-            0,
-            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
-        )
-    };
-    logutil::info(&format!(
-        "open_with: Open With suppressor installed={}",
-        !hook.is_invalid()
-    ));
-}
 
 #[cfg(test)]
 mod tests {
@@ -574,6 +628,15 @@ mod tests {
         );
         assert_eq!(family_of_package_exe(Path::new(r"C:\Windows\notepad.exe")), None);
         assert_eq!(family_of_full_name("Short_x64"), None);
+    }
+
+    #[test]
+    fn archives_are_known_by_extension() {
+        assert!(is_archive(".zip"));
+        assert!(is_archive(".7Z"));
+        assert!(is_archive(".iso"));
+        assert!(!is_archive(".txt"));
+        assert!(!is_archive(".docx"));
     }
 
     #[test]

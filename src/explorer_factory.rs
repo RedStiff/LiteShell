@@ -134,6 +134,11 @@ fn shell_owner_pids() -> Vec<u32> {
     out
 }
 
+/// Some `explorer.exe` runs (as a shell or a leftover folder process).
+pub(crate) fn explorer_running() -> bool {
+    !explorer_pids().is_empty()
+}
+
 fn explorer_pids() -> Vec<u32> {
     let mut out = Vec::new();
     unsafe {

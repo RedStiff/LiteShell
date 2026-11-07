@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use windows::core::{w, Interface, BOOL, PCSTR, PCWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, COLORREF, HWND, LPARAM, LRESULT, POINT, PROPERTYKEY, RECT, STILL_ACTIVE, WPARAM,
+    CloseHandle, HWND, LPARAM, LRESULT, POINT, PROPERTYKEY, RECT, STILL_ACTIVE, WPARAM,
 };
 use windows::Win32::UI::Shell::PropertiesSystem::PSGetPropertyKeyFromName;
 use windows::Win32::System::Threading::{
@@ -21,10 +21,10 @@ use windows::Win32::System::Com::{
     COINIT_APARTMENTTHREADED,
 };
 use windows::Win32::Graphics::Gdi::{
-    CreateFontIndirectW, CreateSolidBrush, DeleteObject, DrawTextW, GetDC, GetMonitorInfoW,
-    MonitorFromPoint, ReleaseDC, SelectObject, SetBkColor, SetBkMode, SetTextColor, DEFAULT_CHARSET,
-    DT_CALCRECT, DT_EDITCONTROL, DT_NOPREFIX, DT_WORDBREAK, HBRUSH, HDC, HGDIOBJ, LOGFONTW,
-    MONITORINFO, MONITOR_DEFAULTTOPRIMARY, TRANSPARENT,
+    CreateFontIndirectW, DeleteObject, DrawTextW, GetDC, GetMonitorInfoW,
+    MonitorFromPoint, ReleaseDC, SelectObject, DEFAULT_CHARSET,
+    DT_CALCRECT, DT_EDITCONTROL, DT_NOPREFIX, DT_WORDBREAK, HBRUSH, HGDIOBJ, LOGFONTW,
+    MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
 };
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForSystem};
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
@@ -41,13 +41,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetCursorPos, GetDlgItem, GetMenuItemCount, GetMenuItemID, GetMenuStringW,
     GetMessageW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, IsDialogMessageW, IsWindow,
     LoadCursorW, PostQuitMessage, RegisterClassW, SendMessageW, SetForegroundWindow,
-    SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, BS_DEFPUSHBUTTON, BS_PUSHBUTTON,
+    SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage,
     CS_DBLCLKS, ES_AUTOHSCROLL, HMENU, IDC_ARROW, MF_BYPOSITION, MSG, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOSIZE,
     SWP_NOZORDER, SW_SHOW, SW_SHOWNORMAL, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
     WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLOREDIT,
     WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM, WM_INITMENUPOPUP, WM_MEASUREITEM, WM_MENUCHAR,
-    WM_NCHITTEST, WM_SETFONT, WNDCLASSW, WS_BORDER, WS_CHILD, WS_EX_CLIENTEDGE,
+    WM_NCHITTEST, WM_SETFONT, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN,
+    BS_OWNERDRAW, WM_ERASEBKGND, WM_PAINT,
     WS_EX_CONTROLPARENT, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_TABSTOP,
     WS_VISIBLE, HTCAPTION,
 };
@@ -179,6 +180,21 @@ pub fn rename_path(owner: Option<HWND>, path: &Path) -> Option<PathBuf> {
 }
 
 pub fn show_properties(path: &Path) {
+    // The desktop's shell icons: their Properties are Explorer pages — LiteShell's own here.
+    let text = path.to_string_lossy().to_ascii_lowercase();
+    // The desktop names them `shell:MyComputerFolder` / `shell:NetworkPlacesFolder`, others by CLSID.
+    if (text.contains("20d04fe0-3aea-1069-a2d8-08002b30309d") || text == "shell:mycomputerfolder") && crate::system_page::open() {
+        logutil::info("shell_ops: This PC properties → LiteShell «Система»");
+        return;
+    }
+    if (text.contains("f02c1a0d-be21-4350-88b0-7367fc96ef3c") || text == "shell:networkplacesfolder") && crate::network_page::open() {
+        logutil::info("shell_ops: Network properties → LiteShell «Мережеві підключення»");
+        return;
+    }
+    if (text.contains("645ff040-5081-101b-9f08-00aa002f954e") || crate::recycle::is_bin(path)) && crate::sysutil::open_page("bin") {
+        logutil::info("shell_ops: Recycle Bin properties → LiteShell «Кошик»");
+        return;
+    }
     taskbar::shell_execute_verb("properties", &path.to_string_lossy());
 }
 
@@ -232,6 +248,9 @@ pub fn open_bt_pairing_wizard() {
 }
 
 pub fn open_system_settings() {
+    if crate::system_page::open() {
+        return;
+    }
     spawn_settings("system", "ms-settings:about");
 }
 
@@ -243,7 +262,38 @@ pub fn open_settings_home() {
 /// Hook for `taskbar::open_uri`: every `ms-settings:` URI goes through the Settings chain,
 /// every packaged `shell:AppsFolder\Family!App` through [`open_packaged_app`], and web
 /// links (also behind `microsoft-edge:` / an Edge shortcut) to the default browser.
+type SearchOpener = Box<dyn Fn() + Send + Sync>;
+static SEARCH_OPENER: std::sync::OnceLock<SearchOpener> = std::sync::OnceLock::new();
+
+/// The UI's way to show LiteShell's own search.
+pub fn set_search_opener(opener: impl Fn() + Send + Sync + 'static) {
+    let _ = SEARCH_OPENER.set(Box::new(opener));
+}
+
+/// Windows Search links (`ms-search:`, `search:`, `search-ms:`) — SearchHost, which LiteShell
+/// does not run.
+pub fn is_search_uri(uri: &str) -> bool {
+    let lower = uri.trim().to_ascii_lowercase();
+    ["ms-search:", "search:", "search-ms:"].iter().any(|scheme| lower.starts_with(scheme))
+}
+
 pub fn open_special_uri(uri: &str) -> bool {
+    if is_search_uri(uri) {
+        if let Some(open) = SEARCH_OPENER.get() {
+            logutil::info(&format!("shell_ops: {uri} → LiteShell search"));
+            open();
+            return true;
+        }
+    }
+    // Windows Security's links (`windowsdefender://threat`, …): LiteShell's security page.
+    if has_prefix_ignore_case(uri, "windowsdefender:") && crate::sysutil::open_page("security") {
+        logutil::info(&format!("shell_ops: {uri} → LiteShell «Безпека й обслуговування»"));
+        return true;
+    }
+    if crate::builtin_apps::copilot_link_blocked(uri) {
+        logutil::info(&format!("shell_ops: {uri} not opened — Copilot is turned off"));
+        return true;
+    }
     if crate::browser::open_redirected(uri) {
         return true;
     }
@@ -275,10 +325,47 @@ pub fn open_special_uri(uri: &str) -> bool {
         open_windows_update_page();
         return true;
     }
+    // Time, region and language → «Годинник і регіон» (`clock_page.rs`).
+    let lower = page.to_ascii_lowercase();
+    if (lower == "dateandtime" || lower.starts_with("regionlanguage") || lower.starts_with("regionformatting") || lower == "region")
+        && crate::clock_page::open()
+    {
+        return true;
+    }
+    if (lower == "powersleep" || lower == "batterysaver") && crate::power_page::open() {
+        return true;
+    }
+    if lower == "otherusers" && crate::users_page::open() {
+        return true;
+    }
+    let own = match lower.as_str() {
+        "sound" | "sound-devices" | "apps-volume" => Some("sound"),
+        "mousetouchpad" | "mouse" | "typing" | "keyboard" => Some("input"),
+        "windowsdefender" | "securitymaintenance" => Some("security"),
+        "defaultapps" | "defaultbrowsersettings" => Some("defaults"),
+        _ => None,
+    };
+    // `force_windows_settings`: the pages' own «У Параметрах Windows» must not come back here.
+    let forced = FORCE_SETTINGS.swap(false, std::sync::atomic::Ordering::Relaxed);
+    if let Some(page) = own.filter(|_| !forced) {
+        if crate::sysutil::open_page(page) {
+            return true;
+        }
+    }
     spawn_settings(if page.is_empty() { "settings" } else { page }, uri);
     true
 }
 
+/// The next `ms-settings:` page goes to Windows' Settings even when LiteShell has its own.
+static FORCE_SETTINGS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Windows' own Settings at `uri` — what a LiteShell page's «У Параметрах Windows…» opens.
+pub fn open_windows_settings(uri: &str) {
+    FORCE_SETTINGS.store(true, std::sync::atomic::Ordering::Relaxed);
+    if !open_special_uri(uri) {
+        FORCE_SETTINGS.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+}
 fn has_prefix_ignore_case(text: &str, prefix: &str) -> bool {
     text.get(..prefix.len())
         .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
@@ -337,22 +424,6 @@ fn classic_fallback(page: &str) -> Option<(&'static str, Option<&'static str>, b
 
 const RUNDLL32: &str = r"%SystemRoot%\System32\rundll32.exe";
 
-/// Applets that are Control Panel folder pages, not dialogs. `Control_RunDLL` only asks the
-/// shell's Explorer to browse to them, and sole-shell runs none — nothing opens (checked on
-/// 26200). Each gets its own thin `explorer.exe` window on the page instead.
-fn cpl_folder_page(file: &str) -> Option<&'static str> {
-    const PAGES: [(&str, &str); 4] = [
-        ("powercfg.cpl", "shell:::{025A5937-A6BE-4686-A844-36FE4BEC8B6D}"),
-        ("ncpa.cpl", "shell:::{7007ACC7-3202-11D1-AAD2-00805FC1270E}"),
-        ("appwiz.cpl", "shell:::{7B81BE6A-CE2B-4676-A29E-EB907A5126C5}"),
-        ("firewall.cpl", "shell:::{4026492F-2F69-46B8-B9BF-5654FC07E423}"),
-    ];
-    PAGES
-        .iter()
-        .find(|(applet, _)| applet.eq_ignore_ascii_case(file))
-        .map(|(_, page)| *page)
-}
-
 /// What actually runs for a classic route: `(file, params, via thin explorer)`. A bare
 /// `*.cpl` ShellExecute goes through `control.exe`, which on Windows 11 redirects many
 /// applets to Settings (nothing opens in sole-shell, only the busy cursor) — so a dialog
@@ -369,9 +440,6 @@ fn classic_command(
         .and_then(|at| file.get(at..))
         .is_some_and(|ext| ext.eq_ignore_ascii_case(".cpl"));
     if is_cpl {
-        if let (None, Some(page)) = (params, cpl_folder_page(file)) {
-            return ("explorer.exe".to_string(), Some(page.to_string()), true);
-        }
         let applet = match params {
             Some(params) => format!("shell32.dll,Control_RunDLL {file},{params}"),
             None => format!("shell32.dll,Control_RunDLL {file}"),
@@ -386,6 +454,82 @@ fn classic_command(
 /// `thin_explorer` the launch goes through a thin `explorer.exe` that needs the sole-shell
 /// cleanup afterwards. `false` = ShellExecute refused it.
 pub fn open_classic(file: &str, params: Option<&str>, thin_explorer: bool) -> bool {
+    // `powercfg.cpl` is LiteShell's own page now (its dialogs — `,,3` — still run classic).
+    if file.eq_ignore_ascii_case("powercfg.cpl") && params.is_none() && crate::power_page::open() {
+        logutil::info("shell_ops: powercfg.cpl → LiteShell «Електроживлення»");
+        return true;
+    }
+    // The printers and Bluetooth device folders are LiteShell's «Пристрої та принтери».
+    let devices_folder = params.is_some_and(|p| {
+        let p = p.to_ascii_lowercase();
+        p == "shell:printersfolder" || p.contains("{28803f59-3a75-4058-995f-4ee5503b023c}") || p.contains("{a8a91a66-3a7d-4424-8d24-04e180695c7a}")
+    });
+    if (file.eq_ignore_ascii_case("explorer.exe") && devices_folder) && crate::devices_page::open() {
+        logutil::info("shell_ops: devices folder → LiteShell «Пристрої та принтери»");
+        return true;
+    }
+    // Control Panel itself (all items / categories) and Personalization: LiteShell's pages.
+    let lower = params.map(str::to_ascii_lowercase).unwrap_or_default();
+    if file.eq_ignore_ascii_case("explorer.exe") {
+        if (lower.contains("{26ee0668-a00a-44d7-9371-beb064c98683}")
+            || lower.contains("{5399e694-6ce5-4d6c-8fce-1d8870fdcba0}")
+            || lower == "shell:controlpanelfolder")
+            && crate::cpl::open_hub()
+        {
+            logutil::info("shell_ops: Control Panel folder → LiteShell hub");
+            return true;
+        }
+        if lower.contains("{ed834ed6-4b5a-4bfe-8f11-a626dcb6a921}") {
+            logutil::info("shell_ops: Personalization folder → LiteShell page");
+            crate::personalization::open();
+            return true;
+        }
+    }
+    let fonts_folder = params.is_some_and(|p| {
+        let p = p.to_ascii_lowercase();
+        p == "shell:fonts" || p.contains("{bd84b380-8ca2-1069-ab1d-08000948f534}")
+    });
+    if file.eq_ignore_ascii_case("explorer.exe") && fonts_folder && crate::fonts_page::open() {
+        logutil::info("shell_ops: fonts folder → LiteShell «Шрифти»");
+        return true;
+    }
+    if (file.eq_ignore_ascii_case("timedate.cpl") || file.eq_ignore_ascii_case("intl.cpl")) && params.is_none() && crate::clock_page::open() {
+        logutil::info(&format!("shell_ops: {file} → LiteShell «Годинник і регіон»"));
+        return true;
+    }
+    if file.eq_ignore_ascii_case("netplwiz.exe") && params.is_none() && crate::users_page::open() {
+        logutil::info("shell_ops: netplwiz → LiteShell «Облікові записи»");
+        return true;
+    }
+    if file.eq_ignore_ascii_case("firewall.cpl") && params.is_none() && crate::firewall_page::open() {
+        logutil::info("shell_ops: firewall.cpl → LiteShell «Брандмауер Windows»");
+        return true;
+    }
+    if file.eq_ignore_ascii_case("appwiz.cpl") && params.is_none() && crate::programs_page::open() {
+        logutil::info("shell_ops: appwiz.cpl → LiteShell «Програми й засоби»");
+        return true;
+    }
+    // Sound, Mouse / Keyboard, Security and Maintenance: LiteShell's pages (their tabs —
+    // `,,2`, `@1` from the pages' own buttons — run classic through `sysutil::system_cmd`).
+    let own_page = if file.eq_ignore_ascii_case("mmsys.cpl") && params.is_none() {
+        Some("sound")
+    } else if file.eq_ignore_ascii_case("main.cpl") && (params.is_none() || params == Some("@1")) {
+        Some("input")
+    } else if file.eq_ignore_ascii_case("wscui.cpl") && params.is_none() {
+        Some("security")
+    } else {
+        None
+    };
+    if let Some(page) = own_page {
+        if crate::sysutil::open_page(page) {
+            logutil::info(&format!("shell_ops: {file} → LiteShell page «{page}»"));
+            return true;
+        }
+    }
+    if file.eq_ignore_ascii_case("ncpa.cpl") && params.is_none() && crate::network_page::open() {
+        logutil::info("shell_ops: ncpa.cpl → LiteShell «Мережеві підключення»");
+        return true;
+    }
     let (run, args, thin_explorer) = classic_command(file, params, thin_explorer);
     let run = taskbar::expand_env_path(&run);
     if !taskbar::open_cmd_checked(&run, args.as_deref()) {
@@ -599,7 +743,8 @@ fn packaged_app_exe(uri: &str, aumid: &str) -> Result<(PathBuf, bool), String> {
 /// 3. UWP app: `ActivateApplication`, time-boxed like Settings (dead in sole-shell);
 /// 4. info dialog — a UWP app cannot show a window without the immersive shell.
 fn open_packaged_app(uri: &str, aumid: &str) -> bool {
-    if taskbar::open_uri_raw(uri) {
+    // Without Explorer the AppsFolder handler is gone: skip the certain failure (and its log).
+    if crate::explorer_factory::explorer_running() && taskbar::open_uri_raw(uri) {
         logutil::info(&format!("shell_ops: app {aumid} via ShellExecute"));
         return true;
     }
@@ -1306,9 +1451,6 @@ const EM_SETSEL: u32 = 0x00B1;
 // STATIC styles: wrap like an edit control (mid-word too), `&` is literal.
 const SS_EDITCONTROL: u32 = 0x2000;
 const SS_NOPREFIX: u32 = 0x0080;
-/// Chrome panel RGB(0x20,0x21,0x24) as COLORREF 0x00BBGGRR.
-const PROMPT_BG: COLORREF = COLORREF(0x00_24_21_20);
-const PROMPT_TEXT: COLORREF = COLORREF(0x00_ED_EA_E8);
 const PROMPT_CAPTION_H: i32 = 40;
 
 // Client layout at 96 DPI (body below the chrome caption).
@@ -1323,6 +1465,8 @@ const PROMPT_LABEL_MAX_H: i32 = 360;
 enum PromptKind<'a> {
     /// Text field preset with this value + OK / Скасувати.
     Text(&'a str),
+    /// A hidden text field (a password) + OK / Скасувати.
+    Password,
     /// Question + Так / Ні.
     Confirm,
     /// Message + OK.
@@ -1334,6 +1478,8 @@ struct PromptState {
     done: bool,
     result: Option<String>,
     owner: Option<HWND>,
+    /// A [`choose_owned`] window: its buttons answer with their index (Enter = the first).
+    choice: bool,
 }
 
 thread_local! {
@@ -1344,8 +1490,182 @@ thread_local! {
             done: false,
             result: None,
             owner: None,
+            choice: false,
         })
     };
+}
+
+const CHOICE_ID_FIRST: i32 = 200;
+const CHOICE_ID_ALL: i32 = 300;
+const CHOICE_ID_ALL_LABEL: i32 = 301;
+const CHOICE_W: i32 = 440;
+const CHOICE_BUTTON_H: i32 = 30;
+const CHOICE_GAP: i32 = 6;
+const SS_NOTIFY: u32 = 0x0100;
+
+/// Modal choice in the rename prompt's chrome: `message`, then `buttons` one under another
+/// (Enter = the first; Esc / closing = `None`), and an «all» check box above them when
+/// `all` names it. `Some((button, all ticked))`.
+pub fn choose_owned(
+    owner: Option<HWND>,
+    message: &str,
+    title: &str,
+    buttons: &[&str],
+    all: Option<&str>,
+) -> Option<(usize, bool)> {
+    let owner = owner.filter(|h| !h.0.is_null());
+    let busy = PROMPT.with(|state| {
+        let mut state = state.borrow_mut();
+        if state.active {
+            return true;
+        }
+        *state = PromptState { active: true, done: false, result: None, owner, choice: true };
+        false
+    });
+    if busy {
+        logutil::info("shell_ops: prompt already open on this thread");
+        return None;
+    }
+    unsafe {
+        let instance = GetModuleHandleW(None).unwrap_or_default();
+        // No class brush: WM_ERASEBKGND paints the palette of the moment.
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(prompt_wndproc),
+            hInstance: instance.into(),
+            lpszClassName: PROMPT_CLASS,
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            ..Default::default()
+        };
+        let _ = RegisterClassW(&wc);
+        let dpi = GetDpiForSystem().max(96) as i32;
+        let s = |v: i32| v * dpi / 96;
+        // The outline is DWM's (prompt_chrome), not WS_BORDER's black line.
+        let style = WS_POPUP | WS_CLIPCHILDREN;
+        let ex_style = WS_EX_CONTROLPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW;
+        let created = CreateWindowExW(ex_style, PROMPT_CLASS, PCWSTR::null(), style, 0, 0, s(CHOICE_W), s(200), owner, None, Some(instance.into()), None);
+        let hwnd = match created {
+            Ok(hwnd) if !hwnd.0.is_null() => hwnd,
+            _ => {
+                logutil::info("shell_ops: choice CreateWindowExW failed");
+                PROMPT.with(|state| state.borrow_mut().active = false);
+                return None;
+            }
+        };
+        crate::prompt_chrome::style_window(hwnd);
+        let mut logfont = LOGFONTW { lfHeight: -s(15), lfWeight: 400, lfCharSet: DEFAULT_CHARSET, ..Default::default() };
+        for (slot, unit) in logfont.lfFaceName.iter_mut().zip("Segoe UI".encode_utf16()) {
+            *slot = unit;
+        }
+        let font = CreateFontIndirectW(&logfont);
+        let mut title_font = logfont;
+        title_font.lfWeight = 600;
+        title_font.lfHeight = -s(16);
+        let title_hf = CreateFontIndirectW(&title_font);
+        let child = |class: PCWSTR, text: &[u16], style: u32, id: i32, rect: (i32, i32, i32, i32), font: windows::Win32::Graphics::Gdi::HFONT| {
+            let ctl = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                class,
+                PCWSTR(text.as_ptr()),
+                WS_CHILD | WS_VISIBLE | WINDOW_STYLE(style),
+                s(rect.0),
+                s(rect.1),
+                s(rect.2),
+                s(rect.3),
+                Some(hwnd),
+                Some(HMENU(id as isize as *mut core::ffi::c_void)),
+                Some(instance.into()),
+                None,
+            )
+            .unwrap_or_default();
+            SendMessageW(ctl, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
+            ctl
+        };
+        let width = CHOICE_W - 2 * PROMPT_MARGIN;
+        child(w!("STATIC"), &wide_null(title), 0, PROMPT_ID_TITLE, (PROMPT_MARGIN, 10, width, 22), title_hf);
+        // The message wraps; its height is measured.
+        let hdc = GetDC(Some(hwnd));
+        let old = SelectObject(hdc, HGDIOBJ(font.0));
+        let mut text = wide_null(message);
+        text.pop();
+        let mut rect = RECT { left: 0, top: 0, right: s(width), bottom: 0 };
+        let px = DrawTextW(hdc, &mut text, &mut rect, DT_CALCRECT | DT_WORDBREAK | DT_EDITCONTROL | DT_NOPREFIX);
+        SelectObject(hdc, old);
+        ReleaseDC(Some(hwnd), hdc);
+        let label_h = ((px * 96 + dpi - 1) / dpi + 2).clamp(20, PROMPT_LABEL_MAX_H);
+        let mut y = PROMPT_CAPTION_H + 8;
+        child(w!("STATIC"), &wide_null(message), SS_EDITCONTROL | SS_NOPREFIX, -1, (PROMPT_MARGIN, y, width, label_h), font);
+        y += label_h + 10;
+        if let Some(all) = all {
+            // The box alone (owner-drawn, prompt_chrome), its text a label of ours.
+            child(w!("BUTTON"), &[0], WS_TABSTOP.0 | BS_OWNERDRAW as u32, CHOICE_ID_ALL, (PROMPT_MARGIN, y + 1, 20, 20), font);
+            child(w!("STATIC"), &wide_null(all), SS_NOTIFY | SS_NOPREFIX, CHOICE_ID_ALL_LABEL, (PROMPT_MARGIN + 24, y + 2, width - 24, 20), font);
+            y += 30;
+        }
+        let mut first_button = HWND::default();
+        for (i, label) in buttons.iter().enumerate() {
+            let style = WS_TABSTOP.0 | BS_OWNERDRAW as u32;
+            let button = child(w!("BUTTON"), &wide_null(label), style, CHOICE_ID_FIRST + i as i32, (PROMPT_MARGIN, y, width, CHOICE_BUTTON_H), font);
+            if i == 0 {
+                first_button = button;
+            }
+            y += CHOICE_BUTTON_H + CHOICE_GAP;
+        }
+        let client_h = y - CHOICE_GAP + PROMPT_MARGIN;
+        let mut frame = RECT { left: 0, top: 0, right: s(CHOICE_W), bottom: s(client_h) };
+        let _ = AdjustWindowRectExForDpi(&mut frame, style, false, ex_style, dpi as u32);
+        let _ = SetWindowPos(hwnd, None, 0, 0, frame.right - frame.left, frame.bottom - frame.top, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        center_on_cursor_monitor(hwnd);
+        if let Some(owner) = owner {
+            let _ = EnableWindow(owner, false);
+        }
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetForegroundWindow(hwnd);
+        let _ = SetFocus(Some(first_button));
+        let mut msg = MSG::default();
+        while !PROMPT.with(|state| state.borrow().done) {
+            let got = GetMessageW(&mut msg, None, 0, 0).0;
+            if got <= 0 {
+                finish_prompt(hwnd, None);
+                if got == 0 {
+                    PostQuitMessage(msg.wParam.0 as i32);
+                }
+                break;
+            }
+            if crate::prompt_chrome::pre_translate(&msg, hwnd, prompt_drawn, prompt_push)
+                || IsDialogMessageW(hwnd, &msg).as_bool()
+            {
+                continue;
+            }
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        let _ = DeleteObject(HGDIOBJ(font.0));
+        let _ = DeleteObject(HGDIOBJ(title_hf.0));
+    }
+    let result = PROMPT.with(|state| {
+        let mut state = state.borrow_mut();
+        state.active = false;
+        state.owner = None;
+        state.choice = false;
+        state.result.take()
+    })?;
+    let all = result.ends_with('*');
+    result.trim_end_matches('*').parse().ok().map(|i| (i, all))
+}
+
+/// The answer of a choice window: the button's index, `*` when «all» is ticked.
+fn choice_result(index: i32) -> String {
+    format!("{index}{}", if crate::prompt_chrome::ticked() { "*" } else { "" })
+}
+
+/// Owner-drawn controls of the prompt windows: the buttons and the «all» box.
+fn prompt_drawn(id: i32) -> bool {
+    prompt_push(id) || id == CHOICE_ID_ALL
+}
+
+/// Push buttons of the prompt windows (Enter presses the focused one).
+fn prompt_push(id: i32) -> bool {
+    id == PROMPT_ID_OK || id == PROMPT_ID_CANCEL || (CHOICE_ID_FIRST..CHOICE_ID_ALL).contains(&id)
 }
 
 /// Modal text prompt without an owner window, see [`prompt_text_owned`].
@@ -1355,6 +1675,11 @@ pub fn prompt_text(prompt: &str, title: &str, default: &str) -> Option<String> {
 
 /// Modal text prompt (F4.4 / N1): frameless LiteShell chrome — no Win32 blue caption.
 /// Nested message loop; `owner` disabled meanwhile. `None` = cancelled or empty.
+/// A password, typed hidden (`None` = cancelled; an empty one is a valid answer).
+pub fn prompt_password_owned(owner: Option<HWND>, prompt: &str, title: &str) -> Option<String> {
+    run_prompt(owner, prompt, title, PromptKind::Password)
+}
+
 pub fn prompt_text_owned(
     owner: Option<HWND>,
     prompt: &str,
@@ -1387,9 +1712,9 @@ fn run_prompt(
     let owner = owner.filter(|h| !h.0.is_null());
     let default = match kind {
         PromptKind::Text(default) => Some(default),
+        PromptKind::Password => Some(""),
         PromptKind::Confirm | PromptKind::Info => None,
     };
-    let info = matches!(kind, PromptKind::Info);
     let busy = PROMPT.with(|state| {
         let mut state = state.borrow_mut();
         if state.active {
@@ -1400,6 +1725,7 @@ fn run_prompt(
             done: false,
             result: None,
             owner,
+            choice: false,
         };
         false
     });
@@ -1409,21 +1735,20 @@ fn run_prompt(
     }
     unsafe {
         let instance = GetModuleHandleW(None).unwrap_or_default();
-        let bg = CreateSolidBrush(PROMPT_BG);
+        // No class brush: WM_ERASEBKGND paints the palette of the moment.
         let wc = WNDCLASSW {
             lpfnWndProc: Some(prompt_wndproc),
             hInstance: instance.into(),
             lpszClassName: PROMPT_CLASS,
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-            hbrBackground: bg,
             ..Default::default()
         };
         let _ = RegisterClassW(&wc);
 
         let dpi = GetDpiForSystem().max(96) as i32;
         let s = |v: i32| v * dpi / 96;
-        // Frameless popup — chrome title is a child STATIC (N1).
-        let style = WS_POPUP | WS_BORDER;
+        // Frameless popup — chrome title is a child STATIC (N1); the outline is DWM's.
+        let style = WS_POPUP | WS_CLIPCHILDREN;
         let ex_style = WS_EX_CONTROLPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW;
         let mut client_h = PROMPT_H + PROMPT_CAPTION_H;
         let mut frame = RECT {
@@ -1455,6 +1780,7 @@ fn run_prompt(
                 return None;
             }
         };
+        crate::prompt_chrome::style_window(hwnd);
 
         let mut logfont = LOGFONTW {
             lfHeight: -s(15),
@@ -1512,8 +1838,9 @@ fn run_prompt(
             Some(_) => (0, 18),
             None => (SS_EDITCONTROL | SS_NOPREFIX, PROMPT_LABEL_H),
         };
-        if info {
-            // A message is longer than a question: measure it and grow the window to fit.
+        if default.is_none() {
+            // A message or a question (no text field): measure it and grow the window to fit
+            // (a long question ran under the buttons).
             let hdc = GetDC(Some(hwnd));
             let old = SelectObject(hdc, HGDIOBJ(font.0));
             let mut text = wide_null(prompt);
@@ -1561,13 +1888,14 @@ fn run_prompt(
             (PROMPT_MARGIN, body_top + 8, width, label_h),
         );
         let edit = default.map(|default| {
+            // Inset in the rounded field that WM_PAINT draws round it.
             let edit = child(
                 w!("EDIT"),
                 &wide_null(default),
-                tab | ES_AUTOHSCROLL as u32,
-                WS_EX_CLIENTEDGE,
+                tab | ES_AUTOHSCROLL as u32 | if matches!(kind, PromptKind::Password) { 0x0020 } else { 0 }, // ES_PASSWORD
+                none,
                 PROMPT_ID_EDIT,
-                (PROMPT_MARGIN, body_top + 30, width, 24),
+                (PROMPT_MARGIN + 8, body_top + 34, width - 16, 20),
             );
             // Preselect the stem so typing replaces the name but keeps the extension.
             let units = default.encode_utf16().count();
@@ -1579,7 +1907,7 @@ fn run_prompt(
             edit
         });
         let (accept, reject) = match kind {
-            PromptKind::Text(_) => (loc::wide("OK", "OK"), Some(loc::wide("Скасувати", "Cancel"))),
+            PromptKind::Text(_) | PromptKind::Password => (loc::wide("OK", "OK"), Some(loc::wide("Скасувати", "Cancel"))),
             PromptKind::Confirm => (loc::wide("Так", "Yes"), Some(loc::wide("Ні", "No"))),
             PromptKind::Info => (loc::wide("OK", "OK"), None),
         };
@@ -1588,7 +1916,7 @@ fn run_prompt(
         let accept_button = child(
             w!("BUTTON"),
             &accept,
-            tab | BS_DEFPUSHBUTTON as u32,
+            tab | BS_OWNERDRAW as u32,
             none,
             PROMPT_ID_OK,
             // A lone OK takes the right-hand slot.
@@ -1598,7 +1926,7 @@ fn run_prompt(
             child(
                 w!("BUTTON"),
                 reject,
-                tab | BS_PUSHBUTTON as u32,
+                tab | BS_OWNERDRAW as u32,
                 none,
                 PROMPT_ID_CANCEL,
                 (button_x(1), button_y, 100, 28),
@@ -1624,7 +1952,9 @@ fn run_prompt(
                 }
                 break;
             }
-            if IsDialogMessageW(hwnd, &msg).as_bool() {
+            if crate::prompt_chrome::pre_translate(&msg, hwnd, prompt_drawn, prompt_push)
+                || IsDialogMessageW(hwnd, &msg).as_bool()
+            {
                 continue;
             }
             let _ = TranslateMessage(&msg);
@@ -1681,17 +2011,51 @@ unsafe extern "system" fn prompt_wndproc(
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORBTN => {
-            let hdc = HDC(wparam.0 as *mut core::ffi::c_void);
-            unsafe {
-                let _ = SetTextColor(hdc, PROMPT_TEXT);
-                let _ = SetBkColor(hdc, PROMPT_BG);
-                let _ = SetBkMode(hdc, TRANSPARENT);
-            }
-            // Leak-free enough: class brush owns the fill; return stock null for statics.
-            LRESULT(unsafe { CreateSolidBrush(PROMPT_BG) }.0 as isize)
+            crate::prompt_chrome::ctl_color(wparam, msg == WM_CTLCOLOREDIT)
+        }
+        WM_ERASEBKGND => crate::prompt_chrome::erase(hwnd, wparam),
+        WM_PAINT => {
+            let field = unsafe { GetDlgItem(Some(hwnd), PROMPT_ID_EDIT) }.ok();
+            crate::prompt_chrome::paint(hwnd, PROMPT_CAPTION_H, field)
+        }
+        WM_DRAWITEM => {
+            let look = match wparam.0 as i32 {
+                PROMPT_ID_OK | CHOICE_ID_FIRST => crate::prompt_chrome::Look::Primary,
+                CHOICE_ID_ALL => crate::prompt_chrome::Look::Check,
+                _ => crate::prompt_chrome::Look::Secondary,
+            };
+            crate::prompt_chrome::draw_item(lparam, look)
         }
         WM_COMMAND => {
-            match (wparam.0 & 0xFFFF) as i32 {
+            let id = (wparam.0 & 0xFFFF) as i32;
+            if PROMPT.with(|state| state.borrow().choice) {
+                match id {
+                    // Enter: the default (first) button.
+                    PROMPT_ID_OK => finish_prompt(hwnd, Some(choice_result(0))),
+                    PROMPT_ID_CANCEL => finish_prompt(hwnd, None),
+                    // The box, or a click on its label.
+                    CHOICE_ID_ALL | CHOICE_ID_ALL_LABEL => {
+                        if let Ok(b) = unsafe { GetDlgItem(Some(hwnd), CHOICE_ID_ALL) } {
+                            crate::prompt_chrome::toggle(b);
+                        }
+                    }
+                    id if (CHOICE_ID_FIRST..CHOICE_ID_ALL).contains(&id) => {
+                        finish_prompt(hwnd, Some(choice_result(id - CHOICE_ID_FIRST)))
+                    }
+                    _ => {}
+                }
+                return LRESULT(0);
+            }
+            const EN_SETFOCUS: usize = 0x0100;
+            const EN_KILLFOCUS: usize = 0x0200;
+            if id == PROMPT_ID_EDIT && matches!(wparam.0 >> 16, EN_SETFOCUS | EN_KILLFOCUS) {
+                // The field's frame is accent while it has the caret.
+                unsafe {
+                    let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
+                }
+                return LRESULT(0);
+            }
+            match id {
                 PROMPT_ID_OK => {
                     let text = unsafe {
                         let edit = GetDlgItem(Some(hwnd), PROMPT_ID_EDIT).unwrap_or_default();
@@ -1791,14 +2155,13 @@ mod tests {
     }
 
     #[test]
-    fn folder_page_applets_open_in_thin_explorer() {
+    fn folder_page_applets_never_open_explorer() {
+        // LiteShell's own pages (stage 4); with no UI to show them, plain `Control_RunDLL`.
         for applet in ["powercfg.cpl", "ncpa.cpl", "appwiz.cpl", "Firewall.cpl"] {
-            let (run, args, thin) = classic_command(applet, None, false);
-            assert_eq!(run, "explorer.exe", "{applet}");
-            assert!(args.is_some_and(|page| page.starts_with("shell:::{")), "{applet}");
-            assert!(thin, "{applet}");
+            let (run, _, thin) = classic_command(applet, None, false);
+            assert_eq!(run, RUNDLL32, "{applet}");
+            assert!(!thin, "{applet}");
         }
-        assert_eq!(cpl_folder_page("mmsys.cpl"), None);
     }
 
     #[test]
@@ -1831,6 +2194,8 @@ mod tests {
         assert!(!is_junk_shell_verb("open", "відкрити"));
         assert!(!is_junk_shell_verb("delete", "видалити"));
         assert!(!is_junk_shell_verb("properties", "властивості"));
+        assert!(is_search_uri("ms-search:") && is_search_uri("search-ms:query=x") && is_search_uri("Search:"));
+        assert!(!is_search_uri("ms-settings:search") && !is_search_uri("https://search.example"));
         assert!(!is_junk_shell_verb("", "перейменувати"));
         // Core verb wins over junky display text.
         assert!(!is_junk_shell_verb("open", "Open with Copilot somehow"));
@@ -1905,5 +2270,38 @@ mod tests {
         if std::env::var("LITESHELL_G1_RESOLVE_ONLY").is_err() {
             println!("launched: {}", open_packaged_app(&uri, aumid));
         }
+    }
+
+    /// Live probe: the name-conflict choice, then the rename prompt; a UI script answers.
+    #[test]
+    #[ignore]
+    fn prompt_live_windows() {
+        unsafe {
+            let _ = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(
+                windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+            );
+        }
+        let choice = choose_owned(
+            None,
+            "У «dst» уже є тека «D».\n\nНаявна: 03.11.2026 16:15\nНова: 03.11.2026 16:15",
+            "Таке ім'я вже є",
+            &["Об'єднати теки", "Замінити повністю (стара — в Кошик)", "Зберегти обидві", "Пропустити", "Скасувати"],
+            Some("Так само для решти тек"),
+        );
+        println!("choice={choice:?}");
+        println!("rename={:?}", prompt_text("Нове ім'я:", "Перейменувати", "звіт.txt"));
+    }
+
+    /// Live probe: a «Так / Ні» question; a UI script answers with Enter (= «Так»).
+    #[test]
+    #[ignore]
+    fn confirm_live_window() {
+        unsafe {
+            let _ = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(
+                windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+            );
+        }
+        let text = std::env::var("CONFIRM_TEXT").unwrap_or_else(|_| "Видалити цей елемент назавжди?".into());
+        println!("confirm={}", confirm_owned(None, &text, "Кошик"));
     }
 }

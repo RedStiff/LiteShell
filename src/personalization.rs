@@ -275,7 +275,7 @@ pub fn wallpaper_places() -> Vec<FileEntry> {
                 is_dir: true,
                 ejectable: false,
                 size: None,
-                modified: None, created: None,
+                modified: None, created: None, origin: None,
             });
         }
     };
@@ -755,7 +755,7 @@ mod tests {
             is_dir: true,
             ejectable: false,
             size: None,
-            modified: None, created: None,
+            modified: None, created: None, origin: None,
         }];
         let temp = std::env::temp_dir();
         assert_eq!(

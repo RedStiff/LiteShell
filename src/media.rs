@@ -1,8 +1,10 @@
 //! Now playing (Seelen-style media controls, native): the system media session —
 //! `GlobalSystemMediaTransportControlsSessionManager`, the one the media keys and the stock
-//! flyout drive — read in this process, no host behind it. A worker thread polls the
-//! current session once a second (the manager's change events need a packaged app to be
-//! reliable) and keeps a snapshot the UI paints from; ⏮ ⏯ ⏭ go out on a thread of their own.
+//! flyout drive — read in this process, no host behind it. A worker thread re-reads the
+//! current session on its change events (track, play / pause, session switch) and keeps a
+//! snapshot the UI paints from; ⏮ ⏯ ⏭ go out on a thread of their own. The manager's events
+//! need a packaged app to be reliable, so a slow re-read backs them up: a player started
+//! while nothing played only shows in a manager asked for anew (`IDLE_POLL`).
 
 use std::hash::{Hash, Hasher};
 use std::sync::Mutex;
@@ -17,7 +19,10 @@ use windows::Storage::Streams::DataReader;
 
 use crate::logutil;
 
-const POLL: Duration = Duration::from_millis(1000);
+/// No session: ask for a new manager this often (it is what sees a player started later).
+const IDLE_POLL: Duration = Duration::from_secs(10);
+/// A session: its events say what changed; this only backs up a missed one.
+const PLAYING_POLL: Duration = Duration::from_secs(30);
 /// Cover art is scaled to fit this square (px) — what the card shows at 150 % and then some.
 const ART_PX: u32 = 128;
 
@@ -86,12 +91,20 @@ pub fn start(on_change: impl Fn() + Send + 'static) {
         .name("liteshell-media".into())
         .spawn(move || {
             init_mta();
+            let (tx, rx) = std::sync::mpsc::channel::<()>();
             let mut manager: Option<Manager> = None;
+            let mut watched: Option<Watched> = None;
             loop {
                 if manager.is_none() {
                     manager = request_manager();
+                    if let Some(m) = &manager {
+                        watch_manager(m, &tx);
+                    }
                 }
                 let next = manager.as_ref().and_then(|m| snapshot(m, &current()));
+                // The events of the session now current (a new player, or the next one).
+                let session = manager.as_ref().and_then(|m| m.GetCurrentSession().ok());
+                watched = rewatch(watched, session, &tx);
                 // A manager asked for while nothing played does not see a player that starts
                 // later (its session list stays empty) — ask anew until there is one.
                 if next.is_none() {
@@ -119,7 +132,13 @@ pub fn start(on_change: impl Fn() + Send + 'static) {
                     }
                     on_change();
                 }
-                std::thread::sleep(POLL);
+                let wait = if STATE.lock().map(|s| s.is_some()).unwrap_or(false) { PLAYING_POLL } else { IDLE_POLL };
+                if let Err(std::sync::mpsc::RecvTimeoutError::Disconnected) = rx.recv_timeout(wait) {
+                    return;
+                }
+                // Events come in bursts (a new track: properties, then playback info).
+                std::thread::sleep(Duration::from_millis(150));
+                while rx.try_recv().is_ok() {}
             }
         });
     if let Err(err) = spawned {
@@ -151,6 +170,63 @@ fn init_mta() {
             windows::Win32::System::Com::COINIT_MULTITHREADED,
         )
     };
+}
+
+/// The session whose change events the worker listens to, and their registrations.
+struct Watched {
+    session: Session,
+    properties: i64,
+    playback: i64,
+}
+
+/// A session switch or list change wakes the worker.
+fn watch_manager(manager: &Manager, tx: &std::sync::mpsc::Sender<()>) {
+    use windows::Foundation::TypedEventHandler;
+    let wake = tx.clone();
+    let _ = manager.CurrentSessionChanged(&TypedEventHandler::new(move |_, _| {
+        let _ = wake.send(());
+        Ok(())
+    }));
+    let wake = tx.clone();
+    let _ = manager.SessionsChanged(&TypedEventHandler::new(move |_, _| {
+        let _ = wake.send(());
+        Ok(())
+    }));
+}
+
+/// Listen to `session`'s track / playback changes (dropping the previous session's).
+fn rewatch(old: Option<Watched>, session: Option<Session>, tx: &std::sync::mpsc::Sender<()>) -> Option<Watched> {
+    use windows::Foundation::TypedEventHandler;
+    // A fresh proxy each time: the same session is the same player (its AUMID).
+    let id = |s: &Session| s.SourceAppUserModelId().map(|h| h.to_string()).unwrap_or_default();
+    let same = match (&old, &session) {
+        (Some(w), Some(s)) => id(&w.session) == id(s),
+        (None, None) => true,
+        _ => false,
+    };
+    if same {
+        return old;
+    }
+    if let Some(w) = old {
+        let _ = w.session.RemoveMediaPropertiesChanged(w.properties);
+        let _ = w.session.RemovePlaybackInfoChanged(w.playback);
+    }
+    let session = session?;
+    let wake = tx.clone();
+    let properties = session
+        .MediaPropertiesChanged(&TypedEventHandler::new(move |_, _| {
+            let _ = wake.send(());
+            Ok(())
+        }))
+        .unwrap_or(0);
+    let wake = tx.clone();
+    let playback = session
+        .PlaybackInfoChanged(&TypedEventHandler::new(move |_, _| {
+            let _ = wake.send(());
+            Ok(())
+        }))
+        .unwrap_or(0);
+    Some(Watched { session, properties, playback })
 }
 
 fn request_manager() -> Option<Manager> {

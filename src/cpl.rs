@@ -16,6 +16,22 @@ pub enum CplAction {
     OpenTaskbarSettings,
     /// LiteShell's thin Windows Update page (`windows_update.rs`).
     OpenWindowsUpdate,
+    /// LiteShell's «Електроживлення» (`power_page.rs`) — `powercfg.cpl` is an Explorer page.
+    OpenPower,
+    /// LiteShell's «Пристрої та принтери» (`devices_page.rs`) — `shell:PrintersFolder` is one.
+    OpenDevices,
+    /// LiteShell's «Шрифти» (`fonts_page.rs`) — `shell:Fonts` is an Explorer folder page.
+    OpenFonts,
+    /// LiteShell's «Система» (`system_page.rs`) — what `ms-settings:about` shows.
+    OpenSystem,
+    /// LiteShell's «Облікові записи користувачів» (`users_page.rs`).
+    OpenUsers,
+    /// LiteShell's «Годинник і регіон» (`clock_page.rs`).
+    OpenClock,
+    /// LiteShell's «Програми за замовчуванням» (`defaults_page.rs`).
+    OpenDefaults,
+    /// LiteShell's «Безпека й обслуговування» (`security_page.rs`).
+    OpenSecurity,
     Classic {
         file: &'static str,
         params: Option<&'static str>,
@@ -31,6 +47,14 @@ pub enum CplUiRequest {
     OpenDisplay,
     OpenTaskbarSettings,
     OpenWindowsUpdate,
+    OpenPower,
+    OpenDevices,
+    OpenFonts,
+    OpenSystem,
+    OpenUsers,
+    OpenClock,
+    OpenDefaults,
+    OpenSecurity,
     ShowUnavailable { title: &'static str, body: &'static str },
 }
 
@@ -79,6 +103,8 @@ const ACCOUNTS: &str = "Accounts";
 const PROGRAMS: &str = "Programs";
 const SYSTEM: &str = "System";
 const UPDATE: &str = "Update";
+const ACCESSIBILITY: &str = "Accessibility";
+const TOOLS: &str = "Windows Tools";
 
 fn category_for(key: &'static str, uk: bool) -> &'static str {
     if !uk {
@@ -93,6 +119,8 @@ fn category_for(key: &'static str, uk: bool) -> &'static str {
         PROGRAMS => "Програми",
         SYSTEM => "Система",
         UPDATE => "Оновлення",
+        ACCESSIBILITY => "Спеціальні можливості",
+        TOOLS => "Інструменти Windows",
         other => other,
     }
 }
@@ -116,13 +144,28 @@ const fn classic_args(file: &'static str, params: &'static str) -> CplAction {
 }
 
 /// Shell folder in a thin `explorer.exe` window.
-const fn shell_folder(target: &'static str) -> CplAction {
-    CplAction::Classic { file: "explorer.exe", params: Some(target), thin_explorer: true }
+type HubOpener = Box<dyn Fn() + Send + Sync>;
+static HUB_OPENER: std::sync::OnceLock<HubOpener> = std::sync::OnceLock::new();
+
+/// The UI's way to show the hub (all Control Panel items).
+pub fn set_hub_opener(opener: impl Fn() + Send + Sync + 'static) {
+    let _ = HUB_OPENER.set(Box::new(opener));
+}
+
+/// Show the hub; `false` when the UI is not up.
+pub fn open_hub() -> bool {
+    match HUB_OPENER.get() {
+        Some(open) => {
+            open();
+            true
+        }
+        None => false,
+    }
 }
 
 pub const ITEMS: &[CplItem] = &[
     item("Microsoft.Sound", "Звук", "Sound", HARDWARE, classic("mmsys.cpl")),
-    item("Microsoft.PowerOptions", "Електроживлення", "Power Options", HARDWARE, classic("powercfg.cpl")),
+    item("Microsoft.PowerOptions", "Електроживлення", "Power Options", HARDWARE, CplAction::OpenPower),
     item(
         "Microsoft.Keyboard",
         "Клавіатура",
@@ -132,17 +175,19 @@ pub const ITEMS: &[CplItem] = &[
     ),
     item("Microsoft.Mouse", "Миша", "Mouse", HARDWARE, classic("main.cpl")),
     item("Microsoft.DeviceManager", "Диспетчер пристроїв", "Device Manager", HARDWARE, classic("devmgmt.msc")),
+    item("Microsoft.GameControllers", "Ігрові контролери", "Game Controllers", HARDWARE, classic("joy.cpl")),
+    item("Microsoft.PhoneAndModem", "Телефон і модем", "Phone and Modem", HARDWARE, classic("telephon.cpl")),
     item(
         "Microsoft.DevicesAndPrinters",
         "Пристрої та принтери",
         "Devices and Printers",
         HARDWARE,
-        shell_folder("shell:PrintersFolder"),
+        CplAction::OpenDevices,
     ),
     item("Microsoft.Personalization", "Персоналізація", "Personalization", APPEARANCE, CplAction::OpenPersonalize),
     item("Microsoft.Display", "Дисплей", "Display", APPEARANCE, CplAction::OpenDisplay),
     item("Microsoft.Taskbar", "Панель завдань", "Taskbar", APPEARANCE, CplAction::OpenTaskbarSettings),
-    item("Microsoft.Fonts", "Шрифти", "Fonts", APPEARANCE, shell_folder("shell:Fonts")),
+    item("Microsoft.Fonts", "Шрифти", "Fonts", APPEARANCE, CplAction::OpenFonts),
     item("Microsoft.ColorManagement", "Керування кольором", "Color Management", APPEARANCE, classic("colorcpl.exe")),
     item(
         "Microsoft.NetworkAndSharingCenter",
@@ -153,9 +198,12 @@ pub const ITEMS: &[CplItem] = &[
     ),
     item("Microsoft.InternetOptions", "Властивості браузера", "Internet Options", NETWORK, classic("inetcpl.cpl")),
     item("Microsoft.WindowsFirewall", "Брандмауер Windows", "Windows Firewall", NETWORK, classic("firewall.cpl")),
-    item("Microsoft.DateAndTime", "Дата й час", "Date and Time", CLOCK, classic("timedate.cpl")),
-    item("Microsoft.RegionAndLanguage", "Регіон", "Region", CLOCK, classic("intl.cpl")),
-    item("Microsoft.UserAccounts", "Облікові записи користувачів", "User Accounts", ACCOUNTS, classic("netplwiz.exe")),
+    item("Microsoft.ActionCenter", "Безпека й обслуговування", "Security and Maintenance", SYSTEM, CplAction::OpenSecurity),
+    item("Microsoft.DefaultPrograms", "Програми за замовчуванням", "Default Programs", PROGRAMS, CplAction::OpenDefaults),
+    item("Microsoft.RemoteDesktop", "Підключення до віддаленого робочого стола", "Remote Desktop Connection", NETWORK, classic("mstsc.exe")),
+    item("Microsoft.DateAndTime", "Дата й час", "Date and Time", CLOCK, CplAction::OpenClock),
+    item("Microsoft.RegionAndLanguage", "Регіон", "Region", CLOCK, CplAction::OpenClock),
+    item("Microsoft.UserAccounts", "Облікові записи користувачів", "User Accounts", ACCOUNTS, CplAction::OpenUsers),
     item(
         "Microsoft.CredentialManager",
         "Диспетчер облікових даних",
@@ -164,8 +212,18 @@ pub const ITEMS: &[CplItem] = &[
         classic_args("rundll32.exe", "keymgr.dll,KRShowKeyMgr"),
     ),
     item("Microsoft.ProgramsAndFeatures", "Програми та компоненти", "Programs and Features", PROGRAMS, classic("appwiz.cpl")),
+    item("Microsoft.WindowsFeatures", "Компоненти Windows", "Windows Features", PROGRAMS, classic("optionalfeatures.exe")),
     // Default Programs / computerdefaults.exe only opens Settings on Win11 sole-shell — omitted.
-    item("Microsoft.System", "Система", "System", SYSTEM, classic("msinfo32.exe")),
+    item("Microsoft.System", "Система", "System", SYSTEM, CplAction::OpenSystem),
+    item("Microsoft.SystemRestore", "Відновлення системи", "System Restore", SYSTEM, classic("rstrui.exe")),
+    item("Microsoft.RecoveryDrive", "Диск відновлення", "Recovery Drive", SYSTEM, classic("RecoveryDrive.exe")),
+    item(
+        "Microsoft.IndexingOptions",
+        "Параметри індексування",
+        "Indexing Options",
+        SYSTEM,
+        classic_args("rundll32.exe", "shell32.dll,Control_RunDLL srchadmin.dll"),
+    ),
     // Administrative Tools as its own consoles — the shell folder only opened Explorer.
     item("Microsoft.EventViewer", "Перегляд подій", "Event Viewer", SYSTEM, classic("eventvwr.msc")),
     item("Microsoft.Services", "Служби", "Services", SYSTEM, classic("services.msc")),
@@ -176,6 +234,31 @@ pub const ITEMS: &[CplItem] = &[
         SYSTEM,
         classic("compmgmt.msc"),
     ),
+    // Windows Tools (the folder was an Explorer page): each its own program or console.
+    item("Microsoft.DiskCleanup", "Очищення диска", "Disk Cleanup", TOOLS, classic("cleanmgr.exe")),
+    item("Microsoft.Defrag", "Дефрагментація й оптимізація дисків", "Defragment and Optimize Drives", TOOLS, classic("dfrgui.exe")),
+    item("Microsoft.DiskManagement", "Керування дисками", "Disk Management", TOOLS, classic("diskmgmt.msc")),
+    item("Microsoft.ResourceMonitor", "Монітор ресурсів", "Resource Monitor", TOOLS, classic("resmon.exe")),
+    item("Microsoft.PerformanceMonitor", "Системний монітор", "Performance Monitor", TOOLS, classic("perfmon.msc")),
+    item("Microsoft.TaskScheduler", "Планувальник завдань", "Task Scheduler", TOOLS, classic("taskschd.msc")),
+    item("Microsoft.SystemConfiguration", "Конфігурація системи", "System Configuration", TOOLS, classic("msconfig.exe")),
+    item("Microsoft.SystemInformation", "Відомості про систему", "System Information", TOOLS, classic("msinfo32.exe")),
+    item("Microsoft.RegistryEditor", "Редактор реєстру", "Registry Editor", TOOLS, classic("regedit.exe")),
+    item("Microsoft.LocalSecurityPolicy", "Локальна політика безпеки", "Local Security Policy", TOOLS, classic("secpol.msc")),
+    item("Microsoft.GroupPolicy", "Редактор локальної групової політики", "Local Group Policy Editor", TOOLS, classic("gpedit.msc")),
+    item("Microsoft.LocalUsers", "Локальні користувачі та групи", "Local Users and Groups", TOOLS, classic("lusrmgr.msc")),
+    item("Microsoft.Certificates", "Сертифікати", "Certificates", TOOLS, classic("certmgr.msc")),
+    item("Microsoft.SharedFolders", "Спільні теки", "Shared Folders", TOOLS, classic("fsmgmt.msc")),
+    item("Microsoft.ODBC", "Джерела даних ODBC", "ODBC Data Sources", TOOLS, classic("odbcad32.exe")),
+    item("Microsoft.MemoryDiagnostic", "Діагностика пам'яті Windows", "Windows Memory Diagnostic", TOOLS, classic("MdSched.exe")),
+    item("Microsoft.ComponentServices", "Служби компонентів", "Component Services", TOOLS, classic("comexp.msc")),
+    item("Microsoft.PrintManagement", "Керування друком", "Print Management", TOOLS, classic("printmanagement.msc")),
+    item("Microsoft.iSCSIInitiator", "Ініціатор iSCSI", "iSCSI Initiator", TOOLS, classic("iscsicpl.exe")),
+    item("Microsoft.DirectXDiag", "Засіб діагностики DirectX", "DirectX Diagnostic Tool", TOOLS, classic("dxdiag.exe")),
+    item("Microsoft.CharacterMap", "Таблиця символів", "Character Map", TOOLS, classic("charmap.exe")),
+    item("Microsoft.Magnifier", "Екранна лупа", "Magnifier", ACCESSIBILITY, classic("magnify.exe")),
+    item("Microsoft.OnScreenKeyboard", "Екранна клавіатура", "On-Screen Keyboard", ACCESSIBILITY, classic("osk.exe")),
+    item("Microsoft.Narrator", "Екранний диктор", "Narrator", ACCESSIBILITY, classic("Narrator.exe")),
     item(
         "Microsoft.WindowsUpdate",
         "Оновлення Windows",
@@ -233,6 +316,14 @@ pub fn dispatch(action: CplAction) -> CplDispatchResult {
         CplAction::OpenDisplay => CplDispatchResult::NeedsUi(CplUiRequest::OpenDisplay),
         CplAction::OpenTaskbarSettings => CplDispatchResult::NeedsUi(CplUiRequest::OpenTaskbarSettings),
         CplAction::OpenWindowsUpdate => CplDispatchResult::NeedsUi(CplUiRequest::OpenWindowsUpdate),
+        CplAction::OpenPower => CplDispatchResult::NeedsUi(CplUiRequest::OpenPower),
+        CplAction::OpenDevices => CplDispatchResult::NeedsUi(CplUiRequest::OpenDevices),
+        CplAction::OpenFonts => CplDispatchResult::NeedsUi(CplUiRequest::OpenFonts),
+        CplAction::OpenSystem => CplDispatchResult::NeedsUi(CplUiRequest::OpenSystem),
+        CplAction::OpenUsers => CplDispatchResult::NeedsUi(CplUiRequest::OpenUsers),
+        CplAction::OpenClock => CplDispatchResult::NeedsUi(CplUiRequest::OpenClock),
+        CplAction::OpenDefaults => CplDispatchResult::NeedsUi(CplUiRequest::OpenDefaults),
+        CplAction::OpenSecurity => CplDispatchResult::NeedsUi(CplUiRequest::OpenSecurity),
         CplAction::Classic { file, params, thin_explorer } => {
             let launched = shell_ops::open_classic(file, params, thin_explorer)
                 || classic_fallback(file, params)
@@ -268,7 +359,6 @@ mod tests {
     fn pruned_items_absent() {
         for id in [
             "Microsoft.FolderOptions",
-            "Microsoft.IndexingOptions",
             "Microsoft.SyncCenter",
             "Microsoft.WorkFolders",
             "Microsoft.BitLockerDriveEncryption",
@@ -279,7 +369,6 @@ mod tests {
             "Microsoft.EaseOfAccessCenter",
             "Microsoft.SpeechRecognition",
             "Microsoft.WindowsDefender",
-            "Microsoft.ActionCenter",
             "Microsoft.NotificationAreaIcons",
             "Microsoft.AutoPlay",
             "Microsoft.AdministrativeTools",
@@ -303,16 +392,18 @@ mod tests {
         assert_eq!(action_of("Microsoft.Display"), CplAction::OpenDisplay);
         assert_eq!(action_of("Microsoft.Taskbar"), CplAction::OpenTaskbarSettings);
         assert_eq!(action_of("Microsoft.WindowsUpdate"), CplAction::OpenWindowsUpdate);
+        assert_eq!(action_of("Microsoft.PowerOptions"), CplAction::OpenPower);
+        assert_eq!(action_of("Microsoft.DevicesAndPrinters"), CplAction::OpenDevices);
+        assert_eq!(action_of("Microsoft.Fonts"), CplAction::OpenFonts);
     }
 
     #[test]
     fn classic_routes() {
         assert_eq!(classic_file("Microsoft.Sound"), "mmsys.cpl");
-        assert_eq!(classic_file("Microsoft.PowerOptions"), "powercfg.cpl");
         assert_eq!(classic_file("Microsoft.NetworkAndSharingCenter"), "ncpa.cpl");
         assert_eq!(classic_file("Microsoft.WindowsFirewall"), "firewall.cpl");
         assert_eq!(classic_file("Microsoft.DeviceManager"), "devmgmt.msc");
-        assert_eq!(classic_file("Microsoft.System"), "msinfo32.exe");
+        assert_eq!(action_of("Microsoft.System"), CplAction::OpenSystem);
         assert_eq!(classic_fallback("firewall.cpl", None), Some(("wf.msc", None)));
         assert_eq!(classic_fallback("mmsys.cpl", None), None);
     }
@@ -321,19 +412,19 @@ mod tests {
     fn applet_rows_are_bare_cpl_for_rundll32() {
         for (id, file, params) in [
             ("Microsoft.Sound", "mmsys.cpl", None),
-            ("Microsoft.PowerOptions", "powercfg.cpl", None),
             ("Microsoft.Keyboard", "main.cpl", Some("@1")),
             ("Microsoft.Mouse", "main.cpl", None),
             ("Microsoft.NetworkAndSharingCenter", "ncpa.cpl", None),
             ("Microsoft.InternetOptions", "inetcpl.cpl", None),
             ("Microsoft.WindowsFirewall", "firewall.cpl", None),
-            ("Microsoft.DateAndTime", "timedate.cpl", None),
-            ("Microsoft.RegionAndLanguage", "intl.cpl", None),
             ("Microsoft.ProgramsAndFeatures", "appwiz.cpl", None),
         ] {
             assert_eq!(action_of(id), CplAction::Classic { file, params, thin_explorer: false }, "{id}");
         }
-        assert!(find("Microsoft.DefaultPrograms").is_none());
+        assert_eq!(action_of("Microsoft.DefaultPrograms"), CplAction::OpenDefaults);
+        assert_eq!(action_of("Microsoft.ActionCenter"), CplAction::OpenSecurity);
+        assert_eq!(action_of("Microsoft.DateAndTime"), CplAction::OpenClock);
+        assert_eq!(action_of("Microsoft.UserAccounts"), CplAction::OpenUsers);
         assert_eq!(
             action_of("Microsoft.CredentialManager"),
             CplAction::Classic {
@@ -358,15 +449,10 @@ mod tests {
     }
 
     #[test]
-    fn shell_folders_use_thin_explorer() {
-        for (id, target) in [
-            ("Microsoft.DevicesAndPrinters", "shell:PrintersFolder"),
-            ("Microsoft.Fonts", "shell:Fonts"),
-        ] {
-            assert_eq!(
-                action_of(id),
-                CplAction::Classic { file: "explorer.exe", params: Some(target), thin_explorer: true }
-            );
+    fn no_item_needs_a_thin_explorer() {
+        // The shell folder pages (printers, fonts, …) are LiteShell's own now.
+        for item in ITEMS {
+            assert!(!matches!(item.action(), CplAction::Classic { thin_explorer: true, .. }), "{}", item.canonical);
         }
     }
 

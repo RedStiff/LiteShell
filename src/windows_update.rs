@@ -195,7 +195,7 @@ pub struct ScanResult {
 }
 
 /// Result of downloading + installing a user-selected subset.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum InstallOutcome {
     /// `installed` updates finished; `reboot` — Windows wants a restart (we never reboot).
     Done { installed: u32, reboot: bool },
@@ -480,14 +480,22 @@ pub fn install_by_ids(ids: &[String]) -> InstallOutcome {
         if let Err(err) = downloader.SetUpdates(&selected) {
             return classify_install_err(format!("Downloader.SetUpdates: {err}"));
         }
+        // Titles, for the per-update reasons of a failure.
+        let titles: Vec<String> = (0..selected_count)
+            .map(|i| selected.get_Item(i).and_then(|u| u.Title()).map(|t| t.to_string()).unwrap_or_default())
+            .collect();
         match downloader.Download() {
             Ok(result) => {
                 if let Ok(code) = result.ResultCode() {
                     if code != orcSucceeded && code != orcSucceededWithErrors {
-                        return InstallOutcome::Failed(format!(
-                            "Download result code {}",
-                            code.0
-                        ));
+                        let reasons: Vec<(String, i32)> = (0..selected_count)
+                            .filter_map(|i| {
+                                let r = result.GetUpdateResult(i).ok()?;
+                                let hr = r.HResult().unwrap_or(0);
+                                (hr != 0).then(|| (titles.get(i as usize).cloned().unwrap_or_default(), hr))
+                            })
+                            .collect();
+                        return failed_with(loc::t("завантаження", "download"), code.0, &reasons);
                     }
                 }
             }
@@ -506,10 +514,14 @@ pub fn install_by_ids(ids: &[String]) -> InstallOutcome {
                 let reboot = result.RebootRequired().map(|v| v.as_bool()).unwrap_or(false);
                 if let Some(code) = code {
                     if code != orcSucceeded && code != orcSucceededWithErrors {
-                        return InstallOutcome::Failed(format!(
-                            "Install result code {}",
-                            code.0
-                        ));
+                        let reasons: Vec<(String, i32)> = (0..selected_count)
+                            .filter_map(|i| {
+                                let r = result.GetUpdateResult(i).ok()?;
+                                let hr = r.HResult().unwrap_or(0);
+                                (hr != 0).then(|| (titles.get(i as usize).cloned().unwrap_or_default(), hr))
+                            })
+                            .collect();
+                        return failed_with(loc::t("встановлення", "install"), code.0, &reasons);
                     }
                 }
                 logutil::info(&format!(
@@ -522,6 +534,87 @@ pub fn install_by_ids(ids: &[String]) -> InstallOutcome {
             }
             Err(err) => classify_install_err(format!("Install: {err}")),
         }
+    }
+}
+
+/// Windows Update codes that mean «not with these rights».
+fn needs_admin_hr(hr: i32) -> bool {
+    matches!(hr as u32, 0x8024_0044 | 0x8007_0005 | 0x8024_002E | 0x8024_0020)
+}
+
+/// A Windows Update `HRESULT` in words (the frequent ones).
+pub fn hresult_text(hr: i32) -> String {
+    let words = match hr as u32 {
+        0x8024_0044 => loc::t("потрібні права адміністратора", "administrator rights needed"),
+        0x8007_0005 => loc::t("доступ заборонено", "access denied"),
+        0x8024_0020 => loc::t("потрібна взаємодія з користувачем", "user interaction needed"),
+        0x8024_002E => loc::t("доступ до служби оновлень заблоковано", "access to the update service is blocked"),
+        0x8024_200B => loc::t("не вдалося встановити пакет", "the package failed to install"),
+        0x8024_0022 => loc::t("усі оновлення завершились помилкою", "every update failed"),
+        0x8024_000E => loc::t("помилка в метаданих оновлення", "bad update metadata"),
+        0x8024_0017 => loc::t("оновлення не підходить цьому ПК", "the update does not apply to this PC"),
+        0x8024_A10A => loc::t("служба оновлень зупиняється", "the update service is shutting down"),
+        0x8024_00BB => loc::t("недостатньо місця на диску", "not enough disk space"),
+        0x8007_0070 => loc::t("недостатньо місця на диску", "not enough disk space"),
+        0x8024_402C | 0x8024_401C | 0x8024_4022 => loc::t("немає зв'язку з сервером оновлень", "no connection to the update server"),
+        0x800F_0922 => loc::t("Windows не змогла застосувати оновлення", "Windows could not apply the update"),
+        _ => "",
+    };
+    if words.is_empty() {
+        format!("0x{:08X}", hr as u32)
+    } else {
+        format!("{words} (0x{:08X})", hr as u32)
+    }
+}
+
+/// A failed download / install: `NeedsAdmin` when that is the reason, else every update's own.
+fn failed_with(stage: &str, code: i32, reasons: &[(String, i32)]) -> InstallOutcome {
+    for (title, hr) in reasons {
+        // «Needs administrator» is not a failure: the elevated helper takes over.
+        let line = format!("windows_update: {stage} failed «{title}» {}", hresult_text(*hr));
+        if needs_admin_hr(*hr) { logutil::info(&format!("{line} → elevated helper")) } else { logutil::error(&line) }
+    }
+    // Any one of them: the helper installs the lot (already installed ones are no longer pending).
+    if reasons.iter().any(|(_, hr)| needs_admin_hr(*hr)) {
+        return InstallOutcome::NeedsAdmin;
+    }
+    if reasons.is_empty() {
+        logutil::error(&format!("windows_update: {stage} result code {code}"));
+        return InstallOutcome::Failed(loc::owned(format!("{stage}: код {code}"), format!("{stage}: code {code}")));
+    }
+    InstallOutcome::Failed(
+        reasons.iter().map(|(t, hr)| format!("«{t}»: {}", hresult_text(*hr))).collect::<Vec<_>>().join("; "),
+    )
+}
+
+// ---- installing with administrator rights ----
+
+fn install_result_path() -> PathBuf {
+    logutil::app_dir().join("wu-install-result.json")
+}
+
+/// `liteshell.exe --wu-install <UpdateID>…` (elevated): install and leave the outcome in
+/// `wu-install-result.json` (same user profile) for the shell to read. 0 = done.
+pub fn run_install_helper(ids: &[String]) -> i32 {
+    logutil::init();
+    let ids: Vec<String> = ids.iter().filter(|id| id.chars().all(|c| c.is_ascii_hexdigit() || c == '-')).cloned().collect();
+    let outcome = install_by_ids(&ids);
+    logutil::info(&format!("windows_update: elevated install {outcome:?}"));
+    let code = if matches!(outcome, InstallOutcome::Done { .. } | InstallOutcome::NothingToDo) { 0 } else { 1 };
+    let _ = std::fs::write(install_result_path(), serde_json::to_string(&outcome).unwrap_or_default());
+    code
+}
+
+/// Install with UAC (the helper above), waiting for it — hours at most. Blocking.
+pub fn install_elevated(ids: &[String]) -> InstallOutcome {
+    let _ = std::fs::remove_file(install_result_path());
+    let params = std::iter::once("--wu-install".to_string()).chain(ids.iter().cloned()).collect::<Vec<_>>().join(" ");
+    let run = crate::power_page::run_elevated_wait(&params, 4 * 3600 * 1000);
+    let read = std::fs::read_to_string(install_result_path()).ok().and_then(|t| serde_json::from_str::<InstallOutcome>(&t).ok());
+    match (run, read) {
+        (_, Some(outcome)) => outcome,
+        (Err(err), None) => InstallOutcome::Failed(err),
+        (Ok(()), None) => InstallOutcome::Failed(loc::t("помічник не залишив результату", "the helper left no result").into()),
     }
 }
 

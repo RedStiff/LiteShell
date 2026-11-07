@@ -90,6 +90,126 @@ pub fn percent_to_scalar(percent: u8) -> f32 {
     f32::from(percent.min(100)) / 100.0
 }
 
+/// Volume / mute / default-device changes mark `bar_events::AUDIO` — the bar re-reads the
+/// level on them instead of polling. A thread of its own (MTA: the callbacks come on Core
+/// Audio's threads) that sleeps until the default output device changes and re-binds then.
+pub fn watch() {
+    use std::sync::mpsc;
+    use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolumeCallback;
+    use windows::Win32::Media::Audio::IMMNotificationClient;
+    use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+    let spawned = std::thread::Builder::new().name("liteshell-audio-watch".into()).spawn(|| unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let enumerator: IMMDeviceEnumerator = match CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) {
+            Ok(enumerator) => enumerator,
+            Err(err) => {
+                logutil::info(&format!("audio watch: IMMDeviceEnumerator: {err}"));
+                return;
+            }
+        };
+        let (tx, rx) = mpsc::channel::<()>();
+        let client: IMMNotificationClient = DeviceSink { rebind: std::sync::Mutex::new(tx) }.into();
+        if let Err(err) = enumerator.RegisterEndpointNotificationCallback(&client) {
+            logutil::info(&format!("audio watch: device notifications: {err}"));
+        }
+        let callback: IAudioEndpointVolumeCallback = VolumeSink.into();
+        let mut bound: Option<IAudioEndpointVolume> = None;
+        loop {
+            if let Some(volume) = bound.take() {
+                let _ = volume.UnregisterControlChangeNotify(&callback);
+            }
+            bound = enumerator
+                .GetDefaultAudioEndpoint(eRender, eMultimedia)
+                .and_then(|device| device.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None))
+                .ok();
+            if let Some(volume) = &bound {
+                if let Err(err) = volume.RegisterControlChangeNotify(&callback) {
+                    logutil::info(&format!("audio watch: volume notifications: {err}"));
+                }
+            }
+            crate::bar_events::mark(crate::bar_events::AUDIO);
+            if rx.recv().is_err() {
+                break;
+            }
+            // A device change comes as a burst (state, added, default): one re-bind.
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            while rx.try_recv().is_ok() {}
+        }
+    });
+    if let Err(err) = spawned {
+        logutil::info(&format!("audio watch: thread: {err}"));
+    }
+}
+
+/// Device added / removed / enabled / the default output changed: re-bind the volume sink.
+#[windows_core::implement(windows::Win32::Media::Audio::IMMNotificationClient)]
+struct DeviceSink {
+    rebind: std::sync::Mutex<std::sync::mpsc::Sender<()>>,
+}
+
+impl DeviceSink {
+    fn rebind(&self) {
+        if let Ok(tx) = self.rebind.lock() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+impl windows::Win32::Media::Audio::IMMNotificationClient_Impl for DeviceSink_Impl {
+    fn OnDeviceStateChanged(
+        &self,
+        _id: &windows::core::PCWSTR,
+        _state: windows::Win32::Media::Audio::DEVICE_STATE,
+    ) -> windows::core::Result<()> {
+        self.rebind();
+        Ok(())
+    }
+
+    fn OnDeviceAdded(&self, _id: &windows::core::PCWSTR) -> windows::core::Result<()> {
+        self.rebind();
+        Ok(())
+    }
+
+    fn OnDeviceRemoved(&self, _id: &windows::core::PCWSTR) -> windows::core::Result<()> {
+        self.rebind();
+        Ok(())
+    }
+
+    fn OnDefaultDeviceChanged(
+        &self,
+        flow: windows::Win32::Media::Audio::EDataFlow,
+        _role: windows::Win32::Media::Audio::ERole,
+        _id: &windows::core::PCWSTR,
+    ) -> windows::core::Result<()> {
+        if flow == eRender {
+            self.rebind();
+        }
+        Ok(())
+    }
+
+    fn OnPropertyValueChanged(
+        &self,
+        _id: &windows::core::PCWSTR,
+        _key: &windows::Win32::Foundation::PROPERTYKEY,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+}
+
+/// The level or mute of the default output changed.
+#[windows_core::implement(windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolumeCallback)]
+struct VolumeSink;
+
+impl windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolumeCallback_Impl for VolumeSink_Impl {
+    fn OnNotify(
+        &self,
+        _data: *mut windows::Win32::Media::Audio::AUDIO_VOLUME_NOTIFICATION_DATA,
+    ) -> windows::core::Result<()> {
+        crate::bar_events::mark(crate::bar_events::AUDIO);
+        Ok(())
+    }
+}
+
 fn with_endpoint<T>(f: impl FnOnce(&IAudioEndpointVolume) -> windows::core::Result<T>) -> Result<T, String>
 {
     unsafe {
