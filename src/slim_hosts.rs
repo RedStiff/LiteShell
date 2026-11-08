@@ -647,6 +647,7 @@ pub fn restore_indexer() {
 /// One-shot revert for Explorer shell restore: declutter policies + indexer
 /// (only when the opt-in marker was set). Never deletes binaries.
 pub fn restore_all_for_explorer() {
+    crate::desks::show_all_hidden();
     release_shellhost();
     release_stray_hosts();
     // Folders open in Explorer again (stage 5 keeps the Files verb on while LiteShell runs).

@@ -342,11 +342,44 @@ unsafe extern "system" {
 /// Restore a minimized window. A window of higher integrity (an admin program, Steps
 /// Recorder with uiAccess) refuses `ShowWindow` to LiteShell — UIPI, access denied; the
 /// system's own switch (what Alt+Tab does) still restores it.
+/// `WM_SYSCOMMAND` (SC_MINIMIZE / SC_RESTORE) reaches an elevated app's window where
+/// `ShowWindow` / `ShowWindowAsync` from LiteShell (medium integrity) do nothing — UIPI.
+/// Tested on Task Manager: only the posted command minimized and restored it.
+fn post_syscommand(hwnd: HWND, command: u32) -> bool {
+    unsafe {
+        windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+            Some(hwnd),
+            windows::Win32::UI::WindowsAndMessaging::WM_SYSCOMMAND,
+            WPARAM(command as usize),
+            LPARAM(0),
+        )
+        .is_ok()
+    }
+}
+
 fn restore(hwnd: HWND) {
     unsafe {
-        if !ShowWindow(hwnd, SW_RESTORE).as_bool() && IsIconic(hwnd).as_bool() {
-            SwitchToThisWindow(hwnd, true.into());
-            logutil::info(&format!("task restore hwnd={} via SwitchToThisWindow (UIPI)", hwnd.0 as isize));
+        let _ = ShowWindow(hwnd, SW_RESTORE);
+        if IsIconic(hwnd).as_bool() {
+            let posted = post_syscommand(hwnd, windows::Win32::UI::WindowsAndMessaging::SC_RESTORE);
+            if !posted {
+                SwitchToThisWindow(hwnd, true.into());
+            }
+            logutil::info(&format!(
+                "task restore hwnd={} via {} (UIPI)",
+                hwnd.0 as isize,
+                if posted { "SC_RESTORE" } else { "SwitchToThisWindow" }
+            ));
+        }
+    }
+}
+
+fn minimize(hwnd: HWND) {
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_MINIMIZE);
+        if !IsIconic(hwnd).as_bool() {
+            let posted = post_syscommand(hwnd, windows::Win32::UI::WindowsAndMessaging::SC_MINIMIZE);
+            logutil::info(&format!("task minimize hwnd={} via SC_MINIMIZE (UIPI) posted={posted}", hwnd.0 as isize));
         }
     }
 }
@@ -385,7 +418,7 @@ pub fn activate(hwnd_raw: isize, was_foreground_before_click: bool) {
                 logutil::info(&format!("task restore hwnd={hwnd_raw}"));
             }
             crate::bar_logic::TaskClickAction::Minimize => {
-                let _ = ShowWindow(hwnd, SW_MINIMIZE);
+                minimize(hwnd);
                 // F4.1: sole-shell has nobody to hide the iconic caption — park it off-screen.
                 crate::desktop::park_or_queue(hwnd, "bar minimize");
                 logutil::info(&format!("task minimize hwnd={hwnd_raw}"));

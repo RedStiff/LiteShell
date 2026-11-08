@@ -1242,6 +1242,7 @@ impl GlowSurface {
     ) -> Result<Self, String> {
         let transparent = attrs.transparent;
         let gl_window = unsafe { GlutinWindowContext::new(event_loop, attrs)? };
+        guard_taskbar_created(gl_window.window());
         let gl = Arc::new(unsafe {
             glow::Context::from_loader_function(|symbol| {
                 let Ok(cstr) = std::ffi::CString::new(symbol) else {
@@ -1261,6 +1262,22 @@ impl GlowSurface {
                 )
             };
             logutil::info(&format!("ui GL: {vendor} / {renderer} / {version}"));
+            let (double, alpha, samples) = unsafe {
+                (
+                    gl.get_parameter_i32(0x0C32), // GL_DOUBLEBUFFER
+                    gl.get_parameter_i32(0x0D55), // GL_ALPHA_BITS (compat)
+                    gl.get_parameter_i32(glow::SAMPLES),
+                )
+            };
+            logutil::info(&format!("ui GL: doublebuffer={double} alpha_bits={alpha} samples={samples} transparent={transparent}"));
+            let on = LEGACY_GL_FRAME.load(std::sync::atomic::Ordering::Relaxed);
+            if legacy_gl_frame(&vendor, &version) != on {
+                logutil::info(&format!(
+                    "ui GL: popup styles {} but this GL driver says {} — check `legacy_display_driver`",
+                    if on { "on" } else { "off" },
+                    if on { "modern" } else { "legacy" },
+                ));
+            }
         }
         let egui_glow = new_egui(event_loop, &gl, proxy.clone(), gl_window.window().id());
         Ok(Self {
@@ -1429,7 +1446,14 @@ impl GlowSurface {
             .swap_buffers()
             .map_err(|err| format!("swap_buffers failed: {err}"));
         crate::bar_events::add_time(crate::bar_events::Span::Swap, t3);
+        trace(|| format!("{:#x} swapped {}", self.hwnd().map(|h| h.0 as isize).unwrap_or(0), swapped.is_ok()));
+        let first = swapped.is_ok() && !self.painted;
         self.painted = swapped.is_ok();
+        if first && LEGACY_GL_FRAME.load(std::sync::atomic::Ordering::Relaxed) {
+            if let Some(hwnd) = self.hwnd() {
+                keep_popup_styles(hwnd);
+            }
+        }
         swapped
     }
 
@@ -1966,6 +1990,7 @@ impl ShellApp {
                         crate::fullscreen::install(move || {
                             let _ = fullscreen_proxy.send_event(UserEvent::FullscreenCheck);
                         });
+                        crate::desktop::set_taskman_bar(hwnd);
                         logutil::info(&format!("ui bar hwnd={:?}", hwnd.0));
                     }
                     None => logutil::error("ui bar window has no Win32 HWND"),
@@ -6220,7 +6245,9 @@ impl ShellApp {
             // A hidden flyout keeps no full-size frame buffers: its surface goes to 1×1 (the
             // next show locks the real size before the first paint). App windows keep theirs
             // — their size is the user's.
-            if !pop.app_window {
+            // Not on the legacy GL driver: resizing one window of the shared context there
+            // blanked the bar for a frame on every flyout close (captured frame by frame).
+            if !pop.app_window && !LEGACY_GL_FRAME.load(std::sync::atomic::Ordering::Relaxed) {
                 let tiny = PhysicalSize::new(1u32, 1u32);
                 pop.surface.locked_size = Some(tiny);
                 let window = pop.surface.window();
@@ -9828,6 +9855,8 @@ impl ApplicationHandler<UserEvent> for ShellApp {
             logutil::info("files host: exiting — done");
             return;
         }
+        // Windows other desks keep hidden come back (no desk switching without the shell).
+        crate::desks::show_all_hidden();
         crate::slim_hosts::release_shellhost();
         crate::slim_hosts::release_stray_hosts();
         self.close_wallpaper_picker();
@@ -20260,6 +20289,29 @@ mod start_toggle_tests {
 }
 
 #[cfg(test)]
+mod legacy_gl_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_intel_driver_is_detected() {
+        assert!(legacy_gl_frame("Intel", "3.3.0 - Build 20.19.15.5171"));
+        assert!(legacy_gl_frame("Intel", "4.3.0 - Build 10.18.14.5074"));
+        assert!(!legacy_gl_frame("Intel", "4.6.0 - Build 31.0.101.5590"));
+        assert!(!legacy_gl_frame("Intel", "4.6.0 - Build 27.20.100.9664"));
+        assert!(!legacy_gl_frame("NVIDIA Corporation", "4.6.0 NVIDIA 560.94"));
+        assert!(!legacy_gl_frame("Intel", "4.6.0"));
+    }
+
+    #[test]
+    fn legacy_intel_builds() {
+        assert!(legacy_intel_build("20.19.15.5171"));
+        assert!(!legacy_intel_build("27.20.20913.2000"));
+        assert!(!legacy_intel_build("31.0.101.5590"));
+        assert!(!legacy_intel_build(""));
+    }
+}
+
+#[cfg(test)]
 mod bar_slot_tests {
     use super::*;
 
@@ -21947,6 +21999,284 @@ fn force_keyboard_focus(hwnd: HWND) {
     }
 }
 
+fn taskbar_created_msg() -> u32 {
+    static MSG: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *MSG.get_or_init(|| unsafe {
+        windows::Win32::UI::WindowsAndMessaging::RegisterWindowMessageW(windows::core::w!("TaskbarCreated"))
+    })
+}
+
+thread_local! {
+    /// Windows whose last style write changed nothing (see `WM_WINDOWPOSCHANGING` below).
+    static SKIP_FRAMECHANGED: std::cell::RefCell<Vec<isize>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+thread_local! {
+    /// Windows of this thread inside winit's `TaskbarCreated` handling right now.
+    static TASKBAR_CREATED_BUSY: std::cell::RefCell<Vec<isize>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// winit answers `TaskbarCreated` by re-applying skip-taskbar through `ITaskbarList` **while
+/// holding the window's state lock**; that call sends a message to the taskbar of another
+/// thread / process and waits. A second `TaskbarCreated` (the startup re-broadcasts, an
+/// Explorer restart, the tray agent) arriving during the wait re-enters the same handler,
+/// which takes the lock again — the UI thread hangs for good (a slow i3 laptop: shell and
+/// Files frozen at start, both dumps stuck in `window_state_lock`). The nested one is dropped:
+/// the outer handling re-applies the same state.
+unsafe extern "system" fn taskbar_created_guard(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    id: usize,
+    data: usize,
+) -> LRESULT {
+    use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GWL_EXSTYLE, GWL_STYLE, STYLESTRUCT, SWP_FRAMECHANGED, WINDOWPOS, WM_NCDESTROY,
+        WM_STYLECHANGING, WM_WINDOWPOSCHANGING,
+    };
+    if trace_on() {
+        if msg == 0x0201 || msg == 0x0021 {
+            // WM_LBUTTONDOWN / WM_MOUSEACTIVATE
+            TRACE_UNTIL.store(now_ms() + 400, std::sync::atomic::Ordering::Relaxed);
+        }
+        trace(|| format!("{:#x} msg={msg:#06x} w={:#x} l={:#x}", hwnd.0 as isize, wparam.0, lparam.0));
+    }
+    if msg == WM_NCDESTROY {
+        let _ = unsafe { RemoveWindowSubclass(hwnd, Some(taskbar_created_guard), id) };
+    } else if msg == WM_STYLECHANGING && lparam.0 != 0 && data == KEEP_POPUP_STYLES {
+        let styles = unsafe { &mut *(lparam.0 as *mut STYLESTRUCT) };
+        let which = wparam.0 as i32;
+        if which == GWL_STYLE.0 {
+            // winit re-applies its styles (caption included) on flag changes: keep them off.
+            styles.styleNew = popup_styles(styles.styleNew);
+        }
+        if (which == GWL_STYLE.0 || which == GWL_EXSTYLE.0) && styles.styleNew == styles.styleOld {
+            // …and then forces a frame recalculation, which on the legacy driver blanks the
+            // window for a frame (the bar blinked on clicks). Nothing changed: skip it.
+            SKIP_FRAMECHANGED.with(|s| {
+                let mut s = s.borrow_mut();
+                if !s.contains(&(hwnd.0 as isize)) {
+                    s.push(hwnd.0 as isize);
+                }
+            });
+        }
+    } else if msg == windows::Win32::UI::WindowsAndMessaging::WM_NCACTIVATE && data == KEEP_POPUP_STYLES {
+        // Activation redraws the (absent) frame; on the legacy driver that blanked the window
+        // for a frame — the bar vanished on the click that activated it (captured). lParam -1:
+        // DefWindowProc skips the non-client repaint; winit still sees the focus change.
+        return unsafe { DefSubclassProc(hwnd, msg, wparam, LPARAM(-1)) };
+    } else if msg == WM_WINDOWPOSCHANGING && lparam.0 != 0 && data == KEEP_POPUP_STYLES {
+        let pos = unsafe { &mut *(lparam.0 as *mut WINDOWPOS) };
+        trace(|| format!("{:#x} poschanging after={:#x} flags={:#x}", hwnd.0 as isize, pos.hwndInsertAfter.0 as isize, pos.flags.0));
+        if raise_is_noop(hwnd, pos) {
+            // On the legacy driver any z-order change blanked the window until its next
+            // present: the bar vanished on the click that activated it and when a flyout
+            // closed and handed it the focus (traced). Keep the z-order as it is.
+            pos.flags |= windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER;
+            trace(|| format!("{:#x} activation raise skipped", hwnd.0 as isize));
+        }
+        if pos.flags.contains(SWP_FRAMECHANGED) {
+            let skip = SKIP_FRAMECHANGED.with(|s| {
+                let mut s = s.borrow_mut();
+                let had = s.contains(&(hwnd.0 as isize));
+                s.retain(|h| *h != hwnd.0 as isize);
+                had
+            });
+            if skip {
+                pos.flags &= !SWP_FRAMECHANGED;
+                static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 10 {
+                    logutil::info(&format!("ui: frame recalc skipped on {:#x} (styles unchanged)", hwnd.0 as isize));
+                }
+            }
+        }
+    } else if msg != 0 && msg == taskbar_created_msg() {
+        let key = hwnd.0 as isize;
+        let nested = TASKBAR_CREATED_BUSY.with(|busy| {
+            let mut busy = busy.borrow_mut();
+            let nested = busy.contains(&key);
+            if !nested {
+                busy.push(key);
+            }
+            nested
+        });
+        if nested {
+            return LRESULT(0);
+        }
+        let result = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
+        TASKBAR_CREATED_BUSY.with(|busy| busy.borrow_mut().retain(|h| *h != key));
+        return result;
+    }
+    unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+}
+
+/// The display driver presents a frameless window's image as if it had the standard caption
+/// and border: winit keeps `WS_CAPTION | WS_SIZEBOX` on undecorated windows and trims the frame
+/// in `WM_NCCALCSIZE`, and a legacy Intel ICD (HD 5500, driver 20.19.15) ignores that — all
+/// drawn shifted by the frame (9 × 38 px at 125 %), cut at the edges, clicks beside what they
+/// show. Created without them the window stays empty; changed on its own (GL) thread the next
+/// `SwapBuffers` never returns — so `keep_popup_styles` drops them after the first present, from
+/// another thread (tested on that laptop).
+static LEGACY_GL_FRAME: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+const SURFACE_GUARD_ID: usize = 0x4C53_5442;
+
+/// `bar-trace` beside the settings: for 400 ms after a mouse press, log every message of the
+/// frameless windows and every present (to find what blanks the bar on the legacy driver).
+static TRACE_UNTIL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+fn trace_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| logutil::app_dir().join("bar-trace").exists())
+}
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+fn trace(what: impl FnOnce() -> String) {
+    if trace_on() && now_ms() < TRACE_UNTIL.load(std::sync::atomic::Ordering::Relaxed) {
+        logutil::info(&format!("trace {}", what()));
+    }
+}
+/// Subclass data: this window has lost its caption styles for good.
+const KEEP_POPUP_STYLES: usize = 1;
+
+/// Window styles without the caption, system menu and sizing frame — a plain popup.
+fn popup_styles(style: u32) -> u32 {
+    use windows::Win32::UI::WindowsAndMessaging::{WS_CAPTION, WS_POPUP, WS_SYSMENU, WS_THICKFRAME};
+    (style & !(WS_CAPTION.0 | WS_SYSMENU.0 | WS_THICKFRAME.0)) | WS_POPUP.0
+}
+
+/// After a window's first present only, and from another thread: the legacy driver showed
+/// nothing in windows created without the caption, and its next `SwapBuffers` never returned
+/// when the styles changed on the window's own (GL) thread. From another thread the style
+/// messages reach the window between frames — as when another process changes them (tested).
+/// The reorder that activation does (no move / size / show; after `HWND_TOP` or after the
+/// window it now goes above) of an always-on-top window (the bar, flyouts). LiteShell orders
+/// those itself with `HWND_TOPMOST` / `HWND_NOTOPMOST` / `HWND_BOTTOM`, which pass; for a
+/// normal window (a page the user sized) the raise stays — it must come in front.
+fn raise_is_noop(hwnd: HWND, pos: &windows::Win32::UI::WindowsAndMessaging::WINDOWPOS) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongPtrW, GWL_EXSTYLE, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST, SWP_FRAMECHANGED,
+        SWP_HIDEWINDOW, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, WS_EX_TOPMOST,
+    };
+    let f = pos.flags.0;
+    if f & SWP_NOZORDER.0 != 0
+        || f & SWP_NOMOVE.0 == 0
+        || f & SWP_NOSIZE.0 == 0
+        || f & (SWP_SHOWWINDOW.0 | SWP_HIDEWINDOW.0 | SWP_FRAMECHANGED.0) != 0
+        || [HWND_TOPMOST, HWND_NOTOPMOST, HWND_BOTTOM].contains(&pos.hwndInsertAfter)
+    {
+        return false;
+    }
+    let ex = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+    ex & WS_EX_TOPMOST.0 != 0
+}
+
+fn keep_popup_styles(hwnd: HWND) {
+    unsafe {
+        let _ = windows::Win32::UI::Shell::SetWindowSubclass(
+            hwnd,
+            Some(taskbar_created_guard),
+            SURFACE_GUARD_ID,
+            KEEP_POPUP_STYLES,
+        );
+    }
+    let key = hwnd.0 as isize;
+    std::thread::spawn(move || {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, GWL_STYLE, SWP_FRAMECHANGED,
+            SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+        };
+        let hwnd = HWND(key as *mut c_void);
+        unsafe {
+            let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+            let want = popup_styles(style);
+            if want != style {
+                let _ = SetWindowLongPtrW(hwnd, GWL_STYLE, want as isize);
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
+            }
+            let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
+        }
+    });
+}
+
+/// Intel's pre-DCH drivers (build 10.x … 20.x: Gen7 / Gen8 GPUs, whose last drivers stopped
+/// there) have the offset; DCH drivers (26.x and later) and other vendors do not.
+fn legacy_intel_build(version: &str) -> bool {
+    version
+        .trim()
+        .split('.')
+        .next()
+        .and_then(|m| m.trim().parse::<u32>().ok())
+        .is_some_and(|major| major < 26)
+}
+
+/// The same from the GL strings (a check on the start-up decision).
+fn legacy_gl_frame(vendor: &str, version: &str) -> bool {
+    vendor.to_ascii_lowercase().contains("intel")
+        && version.split("Build").nth(1).is_some_and(legacy_intel_build)
+}
+
+/// An Intel display adapter with a legacy driver (the one that draws the desktop on hybrid
+/// laptops; GL runs on it). Read before any window exists.
+fn legacy_display_driver() -> Option<String> {
+    use windows::Win32::System::Registry::HKEY_LOCAL_MACHINE;
+    const CLASS: &str = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}";
+    (0..8).find_map(|i| {
+        let key = format!(r"{CLASS}\{i:04}");
+        let provider = crate::sysutil::read_sz(HKEY_LOCAL_MACHINE, &key, "ProviderName")?;
+        let version = crate::sysutil::read_sz(HKEY_LOCAL_MACHINE, &key, "DriverVersion")?;
+        (provider.to_ascii_lowercase().contains("intel") && legacy_intel_build(&version))
+            .then(|| format!("{provider} {version}"))
+    })
+}
+
+/// Before the first window: plain popup styles for undecorated windows on a legacy driver.
+/// `frame-popup-on` / `frame-popup-off` beside the settings force it either way.
+pub(crate) fn init_legacy_gl_frame() {
+    let dir = logutil::app_dir();
+    let (on, why) = if dir.join("frame-popup-off").exists() {
+        (false, "frame-popup-off".to_string())
+    } else if dir.join("frame-popup-on").exists() {
+        (true, "frame-popup-on".to_string())
+    } else {
+        match legacy_display_driver() {
+            Some(driver) => (true, driver),
+            None => (false, String::new()),
+        }
+    };
+    LEGACY_GL_FRAME.store(on, std::sync::atomic::Ordering::Relaxed);
+    if on || !why.is_empty() {
+        logutil::info(&format!("ui: frameless windows as plain popups = {on} ({why})"));
+    }
+}
+
+fn guard_taskbar_created(window: &Window) -> Option<HWND> {
+    let Ok(handle) = window.window_handle() else { return None };
+    let RawWindowHandle::Win32(win) = handle.as_raw() else { return None };
+    let hwnd = HWND(win.hwnd.get() as *mut c_void);
+    let _ = taskbar_created_msg();
+    let ok = unsafe {
+        windows::Win32::UI::Shell::SetWindowSubclass(hwnd, Some(taskbar_created_guard), SURFACE_GUARD_ID, 0)
+    };
+    if !ok.as_bool() {
+        logutil::info(&format!("ui: TaskbarCreated guard not set on {:#x}", hwnd.0 as isize));
+    }
+    Some(hwnd)
+}
+
 fn install_frameless_wnd_proc(hwnd: HWND) {
     let key = hwnd.0 as isize;
     if FRAMELESS_WNDPROC_ORIG
@@ -22045,12 +22375,21 @@ impl GlutinWindowContext {
             .build(event_loop, config_template_builder, |configs| {
                 use glutin::config::GlConfig as _;
                 let configs: Vec<_> = configs.collect();
-                configs
+                let pick = configs
                     .iter()
                     .find(|c| !transparent || c.supports_transparency().unwrap_or(false))
                     .or(configs.first())
                     .cloned()
-                    .expect("no matching GL config")
+                    .expect("no matching GL config");
+                logutil::info(&format!(
+                    "ui GL config: {} candidates, picked hw={} transparency={:?} alpha={} samples={} (transparent window={transparent})",
+                    configs.len(),
+                    pick.hardware_accelerated(),
+                    pick.supports_transparency(),
+                    pick.alpha_size(),
+                    pick.num_samples(),
+                ));
+                pick
             })
             .map_err(|err| format!("glutin DisplayBuilder: {err}"))?;
 

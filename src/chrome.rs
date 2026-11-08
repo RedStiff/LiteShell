@@ -426,7 +426,18 @@ pub fn apply_style(ctx: &egui::Context) {
     style.spacing.button_padding = Vec2::new(12.0, 8.0);
     style.animation_time = 0.18;
     style.interaction.selectable_labels = false;
-    ctx.set_style(style);
+    set_style_all(ctx, style, t.dark_chrome);
+}
+
+/// egui keeps a style per theme and follows the **system** theme by default: on a PC in
+/// light mode the dark shell got egui's stock light style for every built-in widget
+/// (checkbox / button text gray 60 on the dark panel — unreadable). Pin the theme and give
+/// both slots LiteShell's style.
+fn set_style_all(ctx: &egui::Context, style: Style, dark: bool) {
+    ctx.set_theme(if dark { egui::Theme::Dark } else { egui::Theme::Light });
+    let style = std::sync::Arc::new(style);
+    ctx.set_style_of(egui::Theme::Dark, style.clone());
+    ctx.set_style_of(egui::Theme::Light, style);
 }
 
 /// `apply_style` for a transparent floating window at «Видимість вікон» `alpha`: the widget
@@ -454,7 +465,7 @@ pub fn apply_style_alpha(ctx: &egui::Context, alpha: f32) {
         w.bg_fill = fade(w.bg_fill);
         w.weak_bg_fill = fade(w.weak_bg_fill);
     }
-    ctx.set_style(style);
+    set_style_all(ctx, style, tokens().dark_chrome);
 }
 
 /// Font bytes are read once per process and shared (`Arc<FontData>`) by every

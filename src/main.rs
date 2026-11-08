@@ -117,6 +117,8 @@ fn main() {
         tray_agent::run();
         return;
     }
+    // Before any window: legacy GL drivers need frameless windows created as plain popups.
+    ui::init_legacy_gl_frame();
     // Elevated helper of the Update page (UAC): write the AU policy and exit.
     let args: Vec<String> = std::env::args().collect();
     // Elevated helper of «Оновлення Windows» (UAC): install the given updates.

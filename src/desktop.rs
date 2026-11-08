@@ -145,6 +145,39 @@ const WINEVENT_SKIPOWNPROCESS: u32 = 2;
 
 type WinEventProc = unsafe extern "system" fn(isize, u32, HWND, i32, i32, u32, u32);
 
+// Undocumented user32 exports (not in every user32.lib): the "taskman" window is the one the
+// system treats as the taskbar — with none registered, Win11 leaves minimized windows as
+// captions at the bottom-left, and LiteShell cannot move an elevated app's window (UIPI).
+#[link(name = "user32", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn SetTaskmanWindow(hwnd: HWND) -> windows::core::BOOL;
+    fn GetTaskmanWindow() -> HWND;
+}
+
+static TASKMAN_BAR: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+/// The bar is the taskbar: Windows then hides minimized windows itself (off-screen, like with
+/// Explorer), elevated ones included. Only while no live taskman window exists (Explorer's).
+pub fn set_taskman_bar(bar: HWND) {
+    TASKMAN_BAR.store(bar.0 as isize, Ordering::SeqCst);
+    claim_taskman();
+}
+
+fn claim_taskman() {
+    let bar = HWND(TASKMAN_BAR.load(Ordering::SeqCst) as *mut core::ffi::c_void);
+    if bar.0.is_null() {
+        return;
+    }
+    unsafe {
+        let current = GetTaskmanWindow();
+        if current == bar || (!current.0.is_null() && IsWindow(Some(current)).as_bool()) {
+            return;
+        }
+        let ok = SetTaskmanWindow(bar).as_bool();
+        logutil::info(&format!("desktop F4: SetTaskmanWindow(bar {:?}) ok={ok} (was {:?})", bar.0, current.0));
+    }
+}
+
 // user32 SetShellWindow — not wrapped in windows 0.61; required so clicks hit our desktop.
 // SetWinEventHook lives behind the `Win32_UI_Accessibility` feature — declared here instead.
 #[link(name = "user32")]
@@ -1134,6 +1167,7 @@ fn claim_shell_window(hwnd: HWND) {
             hwnd.0
         ));
     }
+    claim_taskman();
 }
 
 /// After thin Explorer, re-SetShellWindow even if a stale HWND briefly occupied the slot.
@@ -1164,6 +1198,7 @@ fn force_claim_shell_window(hwnd: HWND) {
             ));
         }
     }
+    claim_taskman();
 }
 
 pub fn show_desktop() {

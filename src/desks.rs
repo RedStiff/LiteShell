@@ -26,6 +26,10 @@ struct DeskFile {
     current: usize,
     /// Pins for each desk (length DESK_COUNT after normalize).
     pins: Vec<Vec<Pin>>,
+    /// Windows a desk switch keeps hidden: shown again at the next start (the HWND → desk
+    /// map lives in memory only — after a restart on another desk they were lost hidden).
+    #[serde(default)]
+    hidden: Vec<isize>,
 }
 
 #[derive(Default)]
@@ -74,7 +78,21 @@ pub fn load() {
             logutil::info("desks: migrated pinned.json → desk 0");
         }
     }
-    let current = file.current.min(DESK_COUNT - 1);
+    // Whatever a switch hid before the restart comes back; the desks start over on the first.
+    let mut shown = 0;
+    for hwnd in &file.hidden {
+        let h = HWND(*hwnd as *mut core::ffi::c_void);
+        unsafe {
+            if IsWindow(Some(h)).as_bool() && !IsWindowVisible(h).as_bool() {
+                let _ = ShowWindow(h, SW_SHOWNA);
+                shown += 1;
+            }
+        }
+    }
+    let current = if file.hidden.is_empty() { file.current.min(DESK_COUNT - 1) } else { 0 };
+    if !file.hidden.is_empty() {
+        logutil::info(&format!("desks: start — {shown} window(s) hidden by a desk switch shown again, desk 0"));
+    }
     let pins = normalize_pins(file.pins);
     if let Ok(mut guard) = state().lock() {
         guard.current = current;
@@ -90,6 +108,7 @@ pub fn save() {
     let file = DeskFile {
         current: guard.current,
         pins: guard.pins.iter().cloned().collect(),
+        hidden: guard.hidden.keys().copied().collect(),
     };
     drop(guard);
     let path = state_path();
@@ -157,6 +176,7 @@ pub fn move_window_to(hwnd: isize, desk: usize) {
         let on_current = desk == guard.current;
         apply_visibility(hwnd, on_current, &mut guard.hidden);
     }
+    save();
 }
 
 fn apply_visibility(hwnd: isize, show: bool, hidden: &mut HashMap<isize, bool>) {
@@ -172,7 +192,10 @@ fn apply_visibility(hwnd: isize, show: bool, hidden: &mut HashMap<isize, bool>) 
             return;
         }
         if show {
-            if hidden.remove(&hwnd).is_some() || !IsWindowVisible(h).as_bool() {
+            // Only what this desk switch hid comes back. A window its own program keeps
+            // hidden (a topmost popup, a tray flyout) was tagged too while it showed for a
+            // moment — showing every hidden one put such a popup over everything, for good.
+            if hidden.remove(&hwnd).is_some() && !IsWindowVisible(h).as_bool() {
                 let _ = ShowWindow(h, SW_SHOWNA);
             }
         } else if IsWindowVisible(h).as_bool() {
@@ -236,6 +259,25 @@ pub fn is_desk_hidden(hwnd: isize) -> bool {
         .unwrap_or(false)
 }
 
+/// Show every window a desk switch hid, back on the first desk (the shell is leaving).
+pub fn show_all_hidden() {
+    let Ok(mut guard) = state().lock() else { return };
+    let hidden: Vec<isize> = guard.hidden.drain().map(|(h, _)| h).collect();
+    for hwnd in &hidden {
+        let h = HWND(*hwnd as *mut core::ffi::c_void);
+        unsafe {
+            if IsWindow(Some(h)).as_bool() && !IsWindowVisible(h).as_bool() {
+                let _ = ShowWindow(h, SW_SHOWNA);
+            }
+        }
+    }
+    guard.current = 0;
+    drop(guard);
+    save();
+    if !hidden.is_empty() {
+        logutil::info(&format!("desks: {} window(s) of other desks shown", hidden.len()));
+    }
+}
 pub fn forget(hwnd: isize) {
     if let Ok(mut guard) = state().lock() {
         guard.hwnd_desk.remove(&hwnd);
