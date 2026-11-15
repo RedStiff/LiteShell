@@ -244,8 +244,6 @@ pub fn tile_size() -> f32 {
 pub fn bar_icon_size() -> f32 {
     (BAR_ICON_SIZE * bar_scale()).round()
 }
-/// Scroll cap inside Wi-Fi / overflow popouts (bar stays 48 DIP).
-pub const OVERFLOW_HEIGHT_DIP: f32 = 280.0;
 /// Tray overflow: title + hint + separator + spacing before the icon grid.
 pub const TRAY_OVERFLOW_HEADER_DIP: f32 = 92.0;
 /// Extra bottom padding so the last row is not clipped by the panel edge.

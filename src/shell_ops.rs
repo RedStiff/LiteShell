@@ -702,24 +702,39 @@ fn xml_attr<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
 
 /// Package root of an AppsFolder item (`System.AppUserModel.PackageInstallPath`).
 fn package_install_path(uri: &str) -> Result<PathBuf, String> {
+    apps_folder_path(uri, w!("System.AppUserModel.PackageInstallPath"))
+}
+
+/// A path-valued property of an AppsFolder item.
+fn apps_folder_path(uri: &str, property: PCWSTR) -> Result<PathBuf, String> {
     let uri_w = wide_null(uri);
     unsafe {
         let item: IShellItem2 = SHCreateItemFromParsingName(PCWSTR(uri_w.as_ptr()), None)
             .map_err(|e| format!("SHCreateItemFromParsingName hr=0x{:08X}", e.code().0 as u32))?;
         let mut key = PROPERTYKEY::default();
-        PSGetPropertyKeyFromName(w!("System.AppUserModel.PackageInstallPath"), &mut key)
+        PSGetPropertyKeyFromName(property, &mut key)
             .map_err(|e| format!("PSGetPropertyKeyFromName hr=0x{:08X}", e.code().0 as u32))?;
         let raw = item
             .GetString(&key)
-            .map_err(|e| format!("PackageInstallPath hr=0x{:08X}", e.code().0 as u32))?;
+            .map_err(|e| format!("property hr=0x{:08X}", e.code().0 as u32))?;
         let path = raw.to_string().unwrap_or_default();
         CoTaskMemFree(Some(raw.0 as *const core::ffi::c_void));
         if path.is_empty() {
-            Err("PackageInstallPath empty".into())
+            Err("property empty".into())
         } else {
             Ok(PathBuf::from(path))
         }
     }
+}
+
+/// The executable behind `aumid` as the Start menu knows it: the shortcut's target for a
+/// desktop program, the manifest's executable for a packaged one.
+pub fn app_exe_for_aumid(aumid: &str) -> Option<PathBuf> {
+    let uri = format!(r"shell:AppsFolder\{aumid}");
+    if let Ok(target) = apps_folder_path(&uri, w!("System.Link.TargetParsingPath")) {
+        return Some(target);
+    }
+    packaged_app_exe(&uri, aumid).ok().map(|(exe, _)| exe)
 }
 
 /// Executable of packaged app `aumid` and whether it is full-trust (Win32).

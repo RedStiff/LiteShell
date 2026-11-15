@@ -311,7 +311,7 @@ fn shell_name(item: &IShellItem, kind: windows::Win32::UI::Shell::SIGDN) -> Opti
     }
 }
 
-fn app_id_from_window(hwnd: isize) -> Option<String> {
+pub(crate) fn app_id_from_window(hwnd: isize) -> Option<String> {
     if hwnd == 0 {
         return None;
     }

@@ -3,6 +3,7 @@
 mod app_icon;
 mod appbar_host;
 mod attention;
+mod layered_present;
 mod bar_events;
 mod audio;
 mod clip_history;

@@ -220,6 +220,14 @@ pub enum UserEvent {
     NetAdminDone(Result<(), String>),
     /// An IP interface changed (`network_page::watch`).
     NetChanged,
+    /// A Bluetooth inquiry (several seconds) finished off the UI thread.
+    BtScanned(Vec<BtDevice>),
+    /// A Bluetooth connect / disconnect / pair finished off the UI thread.
+    BtActionDone {
+        address: String,
+        paired: bool,
+        result: Result<(), String>,
+    },
     /// «Програми й засоби» read (`programs_page::snapshot`).
     ProgramsLoaded(crate::programs_page::Snapshot),
     /// An uninstaller / setup a program page started has ended.
@@ -1180,6 +1188,12 @@ pub(crate) struct GlowSurface {
     destroyed: bool,
     /// For a fresh egui context (`reset_egui`): its repaint callback wakes the loop.
     proxy: EventLoopProxy<UserEvent>,
+    /// The bar: frames go to the window as a layered bitmap (`layered_present`), not by
+    /// `SwapBuffers`. `layered` is the render target, made on the first frame / resize.
+    layered_mode: bool,
+    /// The bar keeps a click-through band (`bar_click_band`); a page takes every click.
+    layered_is_bar: bool,
+    layered: Option<crate::layered_present::LayeredTarget>,
 }
 
 /// An egui context on `gl` for the window `source`: LiteShell's fonts and style, repaints
@@ -1241,8 +1255,19 @@ impl GlowSurface {
         proxy: EventLoopProxy<UserEvent>,
     ) -> Result<Self, String> {
         let transparent = attrs.transparent;
+        // The bar, and the windows the user sizes (Files, the pages): both are transparent
+        // GL windows, and both lost their image on the same system events.
+        let is_bar = attrs.title == "LiteShellBar";
+        let layered_mode = transparent && if is_bar { bar_layered_present() } else { pages_layered_present() };
         let gl_window = unsafe { GlutinWindowContext::new(event_loop, attrs)? };
         guard_taskbar_created(gl_window.window());
+        if layered_mode {
+            if let Ok(handle) = gl_window.window().window_handle() {
+                if let RawWindowHandle::Win32(win) = handle.as_raw() {
+                    crate::layered_present::make_layered(HWND(win.hwnd.get() as *mut c_void));
+                }
+            }
+        }
         let gl = Arc::new(unsafe {
             glow::Context::from_loader_function(|symbol| {
                 let Ok(cstr) = std::ffi::CString::new(symbol) else {
@@ -1293,6 +1318,9 @@ impl GlowSurface {
             painted: false,
             destroyed: false,
             proxy,
+            layered_mode,
+            layered_is_bar: is_bar,
+            layered: None,
         })
     }
 
@@ -1422,6 +1450,38 @@ impl GlowSurface {
         let t2 = Instant::now();
         // egui_glow applies viewport resize/move; snap back before present.
         self.enforce_locked_geom();
+        if self.layered_mode {
+            if let Some(result) = self.paint_layered() {
+                crate::bar_events::add_time(crate::bar_events::Span::GlPaint, t2);
+                let raw = self.hwnd().map(|h| h.0 as isize).unwrap_or(0);
+                trace(|| format!("{raw:#x} layered {}", result.is_ok()));
+                if trace_on() {
+                    ring_note(format!("{raw:#x} layered {}", result.is_ok()));
+                }
+                match result {
+                    Ok(()) => {
+                        self.painted = true;
+                        return Ok(());
+                    }
+                    // An invisible bar is worse than a blinking one.
+                    Err(err) => logutil::error(&format!("ui bar: {err} — presenting by SwapBuffers")),
+                }
+            } else {
+                logutil::error("ui bar: layered target failed — presenting by SwapBuffers");
+            }
+            // No render target (FBO / DIB failed) or no layered update: GL from now on.
+            self.layered_mode = false;
+            if let Some(target) = self.layered.take() {
+                target.destroy(&self.gl);
+            }
+            if let Some(hwnd) = self.hwnd() {
+                crate::layered_present::forget(hwnd);
+                unsafe {
+                    let ex = GetWindowLongW(hwnd, GWL_EXSTYLE);
+                    SetWindowLongW(hwnd, GWL_EXSTYLE, ex & !(WS_EX_LAYERED.0 as i32));
+                }
+            }
+        }
         unsafe {
             if self.transparent {
                 self.gl.clear_color(0.0, 0.0, 0.0, 0.0);
@@ -1447,6 +1507,9 @@ impl GlowSurface {
             .map_err(|err| format!("swap_buffers failed: {err}"));
         crate::bar_events::add_time(crate::bar_events::Span::Swap, t3);
         trace(|| format!("{:#x} swapped {}", self.hwnd().map(|h| h.0 as isize).unwrap_or(0), swapped.is_ok()));
+        if trace_on() {
+            ring_note(format!("{:#x} swapped {}", self.hwnd().map(|h| h.0 as isize).unwrap_or(0), swapped.is_ok()));
+        }
         let first = swapped.is_ok() && !self.painted;
         self.painted = swapped.is_ok();
         if first && LEGACY_GL_FRAME.load(std::sync::atomic::Ordering::Relaxed) {
@@ -1457,12 +1520,41 @@ impl GlowSurface {
         swapped
     }
 
+    /// The frame into the layered target and on to the window; `None` when no target
+    /// could be made.
+    fn paint_layered(&mut self) -> Option<Result<(), String>> {
+        let size = self.window().inner_size();
+        let (w, h) = (size.width.max(1) as i32, size.height.max(1) as i32);
+        if self.layered.as_ref().is_some_and(|t| t.size() != (w, h)) {
+            if let Some(old) = self.layered.take() {
+                old.destroy(&self.gl);
+            }
+        }
+        if self.layered.is_none() {
+            self.layered = Some(crate::layered_present::LayeredTarget::new(&self.gl, w, h)?);
+        }
+        let hwnd = self.hwnd()?;
+        let target = self.layered.as_ref()?;
+        target.bind(&self.gl);
+        unsafe {
+            self.gl.clear_color(0.0, 0.0, 0.0, 0.0);
+            self.gl.clear(glow::COLOR_BUFFER_BIT);
+        }
+        self.egui_glow.paint(self.gl_window.window());
+        crate::layered_present::make_layered(hwnd);
+        let band = if self.layered_is_bar { bar_click_band() } else { None };
+        Some(target.present(&self.gl, hwnd, band))
+    }
+
     fn destroy(&mut self) {
         if std::mem::replace(&mut self.destroyed, true) {
             return;
         }
         // The context is shared: current on this window's surface while its GL objects go.
         let _ = self.make_current();
+        if let Some(target) = self.layered.take() {
+            target.destroy(&self.gl);
+        }
         self.egui_glow.destroy();
     }
 }
@@ -1695,6 +1787,11 @@ struct ShellApp {
     task_menu_target: Option<TaskMenuTarget>,
     settings: Settings,
     bt_devices: Vec<BtDevice>,
+    /// Unpaired devices the last inquiry found (the radio cache may not keep them).
+    bt_found: Vec<BtDevice>,
+    bt_scanning: bool,
+    /// The device a connect / disconnect / pair is running for.
+    bt_busy: Option<String>,
     launcher_folders: Vec<LauncherFolder>,
     open_launcher_folder: Option<String>,
     hidden_apps: Vec<String>,
@@ -1928,6 +2025,9 @@ impl ShellApp {
                 s
             },
             bt_devices: Vec::new(),
+            bt_found: Vec::new(),
+            bt_scanning: false,
+            bt_busy: None,
             launcher_folders,
             open_launcher_folder: None,
             hidden_apps: hidden_apps::load(),
@@ -6037,10 +6137,7 @@ impl ShellApp {
             PopoutId::Volume => {
                 self.volume_state = audio::probe();
             }
-            PopoutId::Bluetooth => {
-                self.status = status::probe();
-                self.bt_devices = status::list_bluetooth_devices(true);
-            }
+            PopoutId::Bluetooth => self.prepare_bt_popout(),
             PopoutId::Calendar => {
                 self.toast_remove_denied = false;
                 self.refresh_toasts();
@@ -7004,11 +7101,92 @@ impl ShellApp {
         if !self.popout_visible(PopoutId::Bluetooth) {
             return;
         }
-        self.bt_devices = status::list_bluetooth_devices(false);
         self.status = status::probe();
+        // A cache read while an inquiry / pairing holds the radio may wait on it too;
+        // their completion events refresh the list.
+        if !self.bt_scanning && self.bt_busy.is_none() {
+            self.refresh_bt_cached();
+        }
+    }
+
+    /// Opening the flyout: the radio cache is instant; the inquiry runs in the background.
+    fn prepare_bt_popout(&mut self) {
+        self.status = status::probe();
+        self.refresh_bt_cached();
+        self.start_bt_scan();
+    }
+
+    fn refresh_bt_cached(&mut self) {
+        self.bt_devices =
+            status::merge_bt_devices(status::list_bluetooth_devices(false), &self.bt_found);
+        self.redraw_bt_popout();
+    }
+
+    fn redraw_bt_popout(&self) {
         if let Some(pop) = self.popout(PopoutId::Bluetooth) {
             pop.surface.window().request_redraw();
         }
+    }
+
+    /// `BluetoothFindFirstDevice` with an inquiry blocks for seconds — never on the UI thread.
+    fn start_bt_scan(&mut self) {
+        if self.bt_scanning || !self.status.bluetooth_present {
+            return;
+        }
+        self.bt_scanning = true;
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let devices = status::list_bluetooth_devices(true);
+            let _ = proxy.send_event(UserEvent::BtScanned(devices));
+        });
+        self.redraw_bt_popout();
+    }
+
+    fn on_bt_scanned(&mut self, devices: Vec<BtDevice>) {
+        self.bt_scanning = false;
+        self.bt_found = devices.into_iter().filter(|d| !d.remembered).collect();
+        self.refresh_bt_cached();
+    }
+
+    /// Connect / disconnect / pair can block for long (pairing waits on the system PIN
+    /// dialog): a hung flyout gets a DWM ghost frame, so these run off the UI thread.
+    fn start_bt_action(&mut self, cmd: BarCmd) {
+        if self.bt_busy.is_some() {
+            return;
+        }
+        type BtAction = fn(&str) -> Result<(), String>;
+        let (address, action, paired): (String, BtAction, bool) = match cmd {
+            BarCmd::ConnectBluetooth { address } => {
+                (address, status::connect_bluetooth_device, false)
+            }
+            BarCmd::DisconnectBluetooth { address } => {
+                (address, status::disconnect_bluetooth_device, false)
+            }
+            BarCmd::PairBluetooth { address } => (address, status::pair_bluetooth_device, true),
+            _ => return,
+        };
+        self.bt_busy = Some(address.clone());
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let result = action(&address);
+            let _ = proxy.send_event(UserEvent::BtActionDone {
+                address,
+                paired,
+                result,
+            });
+        });
+        self.redraw_bt_popout();
+    }
+
+    fn on_bt_action_done(&mut self, address: String, paired: bool, result: Result<(), String>) {
+        self.bt_busy = None;
+        match &result {
+            Err(err) => logutil::info(&format!("bluetooth action {address}: {err}")),
+            Ok(()) if paired => self.bt_found.retain(|d| d.address != address),
+            Ok(()) => {}
+        }
+        self.status = status::probe();
+        self.refresh_bt_cached();
     }
 
     /// A bar flyout is open (floating windows do not count — they are not tied to the bar).
@@ -7540,6 +7718,8 @@ impl ShellApp {
             windows_of_same_app(&tasks, target.hwnd)
         });
         let bt_devices = self.bt_devices.clone();
+        let bt_scanning = self.bt_scanning;
+        let bt_busy = self.bt_busy.clone();
         let settings = self.settings.clone();
         let calendar_year = self.calendar_year;
         let calendar_month = self.calendar_month;
@@ -7763,7 +7943,13 @@ impl ShellApp {
                                             paint_volume_panel(ui, &volume)
                                         }
                                     }
-                                    PopoutId::Bluetooth => paint_bt_panel(ui, &status, &bt_devices),
+                                    PopoutId::Bluetooth => paint_bt_panel(
+                                        ui,
+                                        &status,
+                                        &bt_devices,
+                                        bt_scanning,
+                                        bt_busy.as_deref(),
+                                    ),
                                     PopoutId::Settings => paint_bar_tools_panel(ui),
                                     PopoutId::ControlPanel => paint_cpl_panel(ui),
                                     PopoutId::WinX => paint_winx_panel(ui),
@@ -8467,6 +8653,7 @@ impl ShellApp {
             BarCmd::ToggleBluetooth => {
                 if self.quick_settings {
                     self.hide_popout(PopoutId::Volume, event_loop);
+                    self.prepare_bt_popout();
                     self.show_popout(PopoutId::Bluetooth, event_loop);
                 } else {
                     self.toggle_popout(PopoutId::Bluetooth, event_loop);
@@ -8584,7 +8771,7 @@ impl ShellApp {
             BarCmd::SetBluetooth { on } => {
                 let _ = status::set_bluetooth_connectable(on);
                 self.status = status::probe();
-                self.bt_devices = status::list_bluetooth_devices(false);
+                self.refresh_bt_cached();
                 if self.quick_settings {
                     if let Some(pop) = self.popout(PopoutId::Volume) {
                         pop.surface.window().request_redraw();
@@ -8838,7 +9025,7 @@ impl ShellApp {
                 let toast = self.balloon.as_ref().filter(|(b, _)| b.callback == 0).map(|(b, _)| b.uid);
                 if let Some((id, aumid)) = self.toast_sender.take() {
                     if toast == Some(id) {
-                        notifications::launch_sender(&aumid);
+                        notifications::open_sender(&aumid, &self.bar_skip_hwnds());
                     }
                 }
                 if let Some((id, path)) = self.shot_open.take() {
@@ -8890,30 +9077,12 @@ impl ShellApp {
                 self.hide_popout(PopoutId::WinX, event_loop);
             }
             BarCmd::RefreshBluetooth => {
-                self.bt_devices = status::list_bluetooth_devices(true);
                 self.status = status::probe();
+                self.start_bt_scan();
             }
-            BarCmd::ConnectBluetooth { address } => {
-                if let Err(err) = status::connect_bluetooth_device(&address) {
-                    logutil::info(&format!("bluetooth connect: {err}"));
-                }
-                self.bt_devices = status::list_bluetooth_devices(false);
-                self.status = status::probe();
-            }
-            BarCmd::DisconnectBluetooth { address } => {
-                if let Err(err) = status::disconnect_bluetooth_device(&address) {
-                    logutil::info(&format!("bluetooth disconnect: {err}"));
-                }
-                self.bt_devices = status::list_bluetooth_devices(false);
-                self.status = status::probe();
-            }
-            BarCmd::PairBluetooth { address } => {
-                if let Err(err) = status::pair_bluetooth_device(&address) {
-                    logutil::info(&format!("bluetooth pair: {err}"));
-                }
-                self.bt_devices = status::list_bluetooth_devices(true);
-                self.status = status::probe();
-            }
+            cmd @ (BarCmd::ConnectBluetooth { .. }
+            | BarCmd::DisconnectBluetooth { .. }
+            | BarCmd::PairBluetooth { .. }) => self.start_bt_action(cmd),
             BarCmd::RefreshToasts => {
                 self.refresh_toasts();
             }
@@ -8937,7 +9106,7 @@ impl ShellApp {
             }
             BarCmd::LaunchToastSender(aumid) => {
                 self.dismiss_for_launch(event_loop);
-                notifications::launch_sender(&aumid);
+                notifications::open_sender(&aumid, &self.bar_skip_hwnds());
             }
             BarCmd::OpenTaskMgr => {
                 self.dismiss_for_launch(event_loop);
@@ -9722,6 +9891,12 @@ impl ApplicationHandler<UserEvent> for ShellApp {
             UserEvent::NetLoaded(snap) => self.on_net_loaded(snap, event_loop),
             UserEvent::NetAdminDone(result) => self.on_net_admin_done(result),
             UserEvent::NetChanged => self.on_net_changed(),
+            UserEvent::BtScanned(devices) => self.on_bt_scanned(devices),
+            UserEvent::BtActionDone {
+                address,
+                paired,
+                result,
+            } => self.on_bt_action_done(address, paired, result),
             UserEvent::ProgramsLoaded(snap) => self.on_programs_loaded(snap, event_loop),
             UserEvent::ProgramsActionDone(result) => self.on_programs_action_done(result),
             UserEvent::FirewallLoaded(snap) => self.on_firewall_loaded(snap, event_loop),
@@ -16111,7 +16286,13 @@ fn paint_volume_panel(ui: &mut egui::Ui, volume: &VolumeState) -> BarCmd {
     cmd
 }
 
-fn paint_bt_panel(ui: &mut egui::Ui, status: &StatusChips, devices: &[BtDevice]) -> BarCmd {
+fn paint_bt_panel(
+    ui: &mut egui::Ui,
+    status: &StatusChips,
+    devices: &[BtDevice],
+    scanning: bool,
+    busy: Option<&str>,
+) -> BarCmd {
     let mut cmd = BarCmd::None;
     // Same discipline as the calendar flyout: measure once, then every chrome row is a
     // fixed rect of that width. Unconstrained `horizontal` + `right_to_left` buttons
@@ -16134,11 +16315,16 @@ fn paint_bt_panel(ui: &mut egui::Ui, status: &StatusChips, devices: &[BtDevice])
         Pos2::new(head.max.x - REFRESH_W, head.min.y),
         Vec2::new(REFRESH_W, ROW_H),
     );
+    let refresh_label = if scanning {
+        loc::t("Пошук…", "Scanning…")
+    } else {
+        loc::t("Оновити", "Refresh")
+    };
     if fixed_button(
         ui,
         refresh_rect,
-        true,
-        Button::new(loc::t("Оновити", "Refresh"))
+        !scanning && status.bluetooth_present,
+        Button::new(refresh_label)
             .fill(chrome::elevated())
             .corner_radius(chrome::row_rounding()),
     )
@@ -16217,9 +16403,17 @@ fn paint_bt_panel(ui: &mut egui::Ui, status: &StatusChips, devices: &[BtDevice])
     }
 
     ui.separator();
+    // The list gets what is left of the flyout's largest height, not a fixed 280: the
+    // header rows above plus 280 ran past BT_HEIGHT_DIP and cut the last devices off.
+    // `min_scrolled_height` lets it grow past the window's current (smaller) size, so the
+    // fit can enlarge the window when more devices show up; auto-shrink keeps it short.
+    let used_above = ui.cursor().min.y - ui.max_rect().min.y;
+    let list_budget =
+        (BT_HEIGHT_DIP - f32::from(chrome::PAD_PANEL) * 2.0 - used_above - 2.0).max(ROW_H * 2.0);
     egui::ScrollArea::vertical()
         .id_salt("bt-devices")
-        .max_height(chrome::OVERFLOW_HEIGHT_DIP)
+        .max_height(list_budget)
+        .min_scrolled_height(list_budget)
         .auto_shrink([false, true])
         .show(ui, |ui| {
             let row_w = ui.available_width().min(content_w);
@@ -16238,6 +16432,8 @@ fn paint_bt_panel(ui: &mut egui::Ui, status: &StatusChips, devices: &[BtDevice])
                     DEVICE_ACTION_W,
                     if device.connected { "● " } else { "○ " },
                     &device.name,
+                    busy,
+                    &device.address,
                     if device.connected {
                         loc::t("Від'єднати", "Disconnect")
                     } else {
@@ -16258,7 +16454,14 @@ fn paint_bt_panel(ui: &mut egui::Ui, status: &StatusChips, devices: &[BtDevice])
                 );
             }
             ui.separator();
-            ui.colored_label(chrome::muted(), loc::t("Доступні", "Available"));
+            ui.colored_label(
+                chrome::muted(),
+                if scanning {
+                    loc::t("Доступні — пошук…", "Available — scanning…")
+                } else {
+                    loc::t("Доступні", "Available")
+                },
+            );
             if other.is_empty() {
                 ui.allocate_ui_with_layout(
                     Vec2::new(row_w, 0.0),
@@ -16267,7 +16470,11 @@ fn paint_bt_panel(ui: &mut egui::Ui, status: &StatusChips, devices: &[BtDevice])
                         ui.set_max_width(row_w);
                         muted_wrapped(
                             ui,
-                            loc::t("Немає — натисніть Оновити", "None — Refresh to scan"),
+                            if scanning {
+                                loc::t("Шукаю пристрої поблизу…", "Looking for nearby devices…")
+                            } else {
+                                loc::t("Немає — натисніть Оновити", "None — Refresh to scan")
+                            },
                         );
                     },
                 );
@@ -16281,6 +16488,8 @@ fn paint_bt_panel(ui: &mut egui::Ui, status: &StatusChips, devices: &[BtDevice])
                     DEVICE_ACTION_W,
                     "○ ",
                     &device.name,
+                    busy,
+                    &device.address,
                     loc::t("Сполучити", "Pair"),
                     || BarCmd::PairBluetooth {
                         address: device.address.clone(),
@@ -16300,10 +16509,15 @@ fn bt_device_row(
     action_w: f32,
     mark: &str,
     name: &str,
+    busy: Option<&str>,
+    address: &str,
     action_label: &str,
     action: impl FnOnce() -> BarCmd,
     cmd: &mut BarCmd,
 ) {
+    // One Bluetooth action at a time; the row it runs for says so.
+    let this_busy = busy == Some(address);
+    let action_label = if this_busy { "…" } else { action_label };
     let (row, _) = ui.allocate_exact_size(Vec2::new(row_w, row_h), Sense::hover());
     let action_rect = Rect::from_min_size(
         Pos2::new(row.max.x - action_w, row.min.y),
@@ -16332,7 +16546,7 @@ fn bt_device_row(
     if fixed_button(
         ui,
         action_rect,
-        true,
+        busy.is_none(),
         Button::new(action_label)
             .fill(chrome::elevated())
             .corner_radius(chrome::row_rounding()),
@@ -21611,6 +21825,11 @@ fn apply_immersive_dark(hwnd: HWND, dark: bool) {
 
 /// N2 — `WS_EX_LAYERED` + `LWA_ALPHA` (70–100% Free popouts; never the bar).
 fn apply_hwnd_opacity(hwnd: HWND, opacity: f32) {
+    // Presented by `UpdateLayeredWindow` (per-pixel alpha): `SetLayeredWindowAttributes`
+    // on such a window makes every later update fail.
+    if crate::layered_present::is_layered(hwnd) {
+        return;
+    }
     let alpha = (opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
     unsafe {
         let style = GetWindowLongW(hwnd, GWL_EXSTYLE);
@@ -21760,6 +21979,40 @@ struct BarClickThrough {
 }
 
 static BAR_CLICK_THROUGH: std::sync::Mutex<Option<BarClickThrough>> = std::sync::Mutex::new(None);
+
+/// The bar's click-through band for the layered bitmap (`frameless_wnd_proc` makes the same
+/// band `HTTRANSPARENT`).
+fn bar_click_band() -> Option<crate::layered_present::Band> {
+    use crate::layered_present::Band;
+    let band = BAR_CLICK_THROUGH.lock().ok().and_then(|g| *g)?;
+    let px = band.overflow_px.max(0);
+    Some(match band.edge {
+        BarEdge::Bottom => Band::Top(px),
+        BarEdge::Top => Band::Bottom(px),
+        BarEdge::Left => Band::Right(px),
+        BarEdge::Right => Band::Left(px),
+    })
+}
+
+/// The bar presents as a layered window unless `bar-gl-present` beside the settings says
+/// otherwise (the old `SwapBuffers` path, for comparison).
+fn pages_layered_present() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !logutil::app_dir().join("pages-gl-present").exists();
+        logutil::info(&format!("ui pages: present as layered windows = {on}"));
+        on
+    })
+}
+
+fn bar_layered_present() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !logutil::app_dir().join("bar-gl-present").exists();
+        logutil::info(&format!("ui bar: present as layered window = {on}"));
+        on
+    })
+}
 static BAR_HIT_HWNDS: std::sync::Mutex<Vec<isize>> = std::sync::Mutex::new(Vec::new());
 
 fn set_bar_click_through(edge: BarEdge, overflow_px: i32, hwnds: &[isize]) {
@@ -22042,8 +22295,26 @@ unsafe extern "system" fn taskbar_created_guard(
             TRACE_UNTIL.store(now_ms() + 400, std::sync::atomic::Ordering::Relaxed);
         }
         trace(|| format!("{:#x} msg={msg:#06x} w={:#x} l={:#x}", hwnd.0 as isize, wparam.0, lparam.0));
+        let mut extra = String::new();
+        if (msg == 0x0046 || msg == 0x0047) && lparam.0 != 0 {
+            // WM_WINDOWPOSCHANGING / CHANGED: what moves the window.
+            let p = unsafe { &*(lparam.0 as *const WINDOWPOS) };
+            extra = format!(
+                " pos after={:#x} ({},{}) {}x{} flags={:#x}",
+                p.hwndInsertAfter.0 as isize, p.x, p.y, p.cx, p.cy, p.flags.0
+            );
+            trace(|| format!(" {extra}"));
+        }
+        ring_note(format!("{:#x} msg={msg:#06x} w={:#x} l={:#x}{extra}", hwnd.0 as isize, wparam.0, lparam.0));
+    }
+    if msg == WM_STYLECHANGING && lparam.0 != 0 && wparam.0 as i32 == GWL_EXSTYLE.0 && crate::layered_present::is_layered(hwnd) {
+        // winit rebuilds the extended style from its flags (every `set_resizable` of the
+        // bar) and drops WS_EX_LAYERED — the bar's frames then had nowhere to go.
+        let styles = unsafe { &mut *(lparam.0 as *mut STYLESTRUCT) };
+        styles.styleNew |= windows::Win32::UI::WindowsAndMessaging::WS_EX_LAYERED.0;
     }
     if msg == WM_NCDESTROY {
+        crate::layered_present::forget(hwnd);
         let _ = unsafe { RemoveWindowSubclass(hwnd, Some(taskbar_created_guard), id) };
     } else if msg == WM_STYLECHANGING && lparam.0 != 0 && data == KEEP_POPUP_STYLES {
         let styles = unsafe { &mut *(lparam.0 as *mut STYLESTRUCT) };
@@ -22136,6 +22407,37 @@ fn now_ms() -> u64 {
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
 }
+/// `bar-trace`: the last 2 s of messages and presents of our frameless windows, kept in
+/// memory and written out by `ring_dump` (for an event that comes *after* the blink).
+static MSG_RING: std::sync::Mutex<std::collections::VecDeque<(u64, String)>> =
+    std::sync::Mutex::new(std::collections::VecDeque::new());
+fn ring_note(line: String) {
+    let now = now_ms();
+    if let Ok(mut ring) = MSG_RING.lock() {
+        while ring.front().is_some_and(|(t, _)| now.saturating_sub(*t) > 2000) || ring.len() > 4000 {
+            ring.pop_front();
+        }
+        ring.push_back((now, line));
+    }
+}
+pub(crate) fn ring_dump(reason: &str) {
+    if !trace_on() {
+        return;
+    }
+    let lines: Vec<(u64, String)> = MSG_RING.lock().map(|r| r.iter().cloned().collect()).unwrap_or_default();
+    let mut out = format!("ring dump ({reason}), {} entries:", lines.len());
+    for (t, l) in lines {
+        out.push_str(&format!("\n  {t} {l}"));
+    }
+    logutil::info(&out);
+}
+
+/// Opens the `bar-trace` window from elsewhere (another program's appbar request).
+pub(crate) fn trace_for(ms: u64) {
+    if trace_on() {
+        TRACE_UNTIL.store(now_ms() + ms, std::sync::atomic::Ordering::Relaxed);
+    }
+}
 fn trace(what: impl FnOnce() -> String) {
     if trace_on() && now_ms() < TRACE_UNTIL.load(std::sync::atomic::Ordering::Relaxed) {
         logutil::info(&format!("trace {}", what()));
@@ -22155,9 +22457,9 @@ fn popup_styles(style: u32) -> u32 {
 /// when the styles changed on the window's own (GL) thread. From another thread the style
 /// messages reach the window between frames — as when another process changes them (tested).
 /// The reorder that activation does (no move / size / show; after `HWND_TOP` or after the
-/// window it now goes above) of an always-on-top window (the bar, flyouts). LiteShell orders
-/// those itself with `HWND_TOPMOST` / `HWND_NOTOPMOST` / `HWND_BOTTOM`, which pass; for a
-/// normal window (a page the user sized) the raise stays — it must come in front.
+/// window it now goes above) of an always-on-top window (the bar, flyouts), and a repeated
+/// `HWND_TOPMOST` while nothing visible covers it. `HWND_NOTOPMOST` / `HWND_BOTTOM` (under a
+/// full-screen app) pass; a normal window (a page the user sized) keeps its raise.
 fn raise_is_noop(hwnd: HWND, pos: &windows::Win32::UI::WindowsAndMessaging::WINDOWPOS) -> bool {
     use windows::Win32::UI::WindowsAndMessaging::{
         GetWindowLongPtrW, GWL_EXSTYLE, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST, SWP_FRAMECHANGED,
@@ -22168,12 +22470,57 @@ fn raise_is_noop(hwnd: HWND, pos: &windows::Win32::UI::WindowsAndMessaging::WIND
         || f & SWP_NOMOVE.0 == 0
         || f & SWP_NOSIZE.0 == 0
         || f & (SWP_SHOWWINDOW.0 | SWP_HIDEWINDOW.0 | SWP_FRAMECHANGED.0) != 0
-        || [HWND_TOPMOST, HWND_NOTOPMOST, HWND_BOTTOM].contains(&pos.hwndInsertAfter)
+        || [HWND_NOTOPMOST, HWND_BOTTOM].contains(&pos.hwndInsertAfter)
     {
         return false;
     }
     let ex = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
-    ex & WS_EX_TOPMOST.0 != 0
+    if ex & WS_EX_TOPMOST.0 == 0 {
+        return false;
+    }
+    // LiteShell's own re-topmost (each foreground change, `fullscreen::place_bar`): only a
+    // move when a visible window overlaps it from above.
+    pos.hwndInsertAfter != HWND_TOPMOST || !overlapped_from_above(hwnd)
+}
+
+fn overlapped_from_above(hwnd: HWND) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindow, GetWindowRect, IsWindowVisible, GW_HWNDPREV};
+    unsafe {
+        let mut me = RECT::default();
+        if GetWindowRect(hwnd, &mut me).is_err() {
+            return true;
+        }
+        let mut above = GetWindow(hwnd, GW_HWNDPREV).unwrap_or_default();
+        while !above.0.is_null() {
+            let mut r = RECT::default();
+            if IsWindowVisible(above).as_bool()
+                && !popout_is_cloaked(above)
+                && GetWindowRect(above, &mut r).is_ok()
+                && r.left < me.right
+                && me.left < r.right
+                && r.top < me.bottom
+                && me.top < r.bottom
+            {
+                return true;
+            }
+            above = GetWindow(above, GW_HWNDPREV).unwrap_or_default();
+        }
+    }
+    false
+}
+
+fn popout_is_cloaked(hwnd: HWND) -> bool {
+    let mut cloaked = 0u32;
+    unsafe {
+        windows::Win32::Graphics::Dwm::DwmGetWindowAttribute(
+            hwnd,
+            windows::Win32::Graphics::Dwm::DWMWA_CLOAKED,
+            &mut cloaked as *mut u32 as *mut core::ffi::c_void,
+            4,
+        )
+        .is_ok()
+            && cloaked != 0
+    }
 }
 
 fn keep_popup_styles(hwnd: HWND) {

@@ -560,6 +560,19 @@ pub fn list_bluetooth_devices(inquiry: bool) -> Vec<BtDevice> {
     }
 }
 
+/// The radio cache (`list_bluetooth_devices(false)`) plus the unpaired devices the last
+/// inquiry found: a cache read must not drop what a scan has just shown.
+pub fn merge_bt_devices(cached: Vec<BtDevice>, found: &[BtDevice]) -> Vec<BtDevice> {
+    let mut devices = cached;
+    for device in found {
+        if !devices.iter().any(|d| d.address == device.address) {
+            devices.push(device.clone());
+        }
+    }
+    devices.sort_by(|a, b| b.connected.cmp(&a.connected).then(a.name.cmp(&b.name)));
+    devices
+}
+
 pub fn set_bluetooth_connectable(on: bool) -> bool {
     with_bluetooth_radio(|radio| unsafe {
         BluetoothEnableIncomingConnections(Some(radio), on).as_bool()

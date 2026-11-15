@@ -137,6 +137,34 @@ fn write_back(cmd: &AppBarCommand, abd: AppBarData3264) -> bool {
     true
 }
 
+/// Diagnostics: who talks to the taskbar, with its window as it is right now (the caller
+/// waits in `SendMessage`, so a short-lived window still exists here).
+fn log_sender(cmd: &AppBarCommand) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetClassNameW, GetWindowLongW, GetWindowRect, IsWindowVisible, GWL_EXSTYLE, GWL_STYLE,
+    };
+    let hwnd = HWND(cmd.abd.hwnd32 as usize as *mut core::ffi::c_void);
+    let mut class = [0u16; 128];
+    let n = unsafe { GetClassNameW(hwnd, &mut class) } as usize;
+    let mut wr = RECT::default();
+    let _ = unsafe { GetWindowRect(hwnd, &mut wr) };
+    let exe = crate::icons::exe_path_for_window(hwnd);
+    logutil::info(&format!(
+        "appbar_host: ABM_NEW msg={} hwnd={:#x} exe={} class={} vis={} style={:#x} ex={:#x} win=({},{},{},{}) edge={} rc=({},{},{},{})",
+        cmd.message,
+        cmd.abd.hwnd32,
+        exe.rsplit('\\').next().unwrap_or(&exe),
+        String::from_utf16_lossy(&class[..n]),
+        unsafe { IsWindowVisible(hwnd).as_bool() },
+        unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32,
+        unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32,
+        wr.left, wr.top, wr.right, wr.bottom,
+        cmd.abd.edge,
+        cmd.abd.rc.left, cmd.abd.rc.top, cmd.abd.rc.right, cmd.abd.rc.bottom,
+    ));
+}
+
 /// `WM_COPYDATA` `dwData = 0` on our `Shell_TrayWnd`; the result is the message's LRESULT.
 pub fn handle(data: *const u8, len: usize) -> isize {
     if data.is_null() || len < std::mem::size_of::<AppBarCommand>() {
@@ -146,6 +174,12 @@ pub fn handle(data: *const u8, len: usize) -> isize {
     let bar = bar_placement();
     let hwnd = cmd.abd.hwnd32;
     let own = bar.is_some_and(|b| b.hwnd as u32 == hwnd);
+    if !own && cmd.message == ABM_NEW {
+        // `bar-trace`: the bar's messages right after (WSLg's msrdc registers on every
+        // restart, and the bar blinked with it).
+        crate::ui::ring_dump("foreign ABM_NEW");
+        crate::ui::trace_for(600);
+    }
     let result: isize = match cmd.message {
         ABM_NEW => {
             if !own {
@@ -155,7 +189,7 @@ pub fn handle(data: *const u8, len: usize) -> isize {
                     return 0;
                 }
                 map.insert(hwnd, (cmd.abd.edge, cmd.abd.rc));
-                logutil::info(&format!("appbar_host: ABM_NEW hwnd={hwnd:#x}"));
+                log_sender(&cmd);
             }
             1
         }

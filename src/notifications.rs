@@ -199,9 +199,100 @@ fn new_toast(notif: &UserNotification) -> Option<NewToast> {
     })
 }
 
+/// A click on a toast: the sender's open window comes to the front; only a sender with no
+/// window (closed, or hidden in the tray) is started. `skip` = LiteShell's own windows.
+pub fn open_sender(aumid: &str, skip: &[isize]) {
+    if aumid.is_empty() {
+        return;
+    }
+    match sender_window(aumid, skip) {
+        Some(hwnd) => {
+            logutil::info(&format!("notifications: sender {aumid} has window {hwnd} — switching"));
+            crate::hotkey::unlock_foreground();
+            crate::taskbar::switch_to(hwnd);
+        }
+        None => launch_sender(aumid),
+    }
+}
+
+/// The topmost window of the program `aumid` names. By the window's own AppUserModelID,
+/// then the process's package identity, then the executable: a program that names itself
+/// per process (`SetCurrentProcessExplicitAppUserModelID`) shows its ID nowhere outside.
+fn sender_window(aumid: &str, skip: &[isize]) -> Option<isize> {
+    let tasks = crate::taskbar::list_tasks(skip);
+    if let Some(task) = tasks.iter().find(|task| {
+        crate::jumplist::app_id_from_window(task.hwnd)
+            .or_else(|| process_aumid(task.hwnd))
+            .is_some_and(|id| id.eq_ignore_ascii_case(aumid))
+    }) {
+        return Some(task.hwnd);
+    }
+    // An ID Windows made from the path: `{known folder}\Vendor\app.exe` or the full path.
+    let lower = aumid.to_lowercase();
+    if lower.ends_with(".exe") {
+        let tail = lower.rsplit_once('}').map_or(lower.as_str(), |(_, tail)| tail);
+        if let Some(task) = tasks
+            .iter()
+            .find(|task| !task.exe_path.is_empty() && task.exe_path.to_lowercase().ends_with(tail))
+        {
+            return Some(task.hwnd);
+        }
+    }
+    let exe = crate::shell_ops::app_exe_for_aumid(aumid)?;
+    let full = exe.to_string_lossy().to_lowercase();
+    if let Some(task) = tasks.iter().find(|task| task.exe_path.to_lowercase() == full) {
+        return Some(task.hwnd);
+    }
+    // The shortcut of a self-updating program points at a stub beside the versioned folder
+    // (`app\app.exe` → `app\app-1.2.3\app.exe`): the same file name under the same folder.
+    let name = exe.file_name()?.to_string_lossy().to_lowercase();
+    let root = exe.parent()?.to_string_lossy().to_lowercase();
+    tasks
+        .iter()
+        .find(|task| {
+            let path = std::path::Path::new(&task.exe_path);
+            path.file_name().is_some_and(|n| n.to_string_lossy().to_lowercase() == name)
+                && task.exe_path.to_lowercase().starts_with(&root)
+        })
+        .map(|task| task.hwnd)
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetApplicationUserModelId(
+        process: windows::Win32::Foundation::HANDLE,
+        length: *mut u32,
+        id: *mut u16,
+    ) -> u32;
+}
+
+/// The AppUserModelID of a packaged program's process; `None` for an unpackaged one.
+fn process_aumid(hwnd: isize) -> Option<String> {
+    use windows::Win32::Foundation::{CloseHandle, HWND};
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(HWND(hwnd as *mut std::ffi::c_void), Some(&mut pid));
+        if pid == 0 {
+            return None;
+        }
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = [0u16; 256];
+        let mut len = buf.len() as u32;
+        let rc = GetApplicationUserModelId(process, &mut len, buf.as_mut_ptr());
+        let _ = CloseHandle(process);
+        if rc != 0 {
+            return None;
+        }
+        let end = buf.iter().position(|&unit| unit == 0).unwrap_or(buf.len());
+        (end > 0).then(|| String::from_utf16_lossy(&buf[..end]))
+    }
+}
+
 /// Start the program a toast came from (`shell:AppsFolder\<aumid>`) — what clicking the
 /// banner does, short of the toast's own arguments (the listener does not give them).
-pub fn launch_sender(aumid: &str) {
+fn launch_sender(aumid: &str) {
     if aumid.is_empty() {
         return;
     }
