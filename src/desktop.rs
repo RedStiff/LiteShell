@@ -66,6 +66,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::chrome;
+use crate::desktop_layout;
 use crate::icons;
 use crate::loc;
 use crate::logutil;
@@ -362,6 +363,29 @@ struct Grid {
     cell_h: i32,
 }
 
+impl Grid {
+    fn area(&self) -> desktop_layout::Area {
+        desktop_layout::Area {
+            left: self.work.left,
+            top: self.work.top,
+            right: self.work.right,
+            bottom: self.work.bottom,
+            cell_w: self.cell_w,
+            cell_h: self.cell_h,
+        }
+    }
+}
+
+/// A desk's icon layout as the user arranged it, in the area (screen size, bar, icon cell)
+/// it was arranged in. Live `positions` are derived from it for the current area, so a
+/// resolution change and back (a game, a projector) restores it exactly.
+#[derive(Clone, Default)]
+struct DeskLayout {
+    /// `None` = not known yet (a file from before this field): adopt the first real area.
+    area: Option<desktop_layout::Area>,
+    positions: HashMap<String, (i32, i32)>,
+}
+
 struct DesktopState {
     items: Vec<DesktopItem>,
     wallpaper: Option<PathBuf>,
@@ -374,12 +398,18 @@ struct DesktopState {
     /// Per-path icon BGRA cache at `metrics.icon` px — cleared when the size changes.
     icon_bgra: HashMap<PathBuf, Vec<u8>>,
     metrics: Metrics,
-    /// Icon top-left in desktop client coords (keyed by full path).
+    /// Icon top-left in desktop client coords (keyed by full path), for the current area.
     positions: HashMap<String, (i32, i32)>,
+    /// What `derive_positions` put in `positions`: an icon whose live place still equals
+    /// this was not moved, so its arranged place in `layouts` stands.
+    derived: HashMap<String, (i32, i32)>,
     /// Virtual desk `positions` belongs to.
     desk: usize,
-    /// Saved positions per desk; the `desk` slot is stale (live copy is `positions`).
-    desk_stash: Vec<HashMap<String, (i32, i32)>>,
+    /// Arranged layout per desk (`layouts[desk]` is the source of `positions`).
+    layouts: Vec<DeskLayout>,
+    /// `work_client` holds the real work area (not the startup placeholder): until then
+    /// nothing is derived or saved into `layouts`.
+    work_known: bool,
     /// Per-desk membership of Desktop-folder items (`member_key`s). One FOLDERID_Desktop
     /// folder for all desks; an item shows only on the desks listing it. Namespace icons
     /// (This PC, Recycle Bin, …) are not members — they show on every desk.
@@ -443,6 +473,9 @@ struct LayoutFile {
     positions: HashMap<String, [i32; 2]>,
     /// Positions of desks 1…3 (index 0 = desk 1); missing = empty layouts.
     other_desks: Vec<HashMap<String, [i32; 2]>>,
+    /// Per desk (index = desk): the area the positions above were arranged in,
+    /// `[left, top, right, bottom, cell_w, cell_h]`; missing = the first area seen.
+    layout_areas: Vec<Option<[i32; 6]>>,
     /// Desktop items per desk (`member_key`s, index = desk). Missing (pre-membership file)
     /// = empty: every existing item is then unclaimed and joins the current desk.
     desk_members: Vec<Vec<String>>,
@@ -470,6 +503,7 @@ impl Default for LayoutFile {
         Self {
             positions: HashMap::new(),
             other_desks: Vec::new(),
+            layout_areas: Vec::new(),
             desk_members: Vec::new(),
             auto_arrange: false,
             align_to_grid: false,
@@ -504,18 +538,33 @@ fn state() -> &'static Mutex<DesktopState> {
         let file = load_layout_file();
         let icon_gap = normalize_icon_gap(file.icon_gap);
         let desk = crate::desks::current();
-        let mut desk_stash: Vec<HashMap<String, (i32, i32)>> = (0..crate::desks::DESK_COUNT)
+        let layouts: Vec<DeskLayout> = (0..crate::desks::DESK_COUNT)
             .map(|i| {
                 let src = if i == 0 {
                     Some(&file.positions)
                 } else {
                     file.other_desks.get(i - 1)
                 };
-                src.map(|m| m.iter().map(|(k, v)| (k.clone(), (v[0], v[1]))).collect())
-                    .unwrap_or_default()
+                let area = file.layout_areas.get(i).copied().flatten().and_then(|a| {
+                    let area = desktop_layout::Area {
+                        left: a[0],
+                        top: a[1],
+                        right: a[2],
+                        bottom: a[3],
+                        cell_w: a[4],
+                        cell_h: a[5],
+                    };
+                    (area.right > area.left && area.bottom > area.top && area.cell_w > 0 && area.cell_h > 0)
+                        .then_some(area)
+                });
+                DeskLayout {
+                    area,
+                    positions: src
+                        .map(|m| m.iter().map(|(k, v)| (k.clone(), (v[0], v[1]))).collect())
+                        .unwrap_or_default(),
+                }
             })
             .collect();
-        let positions = std::mem::take(&mut desk_stash[desk]);
         let members: Vec<HashSet<String>> = (0..crate::desks::DESK_COUNT)
             .map(|i| {
                 file.desk_members
@@ -532,9 +581,12 @@ fn state() -> &'static Mutex<DesktopState> {
             background: personalization::background_color(),
             icon_bgra: HashMap::new(),
             metrics: load_metrics(normalize_icon_px(file.icon_size), icon_gap),
-            positions,
+            // Filled by `derive_positions` once the real work area is known.
+            positions: HashMap::new(),
+            derived: HashMap::new(),
             desk,
-            desk_stash,
+            layouts,
+            work_known: false,
             members,
             work_client: RECT {
                 left: PAD_PX,
@@ -775,7 +827,7 @@ fn filter_for_current_desk(files: Vec<DesktopItem>) -> Vec<DesktopItem> {
     };
     let desk = guard.desk.min(guard.members.len().saturating_sub(1));
     if sync_membership(&mut guard.members, &keys, desk) {
-        persist_layout(&guard);
+        persist_layout(&mut guard);
     }
     let Some(current) = guard.members.get(desk) else {
         return files;
@@ -1655,19 +1707,18 @@ pub fn on_desk_switch(desk: usize) {
         let Ok(mut guard) = state().lock() else {
             return;
         };
-        if desk >= guard.desk_stash.len() || guard.desk == desk {
+        if desk >= guard.layouts.len() || guard.desk == desk {
             return;
         }
-        let old = guard.desk;
-        let cur = std::mem::take(&mut guard.positions);
-        guard.desk_stash[old] = cur;
-        guard.positions = std::mem::take(&mut guard.desk_stash[desk]);
+        let grid = guard.grid();
+        commit_layout(&mut guard, grid);
         guard.desk = desk;
+        derive_positions(&mut guard);
         guard.selected.clear();
         guard.focused = None;
         guard.drag = None;
         guard.band = None;
-        persist_layout(&guard);
+        persist_layout(&mut guard);
     }
     refresh_content(true);
 }
@@ -1704,7 +1755,7 @@ fn refresh_content(force_repaint: bool) {
         guard.positions.retain(|key, _| live_keys.iter().any(|k| k == key));
         if ensure_default_positions(&mut guard, &items) && !guard.auto_arrange {
             // Keep the cell a new item was given (click point / first free) across restarts.
-            persist_layout(&guard);
+            persist_layout(&mut guard);
         }
         guard
             .selected
@@ -1912,13 +1963,21 @@ fn update_work_client(hwnd: HWND) {
         if client.bottom <= client.top + cell_h {
             client.bottom = client.top + cell_h * 4;
         }
-        if guard.work_client != client {
+        if !guard.work_known || guard.work_client != client {
+            let old = guard.work_client;
             guard.work_client = client;
-            // Clamp stored positions into the new work area.
-            let grid = guard.grid();
-            for pos in guard.positions.values_mut() {
-                *pos = clamp_pos(*pos, &grid);
-            }
+            guard.work_known = true;
+            // Re-lay the arranged layout for the new area (resolution / DPI / bar change):
+            // derived from `layouts`, so the way back restores it exactly.
+            derive_positions(&mut guard);
+            logutil::info(&format!(
+                "desktop: work area {}x{} -> {}x{}, {} icon(s) re-laid",
+                old.right - old.left,
+                old.bottom - old.top,
+                client.right - client.left,
+                client.bottom - client.top,
+                guard.positions.len()
+            ));
             unsafe {
                 let _ = InvalidateRect(Some(hwnd), None, false);
             }
@@ -2076,27 +2135,69 @@ fn snap_positions_to_grid(guard: &mut DesktopState, moved: &HashSet<String>) {
     }
 }
 
-/// Carry every icon over to the current grid after the cell size changed (H1): each keeps
-/// its `(col, row)` from `old`; cells the new grid no longer has spill to the next free one.
+/// Carry every icon over to the current grid after the cell size changed (H1): what was
+/// moved on `old` goes into the arranged layout first, then the grid is derived anew.
 fn regrid_positions(guard: &mut DesktopState, old: &Grid) {
+    commit_layout(guard, *old);
+    derive_positions(guard);
+}
+
+/// Live `positions` for the current grid from the desk's arranged layout (`layouts`).
+fn derive_positions(guard: &mut DesktopState) {
+    if !guard.work_known {
+        return;
+    }
     if guard.auto_arrange {
         let items = guard.items.clone();
         pack_icons_to_grid(guard, &items);
+    } else {
+        let cur = guard.grid().area();
+        let desk = guard.desk;
+        let snap = guard.align_to_grid;
+        let layout = &mut guard.layouts[desk];
+        let reference = *layout.area.get_or_insert(cur);
+        let mut keys: Vec<String> = layout.positions.keys().cloned().collect();
+        keys.sort();
+        let src: Vec<(i32, i32)> = keys.iter().map(|key| layout.positions[key]).collect();
+        let out = desktop_layout::remap(&src, reference, cur, snap);
+        guard.positions = keys.into_iter().zip(out).collect();
+    }
+    guard.derived = guard.positions.clone();
+}
+
+/// Fold live `positions` (laid out on `grid`) back into the desk's arranged layout. An
+/// icon the user moved makes the live layout the arranged one, for this area; icons that
+/// only appeared (new file, rename) are added at the matching spot of the arranged area,
+/// so a temporary resolution does not overwrite the layout that belongs to the usual one.
+fn commit_layout(guard: &mut DesktopState, grid: Grid) {
+    if !guard.work_known {
+        // `positions` is not derived yet — it must not replace what was loaded.
         return;
     }
-    let grid = guard.grid();
-    let mut cells: Vec<((i32, i32), String)> = guard
+    let cur = grid.area();
+    let desk = guard.desk;
+    let moved = guard
         .positions
         .iter()
-        .map(|(key, pos)| (cell_of(*pos, old), key.clone()))
-        .collect();
-    cells.sort_by(|a, b| (a.0.1, a.0.0, &a.1).cmp(&(b.0.1, b.0.0, &b.1)));
-    let mut occupied = HashSet::new();
-    for (cell, key) in cells {
-        let cell = free_cell_from(&grid, &occupied, cell);
-        occupied.insert(cell);
-        guard.positions.insert(key, cell_pos(cell, &grid));
+        .any(|(key, pos)| guard.derived.get(key).is_some_and(|d| d != pos));
+    let layout = &mut guard.layouts[desk];
+    match layout.area {
+        Some(reference) if !moved && reference != cur => {
+            layout.positions.retain(|key, _| guard.positions.contains_key(key));
+            for (key, pos) in &guard.positions {
+                if !guard.derived.contains_key(key) || !layout.positions.contains_key(key) {
+                    layout
+                        .positions
+                        .insert(key.clone(), desktop_layout::map_back(*pos, cur, reference));
+                }
+            }
+        }
+        _ => {
+            layout.area = Some(cur);
+            layout.positions = guard.positions.clone();
+        }
     }
+    guard.derived = guard.positions.clone();
 }
 
 /// Any size in `MIN_ICON_PX`…`MAX_ICON_PX`; missing / broken = Medium.
@@ -2213,7 +2314,7 @@ fn set_icon_size(px: i32) {
         guard.metrics = load_metrics(px, guard.icon_gap);
         guard.icon_bgra.clear();
         regrid_positions(&mut guard, &old);
-        persist_layout(&guard);
+        persist_layout(&mut guard);
         logutil::info(&format!(
             "desktop H1: icon size {px} cell {}x{}",
             guard.metrics.cell_w, guard.metrics.cell_h
@@ -2348,7 +2449,7 @@ pub fn apply_view_settings(new: ViewSettings) {
             guard.metrics = load_metrics(guard.metrics.icon, icon_gap);
             regrid_positions(&mut guard, &old);
         }
-        persist_layout(&guard);
+        persist_layout(&mut guard);
         logutil::info(&format!(
             "desktop H4: view gap={} this_pc={} recycle={} user={} network={} system_accent={}",
             guard.icon_gap,
@@ -2375,7 +2476,7 @@ fn reload_metrics() {
         guard.metrics = load_metrics(guard.metrics.icon, guard.icon_gap);
         if (old.cell_w, old.cell_h) != (guard.metrics.cell_w, guard.metrics.cell_h) {
             regrid_positions(&mut guard, &old);
-            persist_layout(&guard);
+            persist_layout(&mut guard);
         }
     }
     METRICS_GEN.fetch_add(1, Ordering::Relaxed);
@@ -2387,7 +2488,7 @@ fn toggle_align_to_grid() {
         if guard.align_to_grid && !guard.auto_arrange {
             snap_positions_to_grid(&mut guard, &HashSet::new());
         }
-        persist_layout(&guard);
+        persist_layout(&mut guard);
         logutil::info(&format!(
             "desktop B3: align_to_grid={}",
             guard.align_to_grid
@@ -2405,7 +2506,7 @@ fn toggle_auto_arrange() {
         } else if guard.align_to_grid {
             snap_positions_to_grid(&mut guard, &HashSet::new());
         }
-        persist_layout(&guard);
+        persist_layout(&mut guard);
         logutil::info(&format!(
             "desktop B3: auto_arrange={}",
             guard.auto_arrange
@@ -2422,7 +2523,7 @@ fn sort_icons(key: SortKey) {
         sort_desktop_items(&mut items, key);
         guard.items = items.clone();
         pack_icons_to_grid(&mut guard, &items);
-        persist_layout(&guard);
+        persist_layout(&mut guard);
         logutil::info(&format!(
             "desktop J2: sort by {:?} ({} items)",
             key,
@@ -2446,7 +2547,7 @@ pub fn set_widgets_enabled(on: bool) {
 fn toggle_show_widgets() {
     let on = if let Ok(mut guard) = state().lock() {
         guard.show_widgets = !guard.show_widgets;
-        persist_layout(&guard);
+        persist_layout(&mut guard);
         logutil::info(&format!("desktop: show_widgets={}", guard.show_widgets));
         guard.show_widgets
     } else {
@@ -2464,7 +2565,7 @@ fn toggle_show_hidden_files() {
     if let Ok(mut guard) = state().lock() {
         guard.show_hidden_files = !guard.show_hidden_files;
         SHOW_HIDDEN.store(guard.show_hidden_files, Ordering::Relaxed);
-        persist_layout(&guard);
+        persist_layout(&mut guard);
         logutil::info(&format!("desktop: show_hidden_files={}", guard.show_hidden_files));
     }
     refresh_content(true);
@@ -2478,7 +2579,7 @@ fn toggle_show_desktop_icons() {
             guard.band = None;
             guard.drag = None;
         }
-        persist_layout(&guard);
+        persist_layout(&mut guard);
         logutil::info(&format!(
             "desktop J2: show_desktop_icons={}",
             guard.show_desktop_icons
@@ -2553,18 +2654,28 @@ fn load_layout_file() -> LayoutFile {
         .unwrap_or_default()
 }
 
-fn persist_layout(guard: &DesktopState) {
+fn persist_layout(guard: &mut DesktopState) {
+    let grid = guard.grid();
+    commit_layout(guard, grid);
+    let guard = &*guard;
     let desk_map = |i: usize| -> HashMap<String, [i32; 2]> {
-        let src = if i == guard.desk {
-            &guard.positions
-        } else {
-            &guard.desk_stash[i]
-        };
-        src.iter().map(|(k, (x, y))| (k.clone(), [*x, *y])).collect()
+        guard.layouts[i]
+            .positions
+            .iter()
+            .map(|(k, (x, y))| (k.clone(), [*x, *y]))
+            .collect()
     };
     let file = LayoutFile {
         positions: desk_map(0),
-        other_desks: (1..guard.desk_stash.len()).map(desk_map).collect(),
+        other_desks: (1..guard.layouts.len()).map(desk_map).collect(),
+        layout_areas: guard
+            .layouts
+            .iter()
+            .map(|l| {
+                l.area
+                    .map(|a| [a.left, a.top, a.right, a.bottom, a.cell_w, a.cell_h])
+            })
+            .collect(),
         desk_members: guard
             .members
             .iter()
@@ -3614,7 +3725,7 @@ fn on_lbutton_up(hwnd: HWND, x: i32, y: i32) {
             snap_positions_to_grid(&mut guard, &moved);
         }
         if save {
-            persist_layout(&guard);
+            persist_layout(&mut guard);
         }
     }
     if let (Some(item), false) = (drop_item.as_ref(), dropped_into.is_empty()) {
@@ -3812,7 +3923,7 @@ pub(crate) fn self_drop(x: i32, y: i32) {
         } else if guard.align_to_grid {
             snap_positions_to_grid(&mut guard, &moved);
         }
-        persist_layout(&guard);
+        persist_layout(&mut guard);
     }
     if let Some(h) = hwnd() {
         unsafe {
@@ -6229,7 +6340,7 @@ pub(crate) fn delete_items(owner: HWND, paths: &[PathBuf], permanent: bool, conf
                 guard.selected.remove(path);
                 forget_membership(&mut guard, path);
             }
-            persist_layout(&guard);
+            persist_layout(&mut guard);
         }
         logutil::info(&format!(
             "desktop B3: deleted {} item(s) permanent={permanent}",
@@ -6279,14 +6390,26 @@ fn rekey_renamed(path: &Path, dest: &Path) {
                 rekeyed = true;
             }
         }
-        if let Some(pos) = guard.positions.remove(&path.to_string_lossy().to_string()) {
-            guard
-                .positions
-                .insert(dest.to_string_lossy().into_owned(), pos);
+        let (old_path_key, new_path_key) = (
+            path.to_string_lossy().into_owned(),
+            dest.to_string_lossy().into_owned(),
+        );
+        if let Some(pos) = guard.positions.remove(&old_path_key) {
+            guard.positions.insert(new_path_key.clone(), pos);
             rekeyed = true;
         }
+        // Its arranged place (and «not moved» mark) follow the new name too.
+        if let Some(pos) = guard.derived.remove(&old_path_key) {
+            guard.derived.insert(new_path_key.clone(), pos);
+        }
+        let desk = guard.desk;
+        if let Some(layout) = guard.layouts.get_mut(desk)
+            && let Some(pos) = layout.positions.remove(&old_path_key)
+        {
+            layout.positions.insert(new_path_key, pos);
+        }
         if rekeyed {
-            persist_layout(&guard);
+            persist_layout(&mut guard);
         }
         if guard.selected.remove(path) {
             guard.selected.insert(dest.to_path_buf());

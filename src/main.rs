@@ -26,6 +26,7 @@ mod cpl_layout;
 mod desk_widgets;
 mod desktop;
 mod desktop_dragdrop;
+mod desktop_layout;
 mod drag_snap;
 mod display_settings;
 mod explorer_bar;
