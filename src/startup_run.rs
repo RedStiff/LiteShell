@@ -301,6 +301,11 @@ fn launch_command_line(cmdline: &str) -> Option<u32> {
             ..Default::default()
         };
         let mut pi = PROCESS_INFORMATION::default();
+        // Not LiteShell's own folder: programs drop files into their working folder
+        // (Logi Download Assistant wrote `sentry_db_…` into the LiteShell repo).
+        let dir: Option<Vec<u16>> = launch_dir(cmdline).map(|dir| {
+            dir.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
+        });
         let ok = CreateProcessW(
             None,
             Some(PWSTR(wide.as_mut_ptr())),
@@ -309,7 +314,7 @@ fn launch_command_line(cmdline: &str) -> Option<u32> {
             false,
             Default::default(),
             None,
-            None,
+            dir.as_ref().map(|d| windows::core::PCWSTR(d.as_ptr())).unwrap_or(windows::core::PCWSTR::null()),
             &mut si,
             &mut pi,
         )
@@ -322,6 +327,19 @@ fn launch_command_line(cmdline: &str) -> Option<u32> {
         let _ = CloseHandle(pi.hProcess);
         Some(pid)
     }
+}
+
+/// Working folder for a startup command: its program's folder, else the user profile.
+fn launch_dir(cmdline: &str) -> Option<std::path::PathBuf> {
+    let exe = first_exe_token(cmdline).map(|t| crate::taskbar::expand_env_path(&t));
+    let program_dir = exe
+        .as_deref()
+        .map(Path::new)
+        .filter(|p| p.is_absolute())
+        .and_then(Path::parent)
+        .filter(|dir| dir.is_dir())
+        .map(Path::to_path_buf);
+    program_dir.or_else(|| std::env::var_os("USERPROFILE").map(std::path::PathBuf::from))
 }
 
 fn first_exe_token(cmdline: &str) -> Option<String> {

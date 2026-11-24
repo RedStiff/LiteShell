@@ -74,6 +74,7 @@ mod shell_clipboard;
 mod shell_ops;
 mod system_page;
 mod shell_swap;
+mod shell_watchdog;
 mod slim_hosts;
 mod snap_assist;
 mod snip_editor;

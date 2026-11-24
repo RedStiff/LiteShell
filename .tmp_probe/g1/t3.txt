@@ -1,4 +1,0 @@
-RESULT shellexec : ShellExecute failed: This command cannot be run due to the error: An error occurred trying to start process 'shell:AppsFolder\Microsoft.Paint_8wekyb3d8bbwe!App' with working directory 'D:\Projects\LiteShell'. Class not registered  ( ms)
-elapsed_ms=58
-NEW WINDOWS:
-ShellWindow=1377790 Progman=0 Tray=0

@@ -62,6 +62,8 @@ pub fn run() {
         return;
     }
     logutil::info("tray_agent: starting");
+    // Restarts the shell after a crash and ends it when it hangs (`shell_watchdog`).
+    crate::shell_watchdog::spawn();
     unsafe {
         // Before the window exists: the first broadcast may come while it is created.
         TASKBAR_CREATED.store(

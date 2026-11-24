@@ -1,5 +1,0 @@
-RESULT exe C:\Program Files\WindowsApps\Microsoft.Paint_11.2605.81.0_x64__8wekyb3d8bbwe\PaintApp\mspaint.exe : CreateProcess ok pid=11804
-elapsed_ms=64
-NEW WINDOWS:
-1181556|11804|MSPaintApp|Без ?мен? - Програма Paint
-ShellWindow=1377790 Progman=0 Tray=0

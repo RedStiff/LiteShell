@@ -4,3 +4,6 @@
 .vscode/
 *.pdb
 /dist/
+/.tmp_*
+sentry_db_*/
+/autotest.log

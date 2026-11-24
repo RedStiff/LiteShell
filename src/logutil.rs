@@ -62,8 +62,8 @@ pub fn install_panic_hook() {
 }
 
 /// Hardware faults (access violation, stack overflow, a fault inside a window procedure)
-/// kill the process without a panic: the first sight of one is logged with where it was
-/// and the stack, before Windows ends the process.
+/// kill the process without a panic: the first sight of one is logged with the module it
+/// was in, the thread and the stack, before the process ends (`install_crash_exit`).
 fn install_crash_logger() {
     use std::sync::atomic::{AtomicBool, Ordering};
     use windows::Win32::System::Diagnostics::Debug::{AddVectoredExceptionHandler, EXCEPTION_POINTERS};
@@ -89,9 +89,6 @@ fn install_crash_logger() {
         if !fatal || LOGGING.swap(true, Ordering::SeqCst) {
             return CONTINUE_SEARCH;
         }
-        let module = unsafe { windows::Win32::System::LibraryLoader::GetModuleHandleW(None) }
-            .map(|h| h.0 as usize)
-            .unwrap_or(0);
         let at = record.ExceptionAddress as usize;
         let detail = if code == 0xC000_0005 && record.NumberParameters >= 2 {
             let kind = match record.ExceptionInformation[0] { 0 => "read", 1 => "write", 8 => "execute", _ => "?" };
@@ -99,12 +96,26 @@ fn install_crash_logger() {
         } else {
             String::new()
         };
+        let thread_id = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
         error(&format!(
-            "crash: exception {code:#010x}{detail} at {at:#x} (exe+{:#x})",
-            at.wrapping_sub(module)
+            "crash: exception {code:#010x}{detail} at {} thread={thread_id} «{}»",
+            module_offset(at),
+            current_thread_name()
         ));
         // A stack overflow has no stack left for this.
         if code != 0xC000_00FD {
+            // Module+offset frames need no symbols (with commit exhausted the symbolized
+            // backtrace below came out as fifty `<unknown>`): `exe+…` frames resolve later
+            // against liteshell.pdb, driver frames name the driver.
+            let mut frames = [std::ptr::null_mut(); 48];
+            let count = unsafe {
+                windows::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace(0, &mut frames, None)
+            } as usize;
+            let mut raw = String::new();
+            for (i, frame) in frames[..count].iter().enumerate() {
+                raw.push_str(&format!("\n  {i:2}: {}", module_offset(*frame as usize)));
+            }
+            error(&format!("crash frames:{raw}"));
             error(&format!("crash backtrace:
 {}", std::backtrace::Backtrace::force_capture()));
         }
@@ -113,6 +124,73 @@ fn install_crash_logger() {
     }
     unsafe {
         let _ = AddVectoredExceptionHandler(1, Some(handler));
+    }
+    install_crash_exit();
+}
+
+/// An exception nobody handled ends the process here, at once. Left to Windows, the
+/// error report runs first — and when WerFault cannot start (2026-11-24: commit
+/// exhausted) Windows holds the crashed process behind a hard-error box nobody sees: the
+/// bar stood frozen until killed by hand. Dead, it is restarted (the tray agent's
+/// watchdog, the shell host); the exit code is the exception code.
+fn install_crash_exit() {
+    use windows::Win32::System::Diagnostics::Debug::{EXCEPTION_POINTERS, SetUnhandledExceptionFilter};
+    use windows::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+    unsafe extern "system" fn filter(info: *const EXCEPTION_POINTERS) -> i32 {
+        let record = unsafe { info.as_ref().and_then(|i| i.ExceptionRecord.as_ref()) };
+        let code = record.map(|r| r.ExceptionCode.0 as u32).unwrap_or(0xC000_0001);
+        let at = record.map(|r| r.ExceptionAddress as usize).unwrap_or(0);
+        error(&format!(
+            "crash: unhandled exception {code:#010x} at {} — process ends now (no error report)",
+            module_offset(at)
+        ));
+        unsafe {
+            let _ = TerminateProcess(GetCurrentProcess(), code);
+        }
+        // EXCEPTION_EXECUTE_HANDLER, should TerminateProcess ever return.
+        1
+    }
+    unsafe {
+        SetUnhandledExceptionFilter(Some(filter));
+    }
+}
+
+/// `igxelpgicd64.dll+0xcfcc6` for a code address; the bare address when no module has it.
+fn module_offset(address: usize) -> String {
+    use windows::Win32::Foundation::HMODULE;
+    use windows::Win32::System::LibraryLoader::{
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW,
+        GetModuleHandleExW,
+    };
+    let mut module = HMODULE::default();
+    let found = unsafe {
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            windows::core::PCWSTR(address as *const u16),
+            &mut module,
+        )
+    };
+    if found.is_err() || module.is_invalid() {
+        return format!("{address:#x}");
+    }
+    let mut path = [0u16; 260];
+    let len = unsafe { GetModuleFileNameW(Some(module), &mut path) } as usize;
+    let path = String::from_utf16_lossy(&path[..len.min(path.len())]);
+    let name = path.rsplit('\\').next().unwrap_or("?");
+    format!("{name}+{:#x}", address.wrapping_sub(module.0 as usize))
+}
+
+/// The name a thread was given (`std::thread::Builder::name` sets it), or `?`.
+fn current_thread_name() -> String {
+    use windows::Win32::Foundation::{HLOCAL, LocalFree};
+    use windows::Win32::System::Threading::{GetCurrentThread, GetThreadDescription};
+    unsafe {
+        let Ok(name) = GetThreadDescription(GetCurrentThread()) else {
+            return "?".into();
+        };
+        let text = name.to_string().unwrap_or_default();
+        let _ = LocalFree(Some(HLOCAL(name.0.cast())));
+        if text.is_empty() { "?".into() } else { text }
     }
 }
 
