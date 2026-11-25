@@ -508,6 +508,23 @@ pub fn breadcrumbs(cwd: &Path) -> Vec<FileEntry> {
 
 // ---- Navigation helpers (address bar, Quick access, drive space) ----
 
+/// `C:/Users/x` → `C:\Users\x` (drive and UNC paths; `\\?\` ones keep theirs). The file
+/// APIs take both, the shell's parser (`SHParseDisplayName`) only backslashes: a folder
+/// typed or pasted with `/` got the four-verb fallback menu and «Open with» for every file
+/// (2026-11-25).
+pub fn backslashed(path: &Path) -> PathBuf {
+    let Some(text) = path.to_str() else {
+        return path.to_path_buf();
+    };
+    let bytes = text.as_bytes();
+    let drive = bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    let unc = (text.starts_with("//") || text.starts_with("\\\\")) && !text.starts_with("\\\\?\\");
+    if !(drive || unc) || !text.contains('/') {
+        return path.to_path_buf();
+    }
+    PathBuf::from(text.replace('/', "\\"))
+}
+
 /// `shell:<name>` folders the address bar knows (the common ones Explorer accepts).
 fn shell_folder(name: &str) -> Option<PathBuf> {
     use windows::Win32::UI::Shell::{

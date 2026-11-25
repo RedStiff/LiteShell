@@ -41,6 +41,9 @@ pub fn init() {
     info("LiteShell starting");
 }
 
+/// Exit code of a process ended by a panic on its UI thread (Rust's own panic code).
+const EXIT_PANIC: u32 = 101;
+
 pub fn install_panic_hook() {
     std::panic::set_hook(Box::new(|info| {
         let location = info
@@ -57,6 +60,17 @@ pub fn install_panic_hook() {
         error(&format!("panic at {location}: {payload}"));
         error(&format!("panic backtrace:
 {}", std::backtrace::Backtrace::force_capture()));
+        // On the UI thread winit catches the panic and stops calling the app, but the process
+        // lives on: its windows keep their last frame and answer nothing (2026-11-24: Files
+        // stood «hung» 13 hours until killed by hand; the bar would too — and still answer the
+        // watchdog's WM_NULL). Ended here, the shell host / watchdog restart the bar.
+        if std::thread::current().name() == Some("main") {
+            error("panic on the UI thread — process ends now");
+            use windows::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+            unsafe {
+                let _ = TerminateProcess(GetCurrentProcess(), EXIT_PANIC);
+            }
+        }
     }));
     install_crash_logger();
 }

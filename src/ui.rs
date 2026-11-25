@@ -4577,6 +4577,7 @@ impl ShellApp {
     }
 
     fn files_enter(&mut self, path: std::path::PathBuf, event_loop: &ActiveEventLoop) {
+        let path = crate::files::backslashed(&path);
         let bin = crate::recycle::is_bin(&path);
         if crate::files::is_shell_namespace(&path) && !bin {
             crate::files::open_path(&path);
@@ -9952,6 +9953,16 @@ impl ApplicationHandler<UserEvent> for ShellApp {
             StartCause::WaitCancelled { requested_resume: Some(at), .. } => Instant::now() >= at,
             _ => false,
         };
+        if due && self.files_host {
+            // The Files process is no shell: only egui's later repaints of its windows. Its
+            // trim timer (`about_to_wait`) made this due, and the shell's ticks below ran
+            // here — a second tray host, the Run keys started again, the tray hook injected
+            // into the bar, a status popout painted that panicked (2026-11-24).
+            for source in take_due_repaints(Instant::now()) {
+                self.request_live_popouts(Some(source));
+            }
+            return;
+        }
         if due {
             crate::bar_events::bump(crate::bar_events::Stat::Due);
             self.note_last_app_hwnd();

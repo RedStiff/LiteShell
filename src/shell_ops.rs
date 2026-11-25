@@ -1401,6 +1401,7 @@ fn build_context_menu(
 }
 
 fn parse_pidl(path: &Path) -> Result<*mut ITEMIDLIST, String> {
+    let path = crate::files::backslashed(path);
     let wide: Vec<u16> = path
         .as_os_str()
         .encode_wide()
