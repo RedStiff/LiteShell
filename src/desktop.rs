@@ -1336,6 +1336,8 @@ fn ensure_surface() {
                     "desktop B3: surface hwnd={:?} {}x{} @ {},{}",
                     hwnd.0, w, h, x, y
                 ));
+                // X1: a configured video wallpaper starts now that it has a surface.
+                std::thread::spawn(crate::video_wallpaper::restart);
             }
             _ => logutil::info("desktop B3: CreateWindowExW failed"),
         }
@@ -1640,6 +1642,7 @@ fn pin_desktop_zorder(hwnd: HWND) {
 
 fn destroy_surface() {
     if let Some(h) = hwnd() {
+        crate::video_wallpaper::stop();
         remove_minimize_hook();
         unsafe {
             let _ = ReleaseCapture();
@@ -1779,6 +1782,16 @@ fn refresh_content(force_repaint: bool) {
                     .map(|s| s.to_string_lossy().into_owned())
                     .unwrap_or_else(|| "(none)".into())
             ));
+        }
+    }
+}
+
+/// Re-render the wallpaper layer (the video wallpaper went away / changed). Any thread.
+pub fn repaint_wallpaper() {
+    WALLPAPER_GEN.fetch_add(1, Ordering::Relaxed);
+    if let Some(h) = hwnd() {
+        unsafe {
+            let _ = InvalidateRect(Some(h), None, false);
         }
     }
 }
@@ -3022,6 +3035,7 @@ unsafe extern "system" fn desktop_wndproc(
             update_work_client(hwnd);
             pin_desktop_zorder(hwnd);
             WALLPAPER_GEN.fetch_add(1, Ordering::Relaxed);
+            crate::video_wallpaper::layout_changed();
             refresh_content(true);
             LRESULT(0)
         }
@@ -3949,17 +3963,22 @@ fn rects_intersect(a: &RECT, b: &RECT) -> bool {
 struct PaintCache {
     w: i32,
     h: i32,
-    /// Frame composed here, then one `BitBlt` to the window.
+    /// Frame composed here, then one `BitBlt` to the window. Under a video wallpaper (X1):
+    /// the icon layer painted on black.
     back: MemSurface,
     /// Wallpaper already placed per monitor — re-rendered only when `WALLPAPER_GEN` moves.
+    /// Under a video wallpaper: the icon layer painted on white.
     wall: MemSurface,
     wall_gen: u32,
 }
 
+/// A 32bpp top-down DIB section selected into its own DC — its pixels readable (X1).
 struct MemSurface {
     dc: HDC,
     bitmap: HBITMAP,
     old: HGDIOBJ,
+    bits: *const u8,
+    len: usize,
 }
 
 impl MemSurface {
@@ -3969,13 +3988,36 @@ impl MemSurface {
             if dc.is_invalid() {
                 return None;
             }
-            let bitmap = CreateCompatibleBitmap(hdc, w, h);
-            if bitmap.is_invalid() {
-                let _ = DeleteDC(dc);
-                return None;
-            }
+            let info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w,
+                    biHeight: -h,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0 as u32,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+            let bitmap = match CreateDIBSection(Some(hdc), &info, DIB_RGB_COLORS, &mut bits, None, 0) {
+                Ok(bitmap) if !bitmap.is_invalid() && !bits.is_null() => bitmap,
+                _ => {
+                    let _ = DeleteDC(dc);
+                    return None;
+                }
+            };
             let old = SelectObject(dc, bitmap.into());
-            Some(Self { dc, bitmap, old })
+            Some(Self { dc, bitmap, old, bits: bits as *const u8, len: w as usize * h as usize * 4 })
+        }
+    }
+
+    /// The pixels as drawn so far (GDI batches are flushed first).
+    fn pixels(&self) -> &[u8] {
+        unsafe {
+            let _ = windows::Win32::Graphics::Gdi::GdiFlush();
+            std::slice::from_raw_parts(self.bits, self.len)
         }
     }
 }
@@ -4259,15 +4301,19 @@ fn paint(hwnd: HWND) {
             let Some(cache) = slot.as_mut() else {
                 return false;
             };
+            // Only the invalidated part is composed again: the widget's once-a-second tick
+            // redrew the whole virtual screen (wallpaper copy + every icon) for a few
+            // characters. The rest of the back buffer is never shown until it is invalid.
+            let dirty = ps.rcPaint;
+            if crate::video_wallpaper::overlay_active() {
+                paint_video_overlay(cache, dirty, show_widgets);
+                return true;
+            }
             let wall_gen = WALLPAPER_GEN.load(Ordering::Relaxed);
             if cache.wall_gen != wall_gen {
                 paint_background(cache.wall.dc, &rc);
                 cache.wall_gen = wall_gen;
             }
-            // Only the invalidated part is composed again: the widget's once-a-second tick
-            // redrew the whole virtual screen (wallpaper copy + every icon) for a few
-            // characters. The rest of the back buffer is never shown until it is invalid.
-            let dirty = ps.rcPaint;
             let (dw, dh) = (dirty.right - dirty.left, dirty.bottom - dirty.top);
             let _ = BitBlt(cache.back.dc, dirty.left, dirty.top, dw, dh, Some(cache.wall.dc), dirty.left, dirty.top, SRCCOPY);
             let _ = windows::Win32::Graphics::Gdi::IntersectClipRect(cache.back.dc, dirty.left, dirty.top, dirty.right, dirty.bottom);
@@ -4289,7 +4335,7 @@ fn paint(hwnd: HWND) {
             );
             true
         });
-        if !buffered {
+        if !buffered && !crate::video_wallpaper::overlay_active() {
             // No memory surface (GDI out of resources) — paint straight to the window.
             paint_background(hdc, &rc);
             paint_items(hdc, None);
@@ -4299,6 +4345,44 @@ fn paint(hwnd: HWND) {
         }
         let _ = EndPaint(hwnd, &ps);
     }
+}
+
+/// X1: the video shows on the GPU, under a layer of the icons. The changed part of that
+/// layer is painted twice — on black (`back`) and on white (`wall`) — and the pair, which
+/// gives each pixel's coverage, goes to `video_wallpaper` for upload. The window itself
+/// shows nothing new (the composition covers it).
+fn paint_video_overlay(cache: &mut PaintCache, dirty: RECT, show_widgets: bool) {
+    // `wall` is scratch now: the picture is placed again once the video stops.
+    cache.wall_gen = u32::MAX;
+    for (surface, color) in [(&cache.back, 0x0000_0000), (&cache.wall, 0x00FF_FFFF)] {
+        unsafe {
+            let _ = windows::Win32::Graphics::Gdi::IntersectClipRect(surface.dc, dirty.left, dirty.top, dirty.right, dirty.bottom);
+            let brush = CreateSolidBrush(COLORREF(color));
+            let _ = FillRect(surface.dc, &dirty, brush);
+            let _ = DeleteObject(brush.into());
+        }
+        paint_items(surface.dc, Some(dirty));
+        if show_widgets {
+            paint_widget(surface.dc);
+        }
+        unsafe {
+            let _ = windows::Win32::Graphics::Gdi::SelectClipRgn(surface.dc, None);
+        }
+    }
+    let full = dirty.left <= 0 && dirty.top <= 0 && dirty.right >= cache.w && dirty.bottom >= cache.h;
+    let clipped = RECT {
+        left: dirty.left.max(0),
+        top: dirty.top.max(0),
+        right: dirty.right.min(cache.w),
+        bottom: dirty.bottom.min(cache.h),
+    };
+    crate::video_wallpaper::submit_overlay(
+        clipped,
+        full,
+        cache.back.pixels(),
+        cache.wall.pixels(),
+        cache.w as usize * 4,
+    );
 }
 
 fn paint_background(hdc: HDC, rc: &RECT) {

@@ -319,14 +319,21 @@ pub fn wallpaper_start_dir(current: Option<&Path>, places: &[FileEntry]) -> Opti
         .or_else(|| places.first().map(|place| place.path.clone()))
 }
 
-/// `(subfolders, pictures)` of `dir`, each sorted by name.
-pub fn list_wallpaper_dir(dir: &Path) -> Result<(Vec<FileEntry>, Vec<FileEntry>), String> {
+/// `(subfolders, pictures)` of `dir`, each sorted by name; `videos` lists the video
+/// wallpaper's files (X1) instead of pictures.
+pub fn list_wallpaper_dir(dir: &Path, videos: bool) -> Result<(Vec<FileEntry>, Vec<FileEntry>), String> {
     let (dirs, files): (Vec<_>, Vec<_>) = crate::files::list_dir(dir)?
         .into_iter()
         .partition(|entry| entry.is_dir);
     let pictures = files
         .into_iter()
-        .filter(|entry| is_wallpaper_file(&entry.path))
+        .filter(|entry| {
+            if videos {
+                crate::video_wallpaper::is_video_file(&entry.path)
+            } else {
+                is_wallpaper_file(&entry.path)
+            }
+        })
         .collect();
     Ok((dirs, pictures))
 }
@@ -334,6 +341,10 @@ pub fn list_wallpaper_dir(dir: &Path) -> Result<(Vec<FileEntry>, Vec<FileEntry>)
 /// Small RGBA copy of a picture for the picker: `(width, height, pixels)`. Decodes the whole
 /// file — call it off the UI thread.
 pub fn wallpaper_thumb(path: &Path) -> Option<(usize, usize, Vec<u8>)> {
+    if crate::video_wallpaper::is_video_file(path) {
+        // X1: the first frame, through Media Foundation.
+        return crate::video_wallpaper::thumbnail(path, THUMB_BOX);
+    }
     let thumb = image::open(path)
         .ok()?
         .thumbnail(THUMB_BOX.0, THUMB_BOX.1)
@@ -717,18 +728,22 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("liteshell-m3-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("Sub")).unwrap();
-        for name in ["b.png", "A.JPG", "notes.txt", "clip.gif"] {
+        for name in ["b.png", "A.JPG", "notes.txt", "clip.gif", "loop.MP4"] {
             std::fs::write(dir.join(name), b"x").unwrap();
         }
-        let (dirs, pictures) = list_wallpaper_dir(&dir).unwrap();
+        let (dirs, pictures) = list_wallpaper_dir(&dir, false).unwrap();
         assert_eq!(dirs.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["Sub"]);
         assert_eq!(
             pictures.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
             ["A.JPG", "b.png"]
         );
-        // Not a picture the decoder can read — no thumbnail, no panic.
+        // X1: the video picker lists only videos.
+        let (_, videos) = list_wallpaper_dir(&dir, true).unwrap();
+        assert_eq!(videos.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["loop.MP4"]);
+        // Not a picture / video the decoder can read — no thumbnail, no panic.
         assert!(wallpaper_thumb(&dir.join("b.png")).is_none());
-        assert!(list_wallpaper_dir(&dir.join("missing")).is_err());
+        assert!(wallpaper_thumb(&dir.join("loop.MP4")).is_none());
+        assert!(list_wallpaper_dir(&dir.join("missing"), false).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

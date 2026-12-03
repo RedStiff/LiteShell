@@ -49,6 +49,7 @@ mod loc;
 mod logutil;
 mod launcher;
 mod media;
+mod video_wallpaper;
 mod wallpaper_accent;
 mod msa_cut;
 mod notifications;

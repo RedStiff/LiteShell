@@ -587,6 +587,10 @@ struct PersonalizeState {
     solid: bool,
     /// Last picture — kept while «Суцільний колір» is on, to switch back.
     picture: Option<std::path::PathBuf>,
+    /// X1 — video wallpaper settings as saved (`path` set = «Відео» is on).
+    video: crate::video_wallpaper::Config,
+    /// Last video — kept while «Зображення» / «Суцільний колір» is on, to switch back.
+    last_video: Option<std::path::PathBuf>,
     fit: WallpaperFit,
     color: [u8; 3],
     status: String,
@@ -626,6 +630,10 @@ enum PersonalizeCmd {
     Tab(PersonalizeTab),
     Solid(bool),
     Browse,
+    /// X1 — «Відео» on (the last video, or the picker) / off.
+    Video(bool),
+    BrowseVideo,
+    VideoPause { battery: bool, remote: bool },
     Fit(WallpaperFit),
     Color([u8; 3]),
     ChooseColor(ColorTarget),
@@ -649,6 +657,8 @@ struct WallpaperPicker {
     selected: Option<PathBuf>,
     error: Option<String>,
     thumbs: HashMap<PathBuf, TextureHandle>,
+    /// X1 — lists videos (MP4 …) for the video wallpaper instead of pictures.
+    videos: bool,
     /// Bumped per folder listing and on close — thumbnail workers of an older one stop.
     generation: Arc<AtomicU64>,
 }
@@ -1945,6 +1955,8 @@ impl ShellApp {
             personalize_state: PersonalizeState {
                 solid: false,
                 picture: None,
+                video: crate::video_wallpaper::Config::default(),
+                last_video: None,
                 fit: WallpaperFit::Fill,
                 color: [0, 0, 0],
                 status: String::new(),
@@ -3384,6 +3396,10 @@ impl ShellApp {
         }
         state.fit = personalization::current_fit();
         state.color = personalization::rgb_of(personalization::background_color());
+        state.video = crate::video_wallpaper::config();
+        if state.video.path.is_some() {
+            state.last_video = state.video.path.clone();
+        }
         state.status.clear();
         state.tab = tab;
         logutil::info(&format!("ui personalize page tab={tab:?}"));
@@ -3424,8 +3440,23 @@ impl ShellApp {
             }
             PersonalizeCmd::Tab(tab) => self.personalize_state.tab = tab,
             PersonalizeCmd::Solid(solid) => {
+                // «Зображення» / «Суцільний колір» also end the video.
+                self.set_video_wallpaper(None);
                 self.personalize_state.solid = solid;
                 self.apply_personalize_background();
+            }
+            PersonalizeCmd::Video(true) => match self.personalize_state.last_video.clone() {
+                Some(path) if path.is_file() => self.set_video_wallpaper(Some(path)),
+                _ => self.open_wallpaper_picker(true),
+            },
+            PersonalizeCmd::Video(false) => self.set_video_wallpaper(None),
+            PersonalizeCmd::BrowseVideo => self.open_wallpaper_picker(true),
+            PersonalizeCmd::VideoPause { battery, remote } => {
+                let mut next = self.personalize_state.video.clone();
+                next.pause_on_battery = battery;
+                next.pause_in_remote = remote;
+                self.personalize_state.video = next.clone();
+                crate::video_wallpaper::set_config(next);
             }
             PersonalizeCmd::Fit(fit) => {
                 self.personalize_state.fit = fit;
@@ -3435,7 +3466,7 @@ impl ShellApp {
                 self.personalize_state.color = color;
                 self.apply_personalize_background();
             }
-            PersonalizeCmd::Browse => self.open_wallpaper_picker(),
+            PersonalizeCmd::Browse => self.open_wallpaper_picker(false),
             PersonalizeCmd::ChooseColor(target) => self.open_color_picker(target),
             PersonalizeCmd::ColorPicker(personalization::ColorPickerCmd::Edit(picker)) => {
                 if let Some((_, open)) = self.personalize_state.color_picker.as_mut() {
@@ -3457,8 +3488,13 @@ impl ShellApp {
                     picker.selected = Some(path);
                 }
             }
+            PersonalizeCmd::PickerChoose(path) if crate::video_wallpaper::is_video_file(&path) => {
+                self.close_wallpaper_picker();
+                self.set_video_wallpaper(Some(path));
+            }
             PersonalizeCmd::PickerChoose(path) => {
                 self.close_wallpaper_picker();
+                self.set_video_wallpaper(None);
                 // Picking a file means «Зображення».
                 self.personalize_state.picture = Some(path);
                 self.personalize_state.solid = false;
@@ -3497,6 +3533,22 @@ impl ShellApp {
             let result = personalization::apply_settings(wallpaper.as_deref(), fit, color);
             let _ = proxy.send_event(UserEvent::PersonalizeApplied(result));
         });
+    }
+
+    /// X1: play `path` as the desktop background (`None` = stop; the picture / colour shows).
+    fn set_video_wallpaper(&mut self, path: Option<PathBuf>) {
+        let state = &mut self.personalize_state;
+        if state.video.path == path {
+            return;
+        }
+        if path.is_some() {
+            state.last_video = path.clone();
+        }
+        state.status.clear();
+        let mut next = state.video.clone();
+        next.path = path;
+        state.video = next.clone();
+        crate::video_wallpaper::set_config(next);
     }
 
     /// «Інший…» — the in-app colour picker takes over the Personalize window (no system
@@ -3546,13 +3598,17 @@ impl ShellApp {
 
     /// M3: «Огляд…» — the in-app picker takes over the Personalize window (no system
     /// «Open» dialog), starting where the current picture lives.
-    fn open_wallpaper_picker(&mut self) {
+    fn open_wallpaper_picker(&mut self, videos: bool) {
         self.close_wallpaper_picker();
         let places = personalization::wallpaper_places();
-        let picture = self.personalize_state.picture.clone();
+        let picture = if videos {
+            self.personalize_state.last_video.clone()
+        } else {
+            self.personalize_state.picture.clone()
+        };
         let start = personalization::wallpaper_start_dir(picture.as_deref(), &places);
         logutil::info(&format!(
-            "ui personalize: wallpaper picker at {}",
+            "ui personalize: wallpaper picker (videos={videos}) at {}",
             start.as_deref().map_or_else(|| "(nowhere)".into(), |dir| dir.display().to_string())
         ));
         self.wallpaper_picker = Some(WallpaperPicker {
@@ -3564,6 +3620,7 @@ impl ShellApp {
             selected: picture,
             error: None,
             thumbs: HashMap::new(),
+            videos,
             generation: Arc::new(AtomicU64::new(0)),
         });
         if let Some(dir) = start {
@@ -3576,7 +3633,7 @@ impl ShellApp {
         let Some(picker) = self.wallpaper_picker.as_mut() else {
             return;
         };
-        match personalization::list_wallpaper_dir(&dir) {
+        match personalization::list_wallpaper_dir(&dir, picker.videos) {
             Ok((dirs, pictures)) => {
                 let generation = picker.generation.fetch_add(1, AtomicOrdering::Relaxed) + 1;
                 picker.thumbs.clear();
@@ -19208,6 +19265,7 @@ fn paint_personalize_panel(
     let mut next = view;
     ui.set_width(ui.available_width());
     let title = match (picker, &state.color_picker) {
+        (Some(picker), _) if picker.videos => loc::t("Вибір відео", "Choose a video"),
         (Some(_), _) => loc::t("Вибір шпалер", "Choose a wallpaper"),
         (None, Some((ColorTarget::Background, _))) => loc::t("Колір фону", "Background color"),
         (None, Some((ColorTarget::Panel, _))) => loc::t("Колір панелі", "Panel color"),
@@ -19263,19 +19321,29 @@ fn paint_personalize_panel(
             if state.tab == PersonalizeTab::Look {
             personalize_caption(ui, loc::t("Фон", "Background"));
             personalize_card(ui, |ui| {
+                let video_on = state.video.path.is_some();
                 ui.horizontal(|ui| {
-                    if chrome_pill(ui, loc::t("Зображення", "Picture"), !state.solid).clicked()
-                        && state.solid
+                    let picture_on = !state.solid && !video_on;
+                    if chrome_pill(ui, loc::t("Зображення", "Picture"), picture_on).clicked()
+                        && !picture_on
                     {
                         cmd = Some(PersonalizeCmd::Solid(false));
                     }
-                    if chrome_pill(ui, loc::t("Суцільний колір", "Solid color"), state.solid)
+                    if chrome_pill(ui, loc::t("Відео", "Video"), video_on).clicked() && !video_on {
+                        cmd = Some(PersonalizeCmd::Video(true));
+                    }
+                    let solid_on = state.solid && !video_on;
+                    if chrome_pill(ui, loc::t("Суцільний колір", "Solid color"), solid_on)
                         .clicked()
-                        && !state.solid
+                        && !solid_on
                     {
                         cmd = Some(PersonalizeCmd::Solid(true));
                     }
                 });
+                if video_on {
+                    paint_video_wallpaper_options(ui, state, &mut cmd);
+                    return;
+                }
                 ui.horizontal(|ui| {
                     if ui
                         .add_enabled(
@@ -19739,6 +19807,68 @@ fn spawn_wallpaper_thumbs(
     }
 }
 
+/// X1 — the «Відео» part of the background card: the file, «Огляд…», when to hold.
+fn paint_video_wallpaper_options(
+    ui: &mut egui::Ui,
+    state: &PersonalizeState,
+    cmd: &mut Option<PersonalizeCmd>,
+) {
+    ui.horizontal(|ui| {
+        if ui
+            .add_enabled(
+                state.color_picker.is_none(),
+                Button::new(loc::t("Огляд…", "Browse…"))
+                    .fill(chrome::panel())
+                    .corner_radius(chrome::pill_rounding()),
+            )
+            .clicked()
+        {
+            *cmd = Some(PersonalizeCmd::BrowseVideo);
+        }
+        let path = state.video.path.as_deref();
+        let name = path
+            .and_then(Path::file_name)
+            .map(|name| name.to_string_lossy().into_owned());
+        let label = ui.add(
+            egui::Label::new(
+                RichText::new(name.as_deref().unwrap_or(loc::t("(не вибрано)", "(none)")))
+                    .color(chrome::text()),
+            )
+            .truncate(),
+        );
+        if let Some(path) = path {
+            label.on_hover_text(path.to_string_lossy());
+        }
+    });
+    let (mut battery, mut remote) = (state.video.pause_on_battery, state.video.pause_in_remote);
+    let battery_changed = ui
+        .checkbox(
+            &mut battery,
+            loc::t(
+                "Пауза від батареї та в режимі енергозбереження",
+                "Pause on battery and with energy saver",
+            ),
+        )
+        .changed();
+    let remote_changed = ui
+        .checkbox(
+            &mut remote,
+            loc::t("Пауза у віддаленому сеансі (RDP)", "Pause in a remote session (RDP)"),
+        )
+        .changed();
+    if battery_changed || remote_changed {
+        *cmd = Some(PersonalizeCmd::VideoPause { battery, remote });
+    }
+    ui.label(
+        RichText::new(loc::t(
+            "Відео заповнює кожен монітор і йде по колу без звуку. Коли стіл закривають вікна              на весь екран або сеанс заблоковано, воно стоїть і не навантажує систему.              Зображення або колір, вибрані раніше, лишаються запасними.",
+            "The video fills every monitor and loops without sound. While full-screen windows              cover the desktop or the session is locked it holds still and costs nothing.              The picture or colour chosen before stays as the fallback.",
+        ))
+        .color(chrome::muted())
+        .size(12.0),
+    );
+}
+
 /// M3 — the in-app wallpaper picker, in the Personalize window in place of its pages:
 /// places, breadcrumbs, subfolders, then picture cards (JPG / PNG / BMP). A click marks a
 /// picture, a double click or «Вибрати» (Enter) applies it; «Скасувати» (Esc) goes back.
@@ -19804,13 +19934,18 @@ fn paint_wallpaper_picker(ui: &mut egui::Ui, picker: &WallpaperPicker) -> Option
             }
             if picker.pictures.is_empty() {
                 if picker.error.is_none() {
-                    ui.label(
-                        RichText::new(loc::t(
+                    let empty = if picker.videos {
+                        loc::t(
+                            "У цій папці немає відео (MP4, MOV, WMV, AVI, MKV).",
+                            "No videos in this folder (MP4, MOV, WMV, AVI, MKV).",
+                        )
+                    } else {
+                        loc::t(
                             "У цій папці немає зображень (JPG, PNG, BMP).",
                             "No pictures in this folder (JPG, PNG, BMP).",
-                        ))
-                        .color(chrome::muted()),
-                    );
+                        )
+                    };
+                    ui.label(RichText::new(empty).color(chrome::muted()));
                 }
                 return;
             }
@@ -19861,10 +19996,11 @@ fn paint_wallpaper_picker(ui: &mut egui::Ui, picker: &WallpaperPicker) -> Option
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                 ui.add(
                     egui::Label::new(
-                        RichText::new(name.as_deref().unwrap_or(loc::t(
-                            "Виберіть зображення.",
-                            "Choose a picture.",
-                        )))
+                        RichText::new(name.as_deref().unwrap_or(if picker.videos {
+                            loc::t("Виберіть відео.", "Choose a video.")
+                        } else {
+                            loc::t("Виберіть зображення.", "Choose a picture.")
+                        }))
                         .color(chrome::muted()),
                     )
                     .truncate(),
